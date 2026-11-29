@@ -136,7 +136,7 @@ void DamageEffect::apply(const Ref<SkillContext> &p_ctx, TypedArray<HitResult> &
 		if (rules->is_conceal_terrain(defender_terrain)) {
 			evasion += rules->get_conceal_evasion_bonus();
 		}
-		int hit_chance = CLAMP(100 - (aim - evasion), 5, 100);
+		int hit_chance = CLAMP(100 + (aim - evasion), 5, 100);
 		float roll = state.is_valid() ? state->next_random_float() * 100.0f : 0.0f;
 		landed = roll < (float)hit_chance;
 	}

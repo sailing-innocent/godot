@@ -19,7 +19,6 @@ void HexWorldRun::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_map_id"), &HexWorldRun::get_map_id);
 	ClassDB::bind_method(D_METHOD("get_template_version"), &HexWorldRun::get_template_version);
 	ClassDB::bind_method(D_METHOD("get_global_seq"), &HexWorldRun::get_global_seq);
-	ClassDB::bind_method(D_METHOD("get_base_shard_state", "key"), &HexWorldRun::get_base_shard_state);
 	ClassDB::bind_method(D_METHOD("get_committed_snapshot"), &HexWorldRun::get_committed_snapshot);
 	ClassDB::bind_method(D_METHOD("new_battle_snapshot"), &HexWorldRun::new_battle_snapshot);
 	ClassDB::bind_method(D_METHOD("apply_command", "command"), &HexWorldRun::apply_command);
@@ -168,7 +167,8 @@ bool HexWorldRun::_materialize_base(String &r_error) {
 			}
 		}
 	}
-	base_shards = building;
+	base_store.instantiate();
+	base_store->shards = building;
 	committed.instantiate();
 	committed->tables = tables;
 	committed->version = 0;
@@ -234,8 +234,7 @@ Ref<TemplateVersion> HexWorldRun::get_template_version() const { return world_te
 int64_t HexWorldRun::get_global_seq() const { return global_seq; }
 
 Ref<hf_world::HexShardState> HexWorldRun::get_base_shard_state(uint64_t p_key) const {
-	const Ref<hf_world::HexShardState> *s = base_shards.getptr(p_key);
-	return s ? *s : Ref<hf_world::HexShardState>();
+	return base_store.is_valid() ? base_store->get_shard(p_key) : Ref<hf_world::HexShardState>();
 }
 
 Ref<HexRegionSnapshot> HexWorldRun::get_committed_snapshot() const { return committed; }
@@ -328,11 +327,16 @@ Dictionary HexWorldRun::get_manifest_dict() const {
 	uint32_t acc = hash_murmur3_one_64((uint64_t)global_seq);
 	acc = hash_murmur3_one_64((uint64_t)seed, acc);
 	acc = hash_murmur3_one_32(get_map_id().hash(), acc);
-	for (const KeyValue<uint64_t, Ref<hf_world::HexShardState>> &kv : committed->shards) {
-		uint32_t s = hash_murmur3_one_32((uint32_t)kv.key);
-		s = hash_murmur3_one_64((uint64_t)kv.value->version, s);
-		s = hash_murmur3_one_32((uint32_t)kv.value->features.size(), s);
-		acc ^= s;
+	if (committed.is_valid()) {
+		for (const KeyValue<uint64_t, Ref<hf_world::HexShardState>> &kv : committed->shards) {
+			if (kv.value.is_null()) {
+				continue;
+			}
+			uint32_t s = hash_murmur3_one_64(kv.key);
+			s = hash_murmur3_one_64((uint64_t)kv.value->version, s);
+			s = hash_murmur3_one_32((uint32_t)kv.value->features.size(), s);
+			acc ^= s;
+		}
 	}
 	m[StringName("checksum")] = (int64_t)hash_fmix32(acc);
 	return m;

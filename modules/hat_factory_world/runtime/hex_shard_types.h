@@ -107,6 +107,20 @@ public:
 	static Ref<HexShardState> from_dict(const Dictionary &p_dict);
 };
 
+/**
+ * @brief Immutable materialized base shards shared by HexWorldRun and all
+ * HexRegionSnapshots without creating a strong reference cycle back to the run.
+ */
+class HexBaseShardStore : public RefCounted {
+public:
+	HashMap<uint64_t, Ref<HexShardState>> shards;
+
+	Ref<HexShardState> get_shard(uint64_t p_key) const {
+		const Ref<HexShardState> *s = shards.getptr(p_key);
+		return s ? *s : Ref<HexShardState>();
+	}
+};
+
 } // namespace hf_world
 
 #endif // HEX_SHARD_TYPES_H

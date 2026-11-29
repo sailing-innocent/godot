@@ -27,7 +27,7 @@ Ref<BattleAction> RLBridge::request_action(const Ref<BattleState> &p_state) {
 void RLBridge::send_observation(const Ref<BattleState> &p_state, const TypedArray<GameEvent> &p_events) {
 	// Placeholder: snapshot is serialized but not actually sent in this stub.
 	if (p_state.is_null()) return;
-	BattleSnapshot::state_to_json(p_state, false);
+	(void)BattleSnapshot::state_to_json(p_state, false);
 }
 
 Ref<BattleAction> RLBridge::request_action_sync(const Ref<BattleState> &p_state) {

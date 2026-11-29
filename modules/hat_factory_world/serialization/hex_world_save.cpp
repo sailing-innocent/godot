@@ -3,6 +3,7 @@
 /**************************************************************************/
 #include "hex_world_save.h"
 
+#include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/io/json.h"
@@ -46,11 +47,13 @@ int HexWorldSave::save_run(const Ref<HexWorldRun> &p_run, const String &p_path) 
 		ERR_FAIL_COND_V(close_err != OK, close_err);
 	}
 
-	Error rename_err = DirAccess::rename_absolute(tmp_path, p_path);
+	const String abs_tmp = ProjectSettings::get_singleton() ? ProjectSettings::get_singleton()->globalize_path(tmp_path) : tmp_path;
+	const String abs_path = ProjectSettings::get_singleton() ? ProjectSettings::get_singleton()->globalize_path(p_path) : p_path;
+	Error rename_err = DirAccess::rename_absolute(abs_tmp, abs_path);
 	if (rename_err != OK) {
 		// Rename may fail on some platforms when the target exists; retry once.
-		DirAccess::remove_absolute(p_path);
-		rename_err = DirAccess::rename_absolute(tmp_path, p_path);
+		DirAccess::remove_absolute(abs_path);
+		rename_err = DirAccess::rename_absolute(abs_tmp, abs_path);
 	}
 	if (rename_err != OK) {
 		// Keep the temp file so no committed data is lost.

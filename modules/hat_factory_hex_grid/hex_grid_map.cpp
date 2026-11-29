@@ -173,8 +173,13 @@ void HexGridMap::_notification(int p_what) {
 }
 
 void HexGridMap::_clear_internal() {
-	for (KeyValue<Vector2i, Chunk *> &E : chunk_map) {
-		_cleanup_chunk(E.key);
+	LocalVector<Vector2i> keys;
+	keys.reserve(chunk_map.size());
+	for (const KeyValue<Vector2i, Chunk *> &E : chunk_map) {
+		keys.push_back(E.key);
+	}
+	for (uint32_t i = 0; i < keys.size(); i++) {
+		_cleanup_chunk(keys[i]);
 	}
 	chunk_map.clear();
 	cell_map.clear();
@@ -226,7 +231,7 @@ void HexGridMap::_ensure_chunk(const Vector2i &p_key) {
 
 #ifndef PHYSICS_3D_DISABLED
 	chunk->static_body = PhysicsServer3D::get_singleton()->body_create();
-	PhysicsServer3D::get_singleton()->body_set_mode(chunk->static_body, PhysicsServer3D::BODY_MODE_STATIC);
+	PhysicsServer3D::get_singleton()->body_set_mode(chunk->static_body, PhysicsServer3DEnums::BODY_MODE_STATIC);
 	PhysicsServer3D::get_singleton()->body_attach_object_instance_id(chunk->static_body, get_instance_id());
 #endif
 
@@ -638,7 +643,7 @@ void HexGridMap::_chunk_enter_world(const Vector2i &p_key) {
 	}
 
 #ifndef PHYSICS_3D_DISABLED
-	PhysicsServer3D::get_singleton()->body_set_state(chunk->static_body, PhysicsServer3D::BODY_STATE_TRANSFORM, gt);
+	PhysicsServer3D::get_singleton()->body_set_state(chunk->static_body, PhysicsServer3DEnums::BODY_STATE_TRANSFORM, gt);
 	PhysicsServer3D::get_singleton()->body_set_space(chunk->static_body, get_world_3d()->get_space());
 #endif
 }
@@ -682,7 +687,7 @@ void HexGridMap::_update_chunk_transform(const Vector2i &p_key) {
 	}
 
 #ifndef PHYSICS_3D_DISABLED
-	PhysicsServer3D::get_singleton()->body_set_state(chunk->static_body, PhysicsServer3D::BODY_STATE_TRANSFORM, gt);
+	PhysicsServer3D::get_singleton()->body_set_state(chunk->static_body, PhysicsServer3DEnums::BODY_STATE_TRANSFORM, gt);
 	if (_in_tree) {
 		PhysicsServer3D::get_singleton()->body_set_space(chunk->static_body, get_world_3d()->get_space());
 	}

@@ -45,7 +45,7 @@ Ref<ActionResult> EndTurnResolver::resolve(const Ref<BattleState> &p_state, cons
 	}
 	Ref<StatusComponent> status = entity->get_component(StringName("Status"));
 	if (status.is_valid()) {
-		TypedArray<StatusEffectInstance> before = status->get_effects();
+		TypedArray<StatusEffectInstance> before = status->get_effects().duplicate();
 		status->tick_turns();
 		TypedArray<StatusEffectInstance> after = status->get_effects();
 		for (int i = 0; i < before.size(); i++) {

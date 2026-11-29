@@ -42,14 +42,20 @@ void SkillComponent::tick_cooldowns() {
 
 Dictionary SkillComponent::to_dict() const {
 	Dictionary d;
-	d["skill_ids"] = skill_ids;
-	d["cooldowns"] = cooldowns;
+	d["skill_ids"] = skill_ids.duplicate();
+	d["cooldowns"] = cooldowns.duplicate(true);
 	return d;
 }
 
 void SkillComponent::from_dict(const Dictionary &p_dict) {
-	if (p_dict.has("skill_ids")) skill_ids = TypedArray<StringName>(p_dict["skill_ids"]);
-	if (p_dict.has("cooldowns")) cooldowns = p_dict["cooldowns"];
+	if (p_dict.has("skill_ids")) {
+		Array arr = p_dict["skill_ids"];
+		skill_ids = TypedArray<StringName>(arr.duplicate());
+	}
+	if (p_dict.has("cooldowns")) {
+		Dictionary cd = p_dict["cooldowns"];
+		cooldowns = cd.duplicate(true);
+	}
 }
 
 Ref<CombatComponent> SkillComponent::clone() const {

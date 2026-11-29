@@ -330,14 +330,32 @@ Ref<HexPathResult> HexSpatialQuery::find_path(const Ref<HexRegionSnapshot> &p_vi
 		if (cur.cost > known) {
 			continue;
 		}
+		if (cur.q == p_to->get_q() && cur.r == p_to->get_r()) {
+			result->found = true;
+			result->total_cost = cur.cost;
+			// Reconstruct optimal path when goal is popped from min-heap.
+			Vector<uint64_t> chain;
+			uint64_t k = cur_key;
+			const uint64_t start_key = pack_key(p_from->get_q(), p_from->get_r());
+			while (k != start_key) {
+				chain.push_back(k);
+				k = parent.get(k);
+			}
+			for (int i = chain.size() - 1; i >= 0; i--) {
+				Ref<HexQueryStep> step;
+				step.instantiate();
+				step->set_to(MicroCoord::make((int32_t)(chain[i] >> 32), (int32_t)(uint32_t)chain[i], 1));
+				step->set_action(parent_action.get(chain[i]));
+				step->set_cost(dist.get(chain[i]));
+				result->steps.append(step);
+			}
+			return result;
+		}
 		const CellInfo cur_info = read_cell(p_view, cur.q, cur.r);
 		for (int d = 0; d < 6; d++) {
 			const int32_t nq = cur.q + DIRS[d][0];
 			const int32_t nr = cur.r + DIRS[d][1];
 			const uint64_t nkey = pack_key(nq, nr);
-			if (dist.has(nkey)) {
-				continue;
-			}
 			const CellInfo next_info = read_cell(p_view, nq, nr);
 			const StepEval eval = evaluate_step(p_view, cur_info, next_info, d, p_profile, p_occupancy, nq, nr, 1);
 			if (!eval.ok) {
@@ -354,29 +372,13 @@ Ref<HexPathResult> HexSpatialQuery::find_path(const Ref<HexRegionSnapshot> &p_vi
 			if (new_cost > p_max_cost) {
 				continue;
 			}
+			const int *prev_cost = dist.getptr(nkey);
+			if (prev_cost != nullptr && *prev_cost <= new_cost) {
+				continue;
+			}
 			dist.insert(nkey, new_cost);
 			parent.insert(nkey, cur_key);
 			parent_action.insert(nkey, eval.action);
-			if (nq == p_to->get_q() && nr == p_to->get_r()) {
-				result->found = true;
-				result->total_cost = new_cost;
-				// Reconstruct.
-				Vector<uint64_t> chain;
-				uint64_t k = nkey;
-				while (k != pack_key(p_from->get_q(), p_from->get_r())) {
-					chain.push_back(k);
-					k = parent.get(k);
-				}
-				for (int i = chain.size() - 1; i >= 0; i--) {
-					Ref<HexQueryStep> step;
-					step.instantiate();
-					step->set_to(MicroCoord::make((int32_t)(chain[i] >> 32), (int32_t)(uint32_t)chain[i], 1));
-					step->set_action(parent_action.get(chain[i]));
-					step->set_cost(dist.get(chain[i]));
-					result->steps.append(step);
-				}
-				return result;
-			}
 			open.push({ new_cost, nq, nr });
 		}
 	}
@@ -410,9 +412,6 @@ TypedArray<MicroCoord> HexSpatialQuery::reachable_cells(const Ref<HexRegionSnaps
 			const int32_t nq = cur.q + DIRS[d][0];
 			const int32_t nr = cur.r + DIRS[d][1];
 			const uint64_t nkey = pack_key(nq, nr);
-			if (dist.has(nkey)) {
-				continue;
-			}
 			const CellInfo next_info = read_cell(p_view, nq, nr);
 			const StepEval eval = evaluate_step(p_view, cur_info, next_info, d, p_profile, p_occupancy, nq, nr, 1);
 			if (!eval.ok) {
@@ -420,6 +419,10 @@ TypedArray<MicroCoord> HexSpatialQuery::reachable_cells(const Ref<HexRegionSnaps
 			}
 			const int new_cost = cur.cost + eval.cost;
 			if (new_cost > p_max_cost) {
+				continue;
+			}
+			const int *prev_cost = dist.getptr(nkey);
+			if (prev_cost != nullptr && *prev_cost <= new_cost) {
 				continue;
 			}
 			dist.insert(nkey, new_cost);
@@ -557,8 +560,32 @@ Ref<HexPathResult> HexSpatialQuery::find_world_path(const Ref<HexWorldTemplate> 
 		result->reason = StringName("out_of_bounds");
 		return result;
 	}
-	// Portal lookup: normalized edge key -> portal def.
-	HashMap<uint64_t, Ref<HexWorldPortalDef>> portals;
+	// Portal lookup: collision-free normalized edge key -> portal def.
+	struct PortalEdgeKey {
+		int32_t aq = 0;
+		int32_t ar = 0;
+		int32_t bq = 0;
+		int32_t br = 0;
+		bool operator==(const PortalEdgeKey &p_other) const {
+			return aq == p_other.aq && ar == p_other.ar && bq == p_other.bq && br == p_other.br;
+		}
+	};
+	struct PortalEdgeKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const PortalEdgeKey &p_k) {
+			uint32_t h = hash_murmur3_one_32((uint32_t)p_k.aq);
+			h = hash_murmur3_one_32((uint32_t)p_k.ar, h);
+			h = hash_murmur3_one_32((uint32_t)p_k.bq, h);
+			h = hash_murmur3_one_32((uint32_t)p_k.br, h);
+			return hash_fmix32(h);
+		}
+	};
+	auto make_portal_key = [](int32_t aq, int32_t ar, int32_t bq, int32_t br) -> PortalEdgeKey {
+		if (aq > bq || (aq == bq && ar > br)) {
+			return PortalEdgeKey{ bq, br, aq, ar };
+		}
+		return PortalEdgeKey{ aq, ar, bq, br };
+	};
+	HashMap<PortalEdgeKey, Ref<HexWorldPortalDef>, PortalEdgeKeyHasher> portals;
 	const TypedArray<HexWorldPortalDef> portal_defs = p_template->get_portals();
 	for (int i = 0; i < portal_defs.size(); i++) {
 		Ref<HexWorldPortalDef> p = portal_defs[i];
@@ -567,21 +594,13 @@ Ref<HexPathResult> HexSpatialQuery::find_world_path(const Ref<HexWorldTemplate> 
 		}
 		const Ref<WorldCellCoord> a = p->get_edge()->get_endpoint_a();
 		const Ref<WorldCellCoord> b = p->get_edge()->get_endpoint_b();
-		const uint64_t key = (((uint64_t)(uint32_t)a->get_q() << 48) | ((uint64_t)(uint32_t)a->get_r() << 32) |
-				((uint64_t)(uint32_t)b->get_q() << 16) | (uint32_t)b->get_r());
-		portals.insert(key, p);
+		if (a.is_null() || b.is_null()) {
+			continue;
+		}
+		portals.insert(make_portal_key(a->get_q(), a->get_r(), b->get_q(), b->get_r()), p);
 	}
 	auto portal_between = [&](int32_t aq, int32_t ar, int32_t bq, int32_t br) -> Ref<HexWorldPortalDef> {
-		Ref<WorldCellCoord> a = WorldCellCoord::make(aq, ar);
-		Ref<WorldCellCoord> b = WorldCellCoord::make(bq, br);
-		if (a->compare_to(b) > 0) {
-			const Ref<WorldCellCoord> t = a;
-			a = b;
-			b = t;
-		}
-		const uint64_t key = (((uint64_t)(uint32_t)a->get_q() << 48) | ((uint64_t)(uint32_t)a->get_r() << 32) |
-				((uint64_t)(uint32_t)b->get_q() << 16) | (uint32_t)b->get_r());
-		const Ref<HexWorldPortalDef> *p = portals.getptr(key);
+		const Ref<HexWorldPortalDef> *p = portals.getptr(make_portal_key(aq, ar, bq, br));
 		return p ? *p : Ref<HexWorldPortalDef>();
 	};
 

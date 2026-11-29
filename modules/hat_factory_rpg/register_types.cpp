@@ -17,6 +17,7 @@
 #include "economy/currency_wallet.h"
 #include "economy/shop.h"
 #include "economy/shop_catalog.h"
+#include "economy/shop_entry.h"
 #include "economy/craft_station.h"
 
 #include "serialization/rpg_snapshot.h"
@@ -38,6 +39,7 @@ void initialize_hat_factory_rpg_module(ModuleInitializationLevel p_level) {
 		GDREGISTER_CLASS(CurrencyWallet);
 		GDREGISTER_CLASS(Shop);
 		GDREGISTER_CLASS(ShopCatalog);
+		GDREGISTER_CLASS(ShopEntry);
 		GDREGISTER_CLASS(CraftRecipe);
 		GDREGISTER_CLASS(CraftStation);
 

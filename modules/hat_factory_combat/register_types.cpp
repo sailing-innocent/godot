@@ -33,6 +33,7 @@
 
 #include "skill/skill_def.h"
 #include "skill/skill_cost.h"
+#include "skill/skill_effect.h"
 #include "skill/skill_context.h"
 #include "skill/skill_executor.h"
 #include "skill/hit_result.h"
@@ -82,6 +83,7 @@ void initialize_hat_factory_combat_module(ModuleInitializationLevel p_level) {
 
 		GDREGISTER_CLASS(SkillDef);
 		GDREGISTER_CLASS(SkillCost);
+		GDREGISTER_ABSTRACT_CLASS(SkillEffect);
 		GDREGISTER_CLASS(StatusEffectInstance);
 		GDREGISTER_CLASS(SkillContext);
 		GDREGISTER_CLASS(SkillExecutor);

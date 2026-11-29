@@ -20,16 +20,35 @@ void HexRegionSnapshot::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("to_dict"), &HexRegionSnapshot::to_dict);
 }
 
-void HexRegionSnapshot::set_run(const Ref<HexWorldRun> &p_run) { run = p_run; }
-Ref<HexWorldRun> HexRegionSnapshot::get_run() const { return run; }
+void HexRegionSnapshot::set_run(const Ref<HexWorldRun> &p_run) {
+	if (p_run.is_valid()) {
+		run_id = p_run->get_instance_id();
+		base_store = p_run->get_base_shard_store();
+	} else {
+		run_id = ObjectID();
+		base_store.unref();
+	}
+}
+
+Ref<HexWorldRun> HexRegionSnapshot::get_run() const {
+	if (run_id.is_null()) {
+		return Ref<HexWorldRun>();
+	}
+	HexWorldRun *obj = Object::cast_to<HexWorldRun>(ObjectDB::get_instance(run_id));
+	return obj != nullptr ? Ref<HexWorldRun>(obj) : Ref<HexWorldRun>();
+}
 
 Ref<hf_world::HexShardState> HexRegionSnapshot::find_shard_state(uint64_t p_key) const {
 	const Ref<hf_world::HexShardState> *s = shards.getptr(p_key);
 	if (s != nullptr) {
 		return *s;
 	}
-	if (run.is_valid()) {
-		return run->get_base_shard_state(p_key);
+	if (base_store.is_valid()) {
+		return base_store->get_shard(p_key);
+	}
+	Ref<HexWorldRun> r = get_run();
+	if (r.is_valid()) {
+		return r->get_base_shard_state(p_key);
 	}
 	return Ref<hf_world::HexShardState>();
 }
@@ -152,7 +171,8 @@ int HexRegionSnapshot::get_shard_count() const { return shards.size(); }
 Ref<HexRegionSnapshot> HexRegionSnapshot::clone_shallow(int64_t p_new_version) const {
 	Ref<HexRegionSnapshot> s;
 	s.instantiate();
-	s->run = run;
+	s->run_id = run_id;
+	s->base_store = base_store;
 	s->tables = tables;
 	s->version = p_new_version;
 	for (const KeyValue<uint64_t, Ref<hf_world::HexShardState>> &kv : shards) {

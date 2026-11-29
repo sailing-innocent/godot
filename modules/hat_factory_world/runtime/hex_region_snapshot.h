@@ -26,7 +26,8 @@ public:
 	int64_t version = 0;
 
 private:
-	Ref<HexWorldRun> run; // base materialization fallback
+	ObjectID run_id; // weak reference to owning HexWorldRun (avoids Ref<> cycle)
+	Ref<hf_world::HexBaseShardStore> base_store; // immutable base materialization fallback
 
 public:
 	void set_run(const Ref<HexWorldRun> &p_run);

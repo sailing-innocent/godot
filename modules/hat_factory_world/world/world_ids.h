@@ -20,7 +20,7 @@
  * Stable across shards, streaming and save/load.
  */
 class MapId : public Resource {
-	GDCLASS(MapId, RefCounted)
+	GDCLASS(MapId, Resource)
 	StringName value;
 
 protected:
@@ -43,7 +43,7 @@ public:
  * Incompatible schema versions must be rejected on load (no silent replay).
  */
 class TemplateVersion : public Resource {
-	GDCLASS(TemplateVersion, RefCounted)
+	GDCLASS(TemplateVersion, Resource)
 	int schema_version = 1;
 	int generator_version = 1;
 
@@ -68,7 +68,7 @@ public:
  * @brief Axial coordinate of a macro/world cell (Scale::WORLD).
  */
 class WorldCellCoord : public Resource {
-	GDCLASS(WorldCellCoord, RefCounted)
+	GDCLASS(WorldCellCoord, Resource)
 	int32_t q = 0;
 	int32_t r = 0;
 
@@ -100,7 +100,7 @@ public:
  * detail_level starts at 1 for the first subdivision below world scale.
  */
 class MicroCoord : public Resource {
-	GDCLASS(MicroCoord, RefCounted)
+	GDCLASS(MicroCoord, Resource)
 	int32_t q = 0;
 	int32_t r = 0;
 	int detail_level = 1;
@@ -133,7 +133,7 @@ public:
  * reloads; it never receives a new ID on stream-in.
  */
 class FeatureId : public Resource {
-	GDCLASS(FeatureId, RefCounted)
+	GDCLASS(FeatureId, Resource)
 	StringName kind; // "gate" / "bridge" / "reef" / "trigger" / ...
 	int64_t seq = 0; // stable sequence, unique per (map_id, kind)
 
@@ -161,7 +161,7 @@ public:
  * independent of construction/load order.
  */
 class EdgeKey : public Resource {
-	GDCLASS(EdgeKey, RefCounted)
+	GDCLASS(EdgeKey, Resource)
 	Ref<WorldCellCoord> endpoint_a;
 	Ref<WorldCellCoord> endpoint_b;
 

@@ -37,7 +37,7 @@ private:
 	int64_t global_seq = 0;
 	int64_t next_feature_seq = 1;
 
-	HashMap<uint64_t, Ref<hf_world::HexShardState>> base_shards; // immutable materialization
+	Ref<hf_world::HexBaseShardStore> base_store; // immutable materialization shared with snapshots
 	Ref<HexRegionSnapshot> committed;
 	Ref<HexEventJournal> journal;
 	HashMap<int64_t, Dictionary> features; // stable registry: seq -> {kind, coord dict}
@@ -57,6 +57,7 @@ public:
 	int64_t get_global_seq() const;
 
 	Ref<hf_world::HexShardState> get_base_shard_state(uint64_t p_key) const;
+	Ref<hf_world::HexBaseShardStore> get_base_shard_store() const { return base_store; }
 	Ref<HexRegionSnapshot> get_committed_snapshot() const;
 	/** Battle snapshot: shallow structural-sharing clone of the committed view. */
 	Ref<HexRegionSnapshot> new_battle_snapshot() const;

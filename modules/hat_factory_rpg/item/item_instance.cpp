@@ -80,10 +80,10 @@ Ref<ItemInstance> ItemInstance::from_dict(const Dictionary &p_dict) {
 		Array ench_array = p_dict["enchantments"];
 		inst->enchantments.clear();
 		for (int i = 0; i < ench_array.size(); ++i) {
-			Ref<Enchantment> ench;
-			ench.instantiate();
-			ench->from_dict(ench_array[i]);
-			inst->enchantments.append(ench);
+			Ref<Enchantment> ench = Enchantment::from_dict(ench_array[i]);
+			if (ench.is_valid()) {
+				inst->enchantments.append(ench);
+			}
 		}
 	}
 

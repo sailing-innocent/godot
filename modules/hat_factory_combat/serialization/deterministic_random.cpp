@@ -40,7 +40,7 @@ int DeterministicRandom::next_int(int p_min, int p_max) {
 float DeterministicRandom::next_float() {
 	uint32_t mix = seed ^ _hash32((uint32_t)index);
 	index++;
-	return (float)(mix & 0x7fffff) / (float)0x7fffff;
+	return (float)(mix & 0x7fffff) / (float)0x800000;
 }
 
 Dictionary DeterministicRandom::to_dict() const {
