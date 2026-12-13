@@ -922,6 +922,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 
 		void *next_features = nullptr;
 		VkPhysicalDeviceVulkan12Features device_features_vk_1_2 = {};
+		VkPhysicalDeviceVulkan13Features device_features_vk_1_3 = {};
 		VkPhysicalDeviceShaderFloat16Int8FeaturesKHR shader_features = {};
 		VkPhysicalDeviceBufferDeviceAddressFeaturesKHR buffer_device_address_features = {};
 		VkPhysicalDeviceVulkanMemoryModelFeaturesKHR vulkan_memory_model_features = {};
@@ -939,6 +940,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDeviceRayQueryFeaturesKHR ray_query_features = {};
 
 		const bool use_1_2_features = physical_device_properties.apiVersion >= VK_API_VERSION_1_2;
+		const bool use_1_3_features = physical_device_properties.apiVersion >= VK_API_VERSION_1_3;
 		if (use_1_2_features) {
 			device_features_vk_1_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
 			device_features_vk_1_2.pNext = next_features;
@@ -959,6 +961,12 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 				vulkan_memory_model_features.pNext = next_features;
 				next_features = &vulkan_memory_model_features;
 			}
+		}
+
+		if (use_1_3_features) {
+			device_features_vk_1_3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+			device_features_vk_1_3.pNext = next_features;
+			next_features = &device_features_vk_1_3;
 		}
 
 		if (enabled_device_extension_names.has(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME)) {
@@ -991,13 +999,13 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			next_features = &multiview_features;
 		}
 
-		if (enabled_device_extension_names.has(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME)) {
+		if (!use_1_3_features && enabled_device_extension_names.has(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME)) {
 			pipeline_cache_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
 			pipeline_cache_control_features.pNext = next_features;
 			next_features = &pipeline_cache_control_features;
 		}
 
-		if (enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) {
+		if (!use_1_2_features && enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) {
 			memory_model_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
 			memory_model_features.pNext = next_features;
 			next_features = &memory_model_features;
@@ -1021,7 +1029,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			next_features = &raytracing_validation_features;
 		}
 
-		if (enabled_device_extension_names.has(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
+		if (!use_1_3_features && enabled_device_extension_names.has(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
 			sync_2_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
 			sync_2_features.pNext = next_features;
 			next_features = &sync_2_features;
@@ -1100,8 +1108,22 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			storage_buffer_capabilities.storage_input_output_16 = storage_feature.storageInputOutput16;
 		}
 
-		if (enabled_device_extension_names.has(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME)) {
-			pipeline_cache_control_support = pipeline_cache_control_features.pipelineCreationCacheControl;
+		if (use_1_3_features) {
+			pipeline_cache_control_support = device_features_vk_1_3.pipelineCreationCacheControl;
+			synchronization_2_support = device_features_vk_1_3.synchronization2;
+		} else {
+			if (enabled_device_extension_names.has(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME)) {
+				pipeline_cache_control_support = pipeline_cache_control_features.pipelineCreationCacheControl;
+			}
+			if (enabled_device_extension_names.has(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
+				synchronization_2_support = sync_2_features.synchronization2;
+			}
+		}
+
+		if (use_1_2_features) {
+			timeline_semaphore_support = device_features_vk_1_2.timelineSemaphore;
+			scalar_block_layout_support = device_features_vk_1_2.scalarBlockLayout;
+			host_query_reset_support = device_features_vk_1_2.hostQueryReset;
 		}
 
 		if (enabled_device_extension_names.has(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
@@ -1367,29 +1389,52 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		enabled_extension_names.push_back(extension_name.ptr());
 	}
 
+	const bool enable_1_2_features = physical_device_properties.apiVersion >= VK_API_VERSION_1_2;
+	const bool enable_1_3_features = physical_device_properties.apiVersion >= VK_API_VERSION_1_3;
+
 	void *create_info_next = nullptr;
 	VkPhysicalDeviceShaderFloat16Int8FeaturesKHR shader_features = {};
-	shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR;
-	shader_features.pNext = create_info_next;
-	shader_features.shaderFloat16 = shader_capabilities.shader_float16_is_supported;
-	shader_features.shaderInt8 = shader_capabilities.shader_int8_is_supported;
-	create_info_next = &shader_features;
-
 	VkPhysicalDeviceBufferDeviceAddressFeaturesKHR buffer_device_address_features = {};
-	if (buffer_device_address_support) {
-		buffer_device_address_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR;
-		buffer_device_address_features.pNext = create_info_next;
-		buffer_device_address_features.bufferDeviceAddress = buffer_device_address_support;
-		create_info_next = &buffer_device_address_features;
-	}
-
 	VkPhysicalDeviceVulkanMemoryModelFeaturesKHR vulkan_memory_model_features = {};
-	if (vulkan_memory_model_support && vulkan_memory_model_device_scope_support) {
-		vulkan_memory_model_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES_KHR;
-		vulkan_memory_model_features.pNext = create_info_next;
-		vulkan_memory_model_features.vulkanMemoryModel = vulkan_memory_model_support;
-		vulkan_memory_model_features.vulkanMemoryModelDeviceScope = vulkan_memory_model_device_scope_support;
-		create_info_next = &vulkan_memory_model_features;
+	VkPhysicalDeviceVulkan12Features vulkan_1_2_features = {};
+	if (enable_1_2_features) {
+		// Consolidate Vulkan 1.2 core features into VkPhysicalDeviceVulkan12Features to avoid
+		// VUID-VkDeviceCreateInfo-pNext-02830 collisions and enable timelineSemaphore /
+		// scalarBlockLayout / hostQueryReset for single-device LuisaCompute interop.
+		vulkan_1_2_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+		vulkan_1_2_features.pNext = create_info_next;
+		vulkan_1_2_features.shaderFloat16 = shader_capabilities.shader_float16_is_supported;
+		vulkan_1_2_features.shaderInt8 = shader_capabilities.shader_int8_is_supported;
+		vulkan_1_2_features.bufferDeviceAddress = buffer_device_address_support;
+		if (vulkan_memory_model_support && vulkan_memory_model_device_scope_support) {
+			vulkan_1_2_features.vulkanMemoryModel = VK_TRUE;
+			vulkan_1_2_features.vulkanMemoryModelDeviceScope = VK_TRUE;
+		}
+		vulkan_1_2_features.timelineSemaphore = timeline_semaphore_support ? VK_TRUE : VK_FALSE;
+		vulkan_1_2_features.scalarBlockLayout = scalar_block_layout_support ? VK_TRUE : VK_FALSE;
+		vulkan_1_2_features.hostQueryReset = host_query_reset_support ? VK_TRUE : VK_FALSE;
+		create_info_next = &vulkan_1_2_features;
+	} else {
+		shader_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR;
+		shader_features.pNext = create_info_next;
+		shader_features.shaderFloat16 = shader_capabilities.shader_float16_is_supported;
+		shader_features.shaderInt8 = shader_capabilities.shader_int8_is_supported;
+		create_info_next = &shader_features;
+
+		if (buffer_device_address_support) {
+			buffer_device_address_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR;
+			buffer_device_address_features.pNext = create_info_next;
+			buffer_device_address_features.bufferDeviceAddress = buffer_device_address_support;
+			create_info_next = &buffer_device_address_features;
+		}
+
+		if (vulkan_memory_model_support && vulkan_memory_model_device_scope_support) {
+			vulkan_memory_model_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES_KHR;
+			vulkan_memory_model_features.pNext = create_info_next;
+			vulkan_memory_model_features.vulkanMemoryModel = vulkan_memory_model_support;
+			vulkan_memory_model_features.vulkanMemoryModelDeviceScope = vulkan_memory_model_device_scope_support;
+			create_info_next = &vulkan_memory_model_features;
+		}
 	}
 
 	VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr_features = {};
@@ -1421,11 +1466,29 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 	}
 
 	VkPhysicalDevicePipelineCreationCacheControlFeatures pipeline_cache_control_features = {};
-	if (pipeline_cache_control_support) {
-		pipeline_cache_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
-		pipeline_cache_control_features.pNext = create_info_next;
-		pipeline_cache_control_features.pipelineCreationCacheControl = pipeline_cache_control_support;
-		create_info_next = &pipeline_cache_control_features;
+	VkPhysicalDeviceSynchronization2FeaturesKHR sync_2_features_create = {};
+	VkPhysicalDeviceVulkan13Features vulkan_1_3_features = {};
+	if (enable_1_3_features) {
+		// Consolidate Vulkan 1.3 core features (synchronization2 + pipelineCreationCacheControl)
+		// to satisfy VUID-VkDeviceCreateInfo-pNext-06532 and LuisaCompute's single-device contract.
+		vulkan_1_3_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+		vulkan_1_3_features.pNext = create_info_next;
+		vulkan_1_3_features.synchronization2 = synchronization_2_support ? VK_TRUE : VK_FALSE;
+		vulkan_1_3_features.pipelineCreationCacheControl = pipeline_cache_control_support ? VK_TRUE : VK_FALSE;
+		create_info_next = &vulkan_1_3_features;
+	} else {
+		if (pipeline_cache_control_support) {
+			pipeline_cache_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+			pipeline_cache_control_features.pNext = create_info_next;
+			pipeline_cache_control_features.pipelineCreationCacheControl = pipeline_cache_control_support;
+			create_info_next = &pipeline_cache_control_features;
+		}
+		if (synchronization_2_support) {
+			sync_2_features_create.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+			sync_2_features_create.pNext = create_info_next;
+			sync_2_features_create.synchronization2 = VK_TRUE;
+			create_info_next = &sync_2_features_create;
+		}
 	}
 
 	VkPhysicalDeviceFaultFeaturesEXT device_fault_features = {};
@@ -1483,7 +1546,6 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 	VkPhysicalDeviceVulkan11Features vulkan_1_1_features = {};
 	VkPhysicalDevice16BitStorageFeaturesKHR storage_features = {};
 	VkPhysicalDeviceMultiviewFeatures multiview_features = {};
-	const bool enable_1_2_features = physical_device_properties.apiVersion >= VK_API_VERSION_1_2;
 	if (enable_1_2_features) {
 		// In Vulkan 1.2 and newer we use a newer struct to enable various features.
 		vulkan_1_1_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -2545,6 +2607,7 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create_from_extension(uint64
 	// Bookkeep.
 
 	TextureInfo *tex_info = VersatileResource::allocate<TextureInfo>(resources_allocator);
+	tex_info->vk_image = vk_image;
 	tex_info->vk_view = vk_image_view;
 	tex_info->rd_format = p_format;
 	tex_info->vk_view_create_info = image_view_create_info;
@@ -7325,9 +7388,12 @@ uint64_t RenderingDeviceDriverVulkan::get_resource_native_handle(DriverResource 
 			const TextureInfo *tex_info = (const TextureInfo *)p_driver_id.id;
 			return (uint64_t)tex_info->vk_view_create_info.format;
 		}
+		case DRIVER_RESOURCE_BUFFER: {
+			const BufferInfo *buf_info = (const BufferInfo *)p_driver_id.id;
+			return (uint64_t)buf_info->vk_buffer;
+		}
 		case DRIVER_RESOURCE_SAMPLER:
 		case DRIVER_RESOURCE_UNIFORM_SET:
-		case DRIVER_RESOURCE_BUFFER:
 		case DRIVER_RESOURCE_COMPUTE_PIPELINE:
 		case DRIVER_RESOURCE_RENDER_PIPELINE: {
 			return p_driver_id.id;

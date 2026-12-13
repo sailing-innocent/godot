@@ -1,0 +1,168 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+import json
+import os
+import shutil
+
+Import("env")
+Import("env_modules")
+
+env_hf = env_modules.Clone()
+env_hf.AppendUnique(CPPDEFINES=["HF_LUISA_RENDERER_ENABLED"])
+
+# Resolve HF repository root (engine/godot -> ../..).
+_godot_root = Dir("#").abspath
+_hf_root = os.path.abspath(os.path.join(_godot_root, "..", ".."))
+
+
+def _resolve_manifest_path():
+    explicit = str(env.get("hf_luisa_sdk_manifest", "") or "").strip()
+    if explicit:
+        return explicit if os.path.isabs(explicit) else os.path.abspath(os.path.join(_hf_root, explicit))
+    from_env = os.environ.get("HF_LUISA_SDK_MANIFEST", "").strip()
+    if from_env:
+        return from_env if os.path.isabs(from_env) else os.path.abspath(os.path.join(_hf_root, from_env))
+    active_ptr = os.path.join(_hf_root, ".engine-cache", "luisa-builds", "active_sdk.json")
+    if os.path.isfile(active_ptr):
+        with open(active_ptr, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        rel = str(data.get("manifest_path", "") or "").strip()
+        if rel:
+            return os.path.abspath(os.path.join(_hf_root, rel))
+    raise Exception(
+        "hf_luisa_renderer: could not find LuisaCompute SDK manifest.json. "
+        "Run `uv run python tools/build_luisa.py --mode release -j 24` first, "
+        "or pass `hf_luisa_sdk_manifest=<path>` / `tools/build_engine.py --with-luisa`."
+    )
+
+
+_manifest_path = _resolve_manifest_path()
+if not os.path.isfile(_manifest_path):
+    raise Exception("hf_luisa_renderer: LuisaCompute SDK manifest not found: %s" % _manifest_path)
+
+with open(_manifest_path, "r", encoding="utf-8") as _f:
+    _manifest = json.load(_f)
+
+_consumer = _manifest.get("consumer") or {}
+
+# ABI / CRT guard on Windows.
+if env_hf["platform"] == "windows":
+    _godot_debug_crt = bool(env_hf.get("debug_crt", False))
+    _godot_tc = "clang-cl" if env_hf.get("use_llvm", False) else "msvc"
+    _lc_tc = str(_manifest.get("toolchain", "msvc"))
+    _lc_crt = str(_consumer.get("win_runtime") or _manifest.get("win_runtime") or "MD")
+    if _godot_tc != _lc_tc:
+        raise Exception(
+            "hf_luisa_renderer: toolchain mismatch (Godot=%s vs LuisaCompute=%s). "
+            "Rebuild LuisaCompute with `--toolchain %s`." % (_godot_tc, _lc_tc, _godot_tc)
+        )
+    if _godot_debug_crt and _lc_crt != "MDd":
+        raise Exception(
+            "hf_luisa_renderer: CRT mismatch (Godot debug_crt=yes -> /MDd vs LuisaCompute %s). "
+            "Rebuild LuisaCompute with `--mode debug`." % _lc_crt
+        )
+    if not _godot_debug_crt and _lc_crt == "MDd":
+        raise Exception(
+            "hf_luisa_renderer: CRT mismatch (Godot release CRT vs LuisaCompute /MDd). "
+            "Rebuild LuisaCompute with `--mode release` or `--mode releasedbg`."
+        )
+
+print(
+    "[hf_luisa_renderer] consuming LuisaCompute SDK %s (%s @ %s, mode=%s, stl=%s, crt=%s)"
+    % (
+        _manifest.get("build_id", "?"),
+        _manifest.get("branch", "?"),
+        _manifest.get("commit_short", "?"),
+        _manifest.get("mode", "?"),
+        _manifest.get("stl", "?"),
+        _manifest.get("win_runtime", "n/a"),
+    )
+)
+
+# Luisa public headers require C++20.
+for _flag_key in ("CCFLAGS", "CXXFLAGS"):
+    _replaced = []
+    for _f in env_hf[_flag_key]:
+        _f = _f.replace("/std:c++17", "/std:c++20")
+        _f = _f.replace("-std=c++17", "-std=c++20")
+        _replaced.append(_f)
+    env_hf[_flag_key] = _replaced
+
+# MSVC requires conformant preprocessor (/Zc:preprocessor) for __VA_OPT__ in Luisa headers.
+if env_hf["platform"] == "windows" and not env_hf.get("use_llvm", False):
+    env_hf.AppendUnique(CCFLAGS=["/Zc:preprocessor", "/wd4244"])
+
+
+def _abs_hf(rel_path):
+    return os.path.abspath(os.path.join(_hf_root, rel_path))
+
+
+# Public include paths from LuisaCompute SDK manifest + Godot's Vulkan/Volk headers.
+_include_dirs = [_abs_hf(p) for p in (_consumer.get("include_dirs") or [])]
+env_hf.Prepend(
+    CPPPATH=_include_dirs
+    + [
+        "#thirdparty/vulkan/include",
+        "#thirdparty/volk",
+    ]
+)
+
+# Public preprocessor defines mirroring the compiled LuisaCompute binaries.
+_public_defines = list(_consumer.get("public_defines") or [])
+if _consumer.get("stl", "eastl") == "eastl":
+    # Match EASTL export/project macros expected by Luisa's EASTL headers.
+    for _extra_def in ("LC_EASTL_EXPORT=1", "EASTL_PROJECT=1"):
+        if _extra_def not in _public_defines:
+            _public_defines.append(_extra_def)
+env_hf.AppendUnique(CPPDEFINES=_public_defines)
+
+# Link against LuisaCompute SDK libraries (raw LINKFLAGS avoids SCons LIBSUFFIX mangling).
+_lib_dir = _abs_hf(_consumer["lib_dir"])
+_bin_dir = _abs_hf(_consumer["bin_dir"])
+_link_libs = list(_consumer.get("recommended_link_libs") or [])
+if not _link_libs:
+    raise Exception("hf_luisa_renderer: SDK manifest has empty recommended_link_libs.")
+
+_lib_paths = [os.path.join(_lib_dir, lib_name) for lib_name in _link_libs]
+for _lp in _lib_paths:
+    if not os.path.isfile(_lp):
+        raise Exception("hf_luisa_renderer: missing LuisaCompute link library: %s" % _lp)
+
+env_hf.Append(LIBPATH=[_lib_dir])
+env.Append(LINKFLAGS=_lib_paths)
+
+# Copy runtime DLLs next to Godot's output binary in engine/godot/bin/.
+import methods
+
+_runtime_dlls = list(_consumer.get("runtime_dlls") or [])
+
+
+def _make_dll_copy_action(src_path):
+    def _action(target, source, env):
+        dst = target[0].abspath
+        if not os.path.isfile(src_path):
+            raise Exception("hf_luisa_renderer: missing LuisaCompute runtime DLL: %s" % src_path)
+        if (
+            os.path.isfile(dst)
+            and os.path.getmtime(dst) == os.path.getmtime(src_path)
+            and os.path.getsize(dst) == os.path.getsize(src_path)
+        ):
+            return
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src_path, dst)
+
+    return _action
+
+
+for _dll_name in _runtime_dlls:
+    _src_dll = os.path.join(_bin_dir, _dll_name)
+    env_hf.CommandNoCache(
+        "#bin/" + _dll_name,
+        [],
+        methods.Run(env_hf, _make_dll_copy_action(_src_dll), "$GENCOMSTR"),
+    )
+
+module_obj = []
+env_hf.add_source_files(module_obj, "*.cpp")
+env.modules_sources += module_obj

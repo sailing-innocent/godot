@@ -162,6 +162,10 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	bool buffer_device_address_support = false;
 	bool vulkan_memory_model_support = false;
 	bool vulkan_memory_model_device_scope_support = false;
+	bool synchronization_2_support = false;
+	bool timeline_semaphore_support = false;
+	bool scalar_block_layout_support = false;
+	bool host_query_reset_support = false;
 	AccelerationStructureCapabilities acceleration_structure_capabilities;
 	bool ray_query_support = false;
 	RaytracingCapabilities raytracing_capabilities;

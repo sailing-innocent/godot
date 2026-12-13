@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="HFLuisaRenderer" inherits="Object" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
+	<brief_description>
+		HatFactory single-VkDevice LuisaCompute (Vulkan 1.4 + Strict XIR) whitebox SDF renderer singleton.
+	</brief_description>
+	<description>
+		Imports Godot's live Vulkan 1.4/1.3 VkInstance, VkPhysicalDevice, VkDevice, and VkQueue into LuisaCompute's Vulkan backend, dispatches Strict-XIR compute shaders into a shared VkImage, and exposes it zero-copy to Godot via [Texture2DRD].
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="initialize">
+			<return type="bool" />
+			<param index="0" name="width" type="int" default="1280" />
+			<param index="1" name="height" type="int" default="720" />
+			<description>
+				Initializes the shared LuisaCompute Vulkan device, compiles the whitebox SDF kernel, and allocates the shared output texture.
+			</description>
+		</method>
+		<method name="resize">
+			<return type="bool" />
+			<param index="0" name="width" type="int" />
+			<param index="1" name="height" type="int" />
+			<description>
+				Resizes the shared output VkImage and updates the [Texture2DRD] binding.
+			</description>
+		</method>
+		<method name="render_frame">
+			<return type="void" />
+			<param index="0" name="time_sec" type="float" />
+			<description>
+				Dispatches one whitebox SDF frame on the render thread with zero CPU readback.
+			</description>
+		</method>
+		<method name="shutdown">
+			<return type="void" />
+			<description>
+				Synchronizes the GPU stream and releases all LuisaCompute and RenderingDevice wrapper resources before Vulkan device destruction.
+			</description>
+		</method>
+		<method name="is_initialized" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] when the LuisaCompute device and whitebox pipeline are active.
+			</description>
+		</method>
+		<method name="get_output_texture" qualifiers="const">
+			<return type="Texture2DRD" />
+			<description>
+				Returns the [Texture2DRD] backed zero-copy by LuisaCompute's shared output VkImage.
+			</description>
+		</method>
+		<method name="get_output_rd_rid" qualifiers="const">
+			<return type="RID" />
+			<description>
+				Returns the [RenderingDevice] extension texture RID wrapping LuisaCompute's output VkImage.
+			</description>
+		</method>
+		<method name="set_camera">
+			<return type="void" />
+			<param index="0" name="yaw" type="float" />
+			<param index="1" name="pitch_deg" type="float" />
+			<param index="2" name="dist" type="float" />
+			<description>
+				Updates the whitebox SDF orbit camera parameters.
+			</description>
+		</method>
+		<method name="set_whitebox_params">
+			<return type="void" />
+			<param index="0" name="wetness" type="float" />
+			<param index="1" name="hat_tilt_deg" type="float" />
+			<param index="2" name="stop_motion_12fps" type="bool" />
+			<param index="3" name="show_normals" type="bool" />
+			<description>
+				Updates real-time whitebox SDF clay deformation, hat tilt, 12fps stop-motion quantization, and normal debug shading parameters.
+			</description>
+		</method>
+		<method name="get_stats" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+				Returns runtime telemetry including negotiated Vulkan API version, resolution, shader compile time, and frame count.
+			</description>
+		</method>
+		<method name="run_self_test">
+			<return type="bool" />
+			<param index="0" name="width" type="int" default="256" />
+			<param index="1" name="height" type="int" default="256" />
+			<description>
+				Runs an automated end-to-end Gate 1A whitebox SDF render and pixel verification test.
+			</description>
+		</method>
+	</methods>
+</class>

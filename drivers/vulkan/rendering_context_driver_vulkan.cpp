@@ -695,10 +695,18 @@ Error RenderingContextDriverVulkan::_initialize_instance() {
 		enabled_extension_names.push_back(extension_name.ptr());
 	}
 
-	// We'll set application version to the Vulkan version we're developing against, even if our instance is based on an older Vulkan
-	// version, devices can still support newer versions of Vulkan. The exception is when we're on Vulkan 1.0, we should not set this
-	// to anything but 1.0. Note that this value is only used by validation layers to warn us about version issues.
-	uint32_t application_api_version = instance_api_version == VK_API_VERSION_1_0 ? VK_API_VERSION_1_0 : VK_API_VERSION_1_2;
+	// HatFactory Spike 1 (ADR D-E2): promote application_api_version up to Vulkan 1.4
+	// (matching the loader/instance capability) so LuisaCompute can share this single VkInstance
+	// and VkDevice with full Vulkan 1.3/1.4 core commands and zero validation layer version warnings.
+	if (instance_api_version == VK_API_VERSION_1_0) {
+		application_api_version = VK_API_VERSION_1_0;
+	} else if (instance_api_version >= VK_API_VERSION_1_4) {
+		application_api_version = VK_API_VERSION_1_4;
+	} else if (instance_api_version >= VK_API_VERSION_1_3) {
+		application_api_version = VK_API_VERSION_1_3;
+	} else {
+		application_api_version = VK_API_VERSION_1_2;
+	}
 
 	CharString cs = GLOBAL_GET("application/config/name").operator String().utf8();
 	VkApplicationInfo app_info = {};

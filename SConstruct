@@ -362,6 +362,10 @@ opts.Add(BoolVariable("builtin_xatlas", "Use the built-in xatlas library", True)
 opts.Add(BoolVariable("builtin_zlib", "Use the built-in zlib library", True))
 opts.Add(BoolVariable("builtin_zstd", "Use the built-in Zstd library", True))
 
+# HatFactory LuisaCompute Vulkan 1.4 renderer module (consumes SDK manifest exported by tools/build_luisa.py).
+opts.Add(BoolVariable("hf_luisa_renderer", "Enable HatFactory LuisaCompute Vulkan 1.4 renderer module", False))
+opts.Add("hf_luisa_sdk_manifest", "Path to LuisaCompute SDK manifest.json exported by tools/build_luisa.py", "")
+
 # Compilation environment setup
 # CXX, CC, and LINK directly set the equivalent `env` values (which may still
 # be overridden for a specific platform), the lowercase ones are appended.
