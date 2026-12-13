@@ -5,6 +5,8 @@
 #include "hf_gbuffer_pipeline.h"
 #include "hf_gpu_profiler.h"
 #include "hf_luisa_vulkan_config_ext.h"
+#include "hf_scene_manager.h"
+#include "hf_sdf_ir.h"
 #include "hf_sparse_voxel_field.h"
 #include "hf_sparse_voxel_pipeline.h"
 #include "hf_voxel_types.h"
@@ -51,8 +53,9 @@ class HFLuisaRenderer : public Object {
 
 	HFGpuProfiler gpu_profiler;
 
-	// Spike 2 Primary 3-Cascade WorldBrickField + Unified 4-Pass G-Buffer Pipeline
+	// Spike 2 & 3 Primary 3-Cascade WorldBrickField + Dynamic HFSceneManager + Unified 4-Pass G-Buffer Pipeline
 	HFSparseVoxelField voxel_field;
+	HFSceneManager scene_manager;
 	HFGBufferPipeline gbuffer_pipeline;
 
 	// Spike 1 Legacy Compatibility Pipelines (lazy-initialized only when scene_mode 0/1 is active)
@@ -78,6 +81,9 @@ class HFLuisaRenderer : public Object {
 	Dictionary benchmark_result_cache;
 	Dictionary pick_result_cache;
 	Dictionary seam_result_cache;
+	Dictionary stamp_result_cache;
+	Dictionary silhouette_result_cache;
+	hf::HFWorldStampPod pending_stamp_pod;
 
 	bool initialized = false;
 	bool spike2_active = false;
@@ -110,6 +116,8 @@ private:
 	void _rt_save_screenshot(const String &p_path);
 	void _rt_pick_world_pos(float p_u, float p_v);
 	void _rt_probe_seam_continuity();
+	void _rt_stamp_blueprint_to_world();
+	void _rt_analyze_silhouette_metrics(int p_body_entity_id, int p_hat_entity_id);
 
 public:
 	static HFLuisaRenderer *get_singleton() { return singleton; }
@@ -151,6 +159,19 @@ public:
 	void clear_dynamic_voxels();
 	Dictionary pick_world_pos(const Vector2 &p_screen_uv);
 	Dictionary probe_seam_continuity();
+
+	// Spike 3 HF-DSL v1 Pure-Code Blueprint, 4-Level Socket Scene Graph, Static Stamping & Silhouette API
+	void set_world_variant(int p_variant);
+	bool register_blueprint(const String &p_id, const Dictionary &p_ir_dict);
+	Dictionary reload_blueprint(const String &p_id, const Dictionary &p_ir_dict);
+	int spawn_instance(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg = Vector3(), float p_scale = 1.0f, int p_parent_id = 0, const String &p_socket_name = String(), int p_mat_override = -1, int p_part_id = 0, float p_smin_world_k = 0.0f);
+	bool remove_instance(int p_instance_id);
+	void clear_instances();
+	bool update_instance_transform(int p_instance_id, const Vector3 &p_pos, const Vector3 &p_rot_deg, float p_scale = 1.0f);
+	bool attach_to_socket(int p_instance_id, int p_parent_id, const String &p_socket_name, const Vector3 &p_local_pos = Vector3(), const Vector3 &p_local_rot_deg = Vector3(), float p_scale = 1.0f);
+	Dictionary stamp_blueprint_to_world(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg = Vector3(), float p_scale = 1.0f, const String &p_combine_op = String("smin"), float p_smooth_k = 0.14f, int p_mat_override = -1, bool p_revert_only = false);
+	Dictionary analyze_silhouette_metrics(int p_body_entity_id = 0, int p_hat_entity_id = 0);
+	Dictionary get_scene_stats() const;
 
 	// GPU Timestamp Profiler & Benchmark API
 	void reset_profiler();

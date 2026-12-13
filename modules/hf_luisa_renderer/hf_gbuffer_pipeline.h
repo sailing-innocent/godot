@@ -1,5 +1,7 @@
 #pragma once
 
+#include "hf_scene_manager.h"
+#include "hf_sdf_ir.h"
 #include "hf_sparse_voxel_field.h"
 #include "hf_voxel_types.h"
 
@@ -13,13 +15,14 @@ template <typename T>
 class Image;
 } // namespace luisa::compute
 
-// Render Spike 2 Unified G-Buffer & 4-Pass Strict-XIR Pipeline (HFGBufferPipeline).
+// Render Spike 2 & 3 Unified G-Buffer & 4-Pass Strict-XIR Pipeline (HFGBufferPipeline).
 //
-// Pass Architecture (Spike 2 Section II.3):
+// Pass Architecture (Spike 2 Section II.3 + Spike 3 Section II.3):
 //   Pass 0 · DirtyBrickUpdate      (delegated to HFSparseVoxelField)
-//   Pass 1 · SparseVoxelVisibility (3-Cascade TopGrid+CoarseDist DDA + trilinear march -> Unified G-Buffer)
-//   Pass 2 · BaseShadingAndShadow  (Multi-cascade soft shadow + 5-step Cone AO + graybox clay shading -> lit_hdr)
-//   Pass 3 · DebugOverlayAndPresent(Lit/Normals/BrickHeatmap/RaySteps/CascadeLOD/EnvChannels/CurvAO -> shared VkImage)
+//   Pass 0.5 · TileInstanceCull    (delegated to HFSceneManager -> 16x16 screen tile lists, timed in primary_prep_ms)
+//   Pass 1 · SparseVoxelVisibility (3-Cascade WorldBrickField + 16x16 Tiled Dynamic SDF/LocalBrick -> Unified G-Buffer)
+//   Pass 2 · BaseShadingAndShadow  (Multi-cascade + Tiled Dynamic Soft Shadow + 5-step Cone AO + 12-Mat Shading -> lit_hdr)
+//   Pass 3 · DebugOverlayAndPresent(Lit/Normals/BrickHeatmap/RaySteps/CascadeLOD/EnvChannels/CurvAO/Silhouette/EntityID/Sil64)
 //
 // Unified G-Buffer Contract (locked for Spikes 2..7):
 //   GBuf0 : Depth (R32F) + Entity/PartID (R32U)
@@ -45,11 +48,12 @@ public:
 	void release() noexcept;
 	bool is_ready() const noexcept;
 
-	// Dispatch all 4 passes (Pass 0 -> Pass 1 -> Pass 2 -> Pass 3) into a single async CommandList,
+	// Dispatch all passes (Pass 0 -> TileCull -> Pass 1 -> Pass 2 -> Pass 3) into a single async CommandList,
 	// inserting Vulkan GPU Timestamp markers between every pass when p_markers is non-null.
 	void dispatch_frame(
 			luisa::compute::Stream &p_stream,
 			HFSparseVoxelField &p_field,
+			HFSceneManager &p_scene,
 			luisa::compute::Image<float> &p_output,
 			uint32_t p_width,
 			uint32_t p_height,
@@ -69,6 +73,13 @@ public:
 	hf::HFSeamContinuityReport probe_seam_continuity(
 			luisa::compute::Stream &p_stream,
 			const hf::HFSpike2Params &p_params);
+
+	// Spike 3 ART-BENCH-02 GPU Silhouette Analyzer:
+	// Counts exact body/hat pixels from current gbuf0_entity and rasterizes normalized 64x64 mask.
+	hf::HFSilhouetteAnalysisResult analyze_silhouette_metrics(
+			luisa::compute::Stream &p_stream,
+			uint32_t p_body_entity_id,
+			uint32_t p_hat_entity_id);
 
 	uint32_t get_vram_gbuffer_mb() const noexcept;
 	double get_compile_ms() const noexcept;

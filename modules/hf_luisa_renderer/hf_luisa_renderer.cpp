@@ -108,6 +108,372 @@ static uint32_t parse_brush_op(const Variant &v) {
 	return static_cast<uint32_t>(CLAMP(int(v), 0, 8));
 }
 
+static constexpr float kDeg2Rad = 0.017453292519943295f;
+
+static bool extract_vec3(const Variant &v, float out[3], float def_x = 0.0f, float def_y = 0.0f, float def_z = 0.0f) {
+	out[0] = def_x;
+	out[1] = def_y;
+	out[2] = def_z;
+	if (v.get_type() == Variant::VECTOR3) {
+		Vector3 vec = v;
+		out[0] = vec.x;
+		out[1] = vec.y;
+		out[2] = vec.z;
+		return true;
+	}
+	if (v.get_type() == Variant::ARRAY) {
+		Array arr = v;
+		if (arr.size() >= 3) {
+			out[0] = float(arr[0]);
+			out[1] = float(arr[1]);
+			out[2] = float(arr[2]);
+			return true;
+		}
+	}
+	if (v.get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+		PackedFloat32Array arr = v;
+		if (arr.size() >= 3) {
+			out[0] = arr[0];
+			out[1] = arr[1];
+			out[2] = arr[2];
+			return true;
+		}
+	}
+	if (v.get_type() == Variant::FLOAT || v.get_type() == Variant::INT) {
+		float s = float(v);
+		out[0] = s;
+		out[1] = s;
+		out[2] = s;
+		return true;
+	}
+	return false;
+}
+
+static uint32_t parse_variant_mat_id(const Variant &v, uint32_t p_default) {
+	if (v.get_type() == Variant::STRING || v.get_type() == Variant::STRING_NAME) {
+		CharString utf8 = String(v).utf8();
+		return hf::parse_asset_mat_id(std::string(utf8.get_data()));
+	}
+	if (v.get_type() == Variant::INT || v.get_type() == Variant::FLOAT) {
+		return static_cast<uint32_t>(CLAMP(int(v), 0, 11));
+	}
+	return p_default;
+}
+
+static uint32_t parse_variant_combine_op(const Variant &v) {
+	if (v.get_type() == Variant::STRING || v.get_type() == Variant::STRING_NAME) {
+		CharString utf8 = String(v).utf8();
+		return hf::parse_sdf_combine_op(std::string(utf8.get_data()));
+	}
+	if (v.get_type() == Variant::INT || v.get_type() == Variant::FLOAT) {
+		return static_cast<uint32_t>(CLAMP(int(v), 0, 6));
+	}
+	return hf::HF_CSG_UNION;
+}
+
+static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, hf::HFBlueprintPod &r_bp, String &r_err) {
+	r_bp = hf::HFBlueprintPod();
+	String bp_id = p_id;
+	if (bp_id.is_empty() && p_dict.has("blueprint_id")) {
+		bp_id = String(p_dict["blueprint_id"]);
+	}
+	if (bp_id.is_empty()) {
+		r_err = "blueprint_id is empty";
+		return false;
+	}
+	r_bp.blueprint_id = std::string(bp_id.utf8().get_data());
+
+	if (p_dict.has("category")) {
+		r_bp.category = std::string(String(p_dict["category"]).utf8().get_data());
+	}
+	if (p_dict.has("bounds_min")) {
+		extract_vec3(p_dict["bounds_min"], r_bp.bounds_min, -1.0f, -1.0f, -1.0f);
+	}
+	if (p_dict.has("bounds_max")) {
+		extract_vec3(p_dict["bounds_max"], r_bp.bounds_max, 1.0f, 1.0f, 1.0f);
+	}
+	if (p_dict.has("rigid")) {
+		r_bp.rigid = bool(p_dict["rigid"]);
+	}
+	if (p_dict.has("allow_brick_cache")) {
+		r_bp.allow_brick_cache = bool(p_dict["allow_brick_cache"]);
+	}
+	if (p_dict.has("default_mat")) {
+		r_bp.default_mat_id = parse_variant_mat_id(p_dict["default_mat"], hf::HF_AMAT_LIVE_CLAY);
+	} else if (p_dict.has("default_mat_id")) {
+		r_bp.default_mat_id = parse_variant_mat_id(p_dict["default_mat_id"], hf::HF_AMAT_LIVE_CLAY);
+	}
+
+	// Parse named sockets (supports both Dictionary { name: { pos, rot_deg } } and Array [ { name, pos, rot_deg } ])
+	if (p_dict.has("sockets")) {
+		Variant sv = p_dict["sockets"];
+		if (sv.get_type() == Variant::DICTIONARY) {
+			Dictionary sd = sv;
+			Array keys = sd.keys();
+			for (int i = 0; i < keys.size(); ++i) {
+				String sname = String(keys[i]);
+				Variant sval = sd[keys[i]];
+				hf::HFSocketPod sp;
+				sp.name = std::string(sname.utf8().get_data());
+				if (sval.get_type() == Variant::DICTIONARY) {
+					Dictionary sinfo = sval;
+					if (sinfo.has("pos")) {
+						extract_vec3(sinfo["pos"], sp.pos);
+					}
+					if (sinfo.has("rot_deg")) {
+						float rd[3];
+						extract_vec3(sinfo["rot_deg"], rd);
+						sp.rot_rad[0] = rd[0] * kDeg2Rad;
+						sp.rot_rad[1] = rd[1] * kDeg2Rad;
+						sp.rot_rad[2] = rd[2] * kDeg2Rad;
+					}
+				} else {
+					extract_vec3(sval, sp.pos);
+				}
+				r_bp.sockets.push_back(sp);
+			}
+		} else if (sv.get_type() == Variant::ARRAY) {
+			Array sarr = sv;
+			for (int i = 0; i < sarr.size(); ++i) {
+				if (sarr[i].get_type() != Variant::DICTIONARY) {
+					continue;
+				}
+				Dictionary sinfo = sarr[i];
+				hf::HFSocketPod sp;
+				sp.name = std::string(String(sinfo.get("name", "")).utf8().get_data());
+				if (sinfo.has("pos")) {
+					extract_vec3(sinfo["pos"], sp.pos);
+				}
+				if (sinfo.has("rot_deg")) {
+					float rd[3];
+					extract_vec3(sinfo["rot_deg"], rd);
+					sp.rot_rad[0] = rd[0] * kDeg2Rad;
+					sp.rot_rad[1] = rd[1] * kDeg2Rad;
+					sp.rot_rad[2] = rd[2] * kDeg2Rad;
+				}
+				r_bp.sockets.push_back(sp);
+			}
+		}
+	}
+
+	if (!p_dict.has("ops") || p_dict["ops"].get_type() != Variant::ARRAY) {
+		r_err = "missing ops array";
+		return false;
+	}
+	Array ops_arr = p_dict["ops"];
+	r_bp.ops.reserve(static_cast<size_t>(ops_arr.size()));
+	for (int i = 0; i < ops_arr.size(); ++i) {
+		if (ops_arr[i].get_type() != Variant::DICTIONARY) {
+			r_err = vformat("op[%d] is not a Dictionary", i);
+			return false;
+		}
+		Dictionary od = ops_arr[i];
+		hf::HFSdfOpPod op;
+		op.mat_id = r_bp.default_mat_id;
+
+		Variant ov = od.has("op") ? od["op"] : (od.has("type") ? od["type"] : Variant("SPHERE"));
+		if (ov.get_type() == Variant::STRING || ov.get_type() == Variant::STRING_NAME) {
+			CharString utf8 = String(ov).utf8();
+			op.op_code = hf::parse_sdf_op_code(std::string(utf8.get_data()));
+		} else {
+			op.op_code = static_cast<uint32_t>(int(ov));
+		}
+
+		if (od.has("combine")) {
+			op.combine_op = parse_variant_combine_op(od["combine"]);
+		} else if (od.has("csg")) {
+			op.combine_op = parse_variant_combine_op(od["csg"]);
+		}
+		if (od.has("mat")) {
+			op.mat_id = parse_variant_mat_id(od["mat"], r_bp.default_mat_id);
+		} else if (od.has("mat_id")) {
+			op.mat_id = parse_variant_mat_id(od["mat_id"], r_bp.default_mat_id);
+		}
+
+		// Optional raw p0/p1/p2 arrays (for direct IR serialization)
+		auto read_raw4 = [&](const char *key, float dst[4]) {
+			if (od.has(key) && od[key].get_type() == Variant::ARRAY) {
+				Array a = od[key];
+				for (int j = 0; j < MIN(a.size(), 4); ++j) {
+					dst[j] = float(a[j]);
+				}
+			}
+		};
+		read_raw4("p0", op.p0);
+		read_raw4("p1", op.p1);
+		read_raw4("p2", op.p2);
+		if (od.has("aux")) {
+			op.aux = static_cast<uint32_t>(int(od["aux"]));
+		}
+
+		// Common smoothing / chamfer k
+		if (od.has("k")) {
+			op.p2[3] = float(od["k"]);
+		} else if (od.has("smooth_k")) {
+			op.p2[3] = float(od["smooth_k"]);
+		} else if (od.has("bevel")) {
+			op.p2[3] = float(od["bevel"]);
+		}
+
+		// Ergonomic per-opcode parameter extraction
+		switch (op.op_code) {
+			case hf::HF_OP_SPHERE: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("r")) op.p0[3] = float(od["r"]);
+				else if (od.has("radius")) op.p0[3] = float(od["radius"]);
+			} break;
+			case hf::HF_OP_ELLIPSOID: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("radii")) extract_vec3(od["radii"], op.p1, 0.25f, 0.25f, 0.25f);
+				else if (od.has("size")) extract_vec3(od["size"], op.p1, 0.25f, 0.25f, 0.25f);
+			} break;
+			case hf::HF_OP_CAPSULE: {
+				if (od.has("a")) extract_vec3(od["a"], op.p0);
+				else if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("b")) extract_vec3(od["b"], op.p1);
+				else if (od.has("pos_b")) extract_vec3(od["pos_b"], op.p1);
+				if (od.has("r")) op.p0[3] = float(od["r"]);
+				else if (od.has("radius")) op.p0[3] = float(od["radius"]);
+			} break;
+			case hf::HF_OP_ROUNDED_CONE: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("h")) op.p0[3] = float(od["h"]);
+				else if (od.has("half_height")) op.p0[3] = float(od["half_height"]);
+				if (od.has("r1")) op.p1[0] = float(od["r1"]);
+				else if (od.has("r_bottom")) op.p1[0] = float(od["r_bottom"]);
+				if (od.has("r2")) op.p1[1] = float(od["r2"]);
+				else if (od.has("r_top")) op.p1[1] = float(od["r_top"]);
+				if (od.has("round")) op.p1[3] = float(od["round"]);
+				else if (od.has("r_round")) op.p1[3] = float(od["r_round"]);
+			} break;
+			case hf::HF_OP_ROUNDED_BOX: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("size")) extract_vec3(od["size"], op.p1, 0.25f, 0.25f, 0.25f);
+				else if (od.has("half_extents")) extract_vec3(od["half_extents"], op.p1, 0.25f, 0.25f, 0.25f);
+				if (od.has("round")) op.p1[3] = float(od["round"]);
+				else if (od.has("r")) op.p1[3] = float(od["r"]);
+			} break;
+			case hf::HF_OP_TORUS: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("major_r")) op.p0[3] = float(od["major_r"]);
+				else if (od.has("R")) op.p0[3] = float(od["R"]);
+				if (od.has("minor_r")) op.p1[0] = float(od["minor_r"]);
+				else if (od.has("r")) op.p1[0] = float(od["r"]);
+			} break;
+			case hf::HF_OP_HEX_PRISM: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("r")) op.p0[3] = float(od["r"]);
+				else if (od.has("radius")) op.p0[3] = float(od["radius"]);
+				if (od.has("h")) op.p1[0] = float(od["h"]);
+				else if (od.has("half_height")) op.p1[0] = float(od["half_height"]);
+				if (od.has("round")) op.p1[3] = float(od["round"]);
+			} break;
+			case hf::HF_OP_GEAR_WHEEL: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("pitch_r")) op.p0[3] = float(od["pitch_r"]);
+				else if (od.has("r")) op.p0[3] = float(od["r"]);
+				if (od.has("half_thickness")) op.p1[0] = float(od["half_thickness"]);
+				else if (od.has("h")) op.p1[0] = float(od["h"]);
+				if (od.has("tooth_depth")) op.p1[1] = float(od["tooth_depth"]);
+				if (od.has("bore_r")) op.p1[2] = float(od["bore_r"]);
+				if (od.has("teeth")) op.p1[3] = float(od["teeth"]);
+				else if (od.has("n_teeth")) op.p1[3] = float(od["n_teeth"]);
+			} break;
+			case hf::HF_OP_SPLINE_TUBE: {
+				if (od.has("a")) extract_vec3(od["a"], op.p0);
+				if (od.has("b")) extract_vec3(od["b"], op.p1);
+				if (od.has("c")) extract_vec3(od["c"], op.p2);
+				if (od.has("r0")) op.p0[3] = float(od["r0"]);
+				else if (od.has("r")) op.p0[3] = float(od["r"]);
+				if (od.has("r1")) op.p1[3] = float(od["r1"]);
+			} break;
+			case hf::HF_OP_ASYM_WARP: {
+				if (od.has("seed")) op.p0[3] = float(od["seed"]);
+				if (od.has("amp")) {
+					Variant av = od["amp"];
+					if (av.get_type() == Variant::FLOAT || av.get_type() == Variant::INT) {
+						float a = float(av);
+						op.p1[0] = a;
+						op.p1[1] = a * 0.65f;
+						op.p1[2] = a * 0.40f;
+					} else {
+						extract_vec3(av, op.p1, 0.01f, 0.008f, 0.005f);
+					}
+				}
+				if (od.has("freq")) op.p1[3] = float(od["freq"]);
+				else if (op.p1[3] < 0.1f) op.p1[3] = 5.0f;
+			} break;
+			case hf::HF_OP_THUMB_INDENT: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("r")) op.p0[3] = float(od["r"]);
+				else if (od.has("radius")) op.p0[3] = float(od["radius"]);
+				op.combine_op = hf::HF_CSG_SMAX;
+			} break;
+			case hf::HF_OP_CLAY_ROUND: {
+				if (od.has("r")) op.p0[3] = float(od["r"]);
+				else if (od.has("radius")) op.p0[3] = float(od["radius"]);
+			} break;
+			case hf::HF_OP_SHELL_OFFSET: {
+				if (od.has("offset")) op.p0[3] = float(od["offset"]);
+				if (od.has("thickness")) op.p1[3] = float(od["thickness"]);
+				else if (od.has("wall")) op.p1[3] = float(od["wall"]);
+			} break;
+			case hf::HF_OP_SYMMETRY_MIRROR: {
+				if (od.has("pivot")) extract_vec3(od["pivot"], op.p0);
+				else if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("axes")) {
+					Variant ax = od["axes"];
+					if (ax.get_type() == Variant::STRING || ax.get_type() == Variant::STRING_NAME) {
+						String s = String(ax).to_lower();
+						uint32_t m = 0u;
+						if (s.contains("x")) m |= 1u;
+						if (s.contains("y")) m |= 2u;
+						if (s.contains("z")) m |= 4u;
+						op.aux = m;
+					} else {
+						op.aux = static_cast<uint32_t>(int(ax));
+					}
+				} else if (od.has("mask")) {
+					op.aux = static_cast<uint32_t>(int(od["mask"]));
+				}
+			} break;
+			case hf::HF_OP_POLAR_REPEAT: {
+				if (od.has("center")) extract_vec3(od["center"], op.p0);
+				else if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("count")) op.p1[3] = float(od["count"]);
+				else if (od.has("n")) op.p1[3] = float(od["n"]);
+				if (od.has("radius_offset")) op.p2[0] = float(od["radius_offset"]);
+				if (od.has("phase_deg")) op.p2[1] = float(od["phase_deg"]) * kDeg2Rad;
+				else if (od.has("phase")) op.p2[1] = float(od["phase"]);
+			} break;
+			case hf::HF_OP_LOCAL_XFORM: {
+				bool active = true;
+				if (od.has("reset") && bool(od["reset"])) active = false;
+				if (od.has("active")) active = bool(od["active"]);
+				op.aux = active ? 1u : 0u;
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("rot_deg")) {
+					float rd[3];
+					extract_vec3(od["rot_deg"], rd);
+					op.p1[0] = rd[0] * kDeg2Rad;
+					op.p1[1] = rd[1] * kDeg2Rad;
+					op.p1[2] = rd[2] * kDeg2Rad;
+				}
+				if (od.has("scale")) extract_vec3(od["scale"], op.p2, 1.0f, 1.0f, 1.0f);
+				else {
+					op.p2[0] = 1.0f;
+					op.p2[1] = 1.0f;
+					op.p2[2] = 1.0f;
+				}
+			} break;
+			default:
+				break;
+		}
+		r_bp.ops.push_back(op);
+	}
+	return true;
+}
+
 } // namespace
 
 HFLuisaRenderer *HFLuisaRenderer::singleton = nullptr;
@@ -226,6 +592,13 @@ bool HFLuisaRenderer::_ensure_active_pipeline_rt(uint32_t p_scene_mode) {
 			}
 			shader_compile_ms += c1;
 		}
+		if (!scene_manager.is_ready()) {
+			double c_sc = 0.0;
+			if (!scene_manager.initialize(*luisa_device, &c_sc)) {
+				return false;
+			}
+			shader_compile_ms += c_sc;
+		}
 		if (!gbuffer_pipeline.is_ready()) {
 			double c2 = 0.0;
 			if (!gbuffer_pipeline.initialize(*luisa_device, &c2)) {
@@ -243,9 +616,10 @@ bool HFLuisaRenderer::_ensure_active_pipeline_rt(uint32_t p_scene_mode) {
 	}
 
 	// Spike 1 legacy compatibility mode (scene_mode == 0 or 1)
-	if (gbuffer_pipeline.is_ready() || voxel_field.is_ready()) {
+	if (gbuffer_pipeline.is_ready() || scene_manager.is_ready() || voxel_field.is_ready()) {
 		luisa_stream->synchronize();
 		gbuffer_pipeline.release();
+		scene_manager.release();
 		voxel_field.release();
 	}
 	if (!sparse_pipeline.is_ready()) {
@@ -438,7 +812,7 @@ void HFLuisaRenderer::_dispatch_frame_rt(float p_time_sec, bool p_synchronize) {
 			meta.active_bricks = ws.active_bricks_total;
 			meta.dirty_bricks = ws.dirty_bricks_last;
 			meta.visible_bricks = ws.active_bricks_total;
-			meta.vram_total_mb = ws.vram_total_mb + gbuffer_pipeline.get_vram_gbuffer_mb();
+			meta.vram_total_mb = ws.vram_total_mb + gbuffer_pipeline.get_vram_gbuffer_mb() + scene_manager.get_stats().vram_scene_mb;
 			markers.user = &gpu_profiler;
 			markers.slot = gpu_profiler.begin_frame(meta);
 			markers.begin_cmd = &hf_profiler_begin_cb;
@@ -449,6 +823,7 @@ void HFLuisaRenderer::_dispatch_frame_rt(float p_time_sec, bool p_synchronize) {
 		gbuffer_pipeline.dispatch_frame(
 				*luisa_stream,
 				voxel_field,
+				scene_manager,
 				*output_image,
 				output_width,
 				output_height,
@@ -541,6 +916,7 @@ void HFLuisaRenderer::_rt_step_frames(int p_count, float p_dt) {
 	luisa_stream->synchronize();
 	if (spike2_active) {
 		voxel_field.refresh_gpu_counters(*luisa_stream);
+		scene_manager.refresh_gpu_counters(*luisa_stream);
 	} else {
 		sparse_pipeline.refresh_gpu_counters(*luisa_stream);
 	}
@@ -625,6 +1001,7 @@ void HFLuisaRenderer::_rt_harvest_profiler() {
 		luisa_stream->synchronize();
 		if (spike2_active && voxel_field.is_ready()) {
 			voxel_field.refresh_gpu_counters(*luisa_stream);
+			scene_manager.refresh_gpu_counters(*luisa_stream);
 		} else if (sparse_pipeline.is_ready()) {
 			sparse_pipeline.refresh_gpu_counters(*luisa_stream);
 		}
@@ -637,9 +1014,20 @@ void HFLuisaRenderer::_rt_export_json(const String &p_path) {
 	HFGpuProfiler::ExportExtraInfo extra;
 	if (spike2_active && voxel_field.is_ready()) {
 		hf::HFWorldFieldStats ws = voxel_field.get_stats();
+		hf::HFSceneManagerStats sc = scene_manager.get_stats();
 		uint32_t gb_mb = gbuffer_pipeline.get_vram_gbuffer_mb();
-		extra.spike_id = "spike-02";
-		extra.scene_id = "ts_02_sparse_voxel_sandbox";
+		uint32_t svar = 0u;
+		{
+			MutexLock lock(params_mtx);
+			svar = spike2_params.scene_variant;
+		}
+		if (svar == 1u || svar == 2u) {
+			extra.spike_id = "spike-03";
+			extra.scene_id = "ts_03_dsl_scene_workbench";
+		} else {
+			extra.spike_id = "spike-02";
+			extra.scene_id = "ts_02_sparse_voxel_sandbox";
+		}
 		extra.logical_voxels = ws.logical_voxels;
 		extra.logical_bricks = ws.logical_bricks;
 		extra.pool_capacity = ws.pool_capacity;
@@ -652,8 +1040,8 @@ void HFLuisaRenderer::_rt_export_json(const String &p_path) {
 		extra.reclaimed_bricks_total = ws.reclaimed_bricks_total;
 		extra.vram_brick_pool_mb = ws.vram_sdf_atlas_mb + ws.vram_attr_atlas_mb + ws.vram_index_queues_mb;
 		extra.vram_gbuffer_mb = gb_mb;
-		extra.vram_splat_mb = 0u;
-		extra.vram_total_mb = extra.vram_brick_pool_mb + gb_mb;
+		extra.vram_splat_mb = sc.vram_scene_mb;
+		extra.vram_total_mb = extra.vram_brick_pool_mb + gb_mb + sc.vram_scene_mb;
 	} else {
 		HFSparseVoxelStats vs = sparse_pipeline.get_stats();
 		extra.spike_id = "spike-01";
@@ -754,6 +1142,7 @@ void HFLuisaRenderer::_rt_run_benchmark(int p_scene_mode, int p_render_mode, int
 	luisa_stream->synchronize();
 	if (spike2_active) {
 		voxel_field.refresh_gpu_counters(*luisa_stream);
+		scene_manager.refresh_gpu_counters(*luisa_stream);
 	} else {
 		sparse_pipeline.refresh_gpu_counters(*luisa_stream);
 	}
@@ -831,6 +1220,62 @@ void HFLuisaRenderer::_rt_probe_seam_continuity() {
 	}
 	MutexLock lock(params_mtx);
 	seam_result_cache = out;
+}
+
+void HFLuisaRenderer::_rt_stamp_blueprint_to_world() {
+	Dictionary out;
+	out["ok"] = false;
+	out["stamp_ms"] = 0.0;
+	if (initialized && luisa_stream) {
+		hf::HFSpike2Params s2_snap;
+		hf::HFWorldStampPod stamp_snap;
+		{
+			MutexLock lock(params_mtx);
+			s2_snap = spike2_params;
+			stamp_snap = pending_stamp_pod;
+		}
+		if (_ensure_active_pipeline_rt(2u) && voxel_field.is_ready() && scene_manager.is_ready()) {
+			shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+			double ms = voxel_field.stamp_world_from_scene(*luisa_stream, scene_manager, stamp_snap, s2_snap);
+			if (ms >= 0.0) {
+				out["ok"] = true;
+				out["stamp_ms"] = ms;
+			}
+		}
+	}
+	MutexLock lock(params_mtx);
+	stamp_result_cache = out;
+}
+
+void HFLuisaRenderer::_rt_analyze_silhouette_metrics(int p_body_entity_id, int p_hat_entity_id) {
+	Dictionary out;
+	out["body_pixels"] = 0;
+	out["hat_pixels"] = 0;
+	out["total_pixels"] = 0;
+	out["hat_area_ratio"] = 0.0;
+	out["mask_64x64"] = PackedByteArray();
+	if (initialized && luisa_stream && spike2_active && gbuffer_pipeline.is_ready()) {
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+		hf::HFSilhouetteAnalysisResult res = gbuffer_pipeline.analyze_silhouette_metrics(
+				*luisa_stream,
+				static_cast<uint32_t>(MAX(p_body_entity_id, 0)),
+				static_cast<uint32_t>(MAX(p_hat_entity_id, 0)));
+		out["body_pixels"] = static_cast<int>(res.body_pixels);
+		out["hat_pixels"] = static_cast<int>(res.hat_pixels);
+		out["total_pixels"] = static_cast<int>(res.total_pixels);
+		out["hat_area_ratio"] = res.hat_area_ratio;
+		out["bbox"] = Rect2i(
+				int(res.bbox_min_x),
+				int(res.bbox_min_y),
+				(res.bbox_max_x >= res.bbox_min_x) ? int(res.bbox_max_x - res.bbox_min_x + 1u) : 0,
+				(res.bbox_max_y >= res.bbox_min_y) ? int(res.bbox_max_y - res.bbox_min_y + 1u) : 0);
+		PackedByteArray mask;
+		mask.resize(4096);
+		memcpy(mask.ptrw(), res.mask_64x64.data(), 4096);
+		out["mask_64x64"] = mask;
+	}
+	MutexLock lock(params_mtx);
+	silhouette_result_cache = out;
 }
 
 void HFLuisaRenderer::_rt_run_self_test() {
@@ -939,8 +1384,16 @@ Dictionary HFLuisaRenderer::_build_perf_dict_locked() const {
 		d["vram_attr_atlas_mb"] = static_cast<int>(ws.vram_attr_atlas_mb);
 		d["vram_brick_pool_mb"] = static_cast<int>(pool_mb);
 		d["vram_gbuffer_mb"] = static_cast<int>(gb_mb);
+		hf::HFSceneManagerStats sc = scene_manager.get_stats();
+		d["vram_scene_mb"] = static_cast<int>(sc.vram_scene_mb);
 		d["vram_splat_mb"] = 0;
-		d["vram_total_mb"] = static_cast<int>(pool_mb + gb_mb);
+		d["vram_total_mb"] = static_cast<int>(pool_mb + gb_mb + sc.vram_scene_mb);
+		d["active_instances"] = static_cast<int>(sc.active_instances);
+		d["visible_instances_last"] = static_cast<int>(sc.visible_instances_last);
+		d["blueprint_count"] = static_cast<int>(sc.blueprint_count);
+		d["baked_local_bricks"] = static_cast<int>(sc.baked_local_bricks);
+		d["last_cpu_sync_ms"] = sc.last_cpu_sync_ms;
+		d["last_reload_ms"] = sc.last_reload_ms;
 	} else {
 		HFSparseVoxelStats vs = sparse_pipeline.get_stats();
 		d["logical_voxels"] = static_cast<int64_t>(vs.logical_voxels);
@@ -1068,6 +1521,7 @@ void HFLuisaRenderer::shutdown() {
 	gpu_profiler.destroy();
 	_destroy_output_rt();
 	gbuffer_pipeline.release();
+	scene_manager.release();
 	voxel_field.release();
 	sparse_pipeline.release();
 	whitebox_pipeline.release();
@@ -1159,7 +1613,7 @@ void HFLuisaRenderer::set_debug_view(int p_view_mode) {
 void HFLuisaRenderer::set_debug_view_mode(int p_view_mode) {
 	MutexLock lock(params_mtx);
 	sparse_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 4));
-	spike2_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 6));
+	spike2_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 9));
 }
 
 void HFLuisaRenderer::set_stress_brushes_enabled(bool p_enabled) {
@@ -1298,6 +1752,179 @@ Dictionary HFLuisaRenderer::probe_seam_continuity() {
 	}
 	MutexLock lock(params_mtx);
 	return seam_result_cache;
+}
+
+void HFLuisaRenderer::set_world_variant(int p_variant) {
+	MutexLock lock(params_mtx);
+	spike2_params.scene_variant = static_cast<uint32_t>(CLAMP(p_variant, 0, 2));
+}
+
+bool HFLuisaRenderer::register_blueprint(const String &p_id, const Dictionary &p_ir_dict) {
+	hf::HFBlueprintPod bp;
+	String parse_err;
+	if (!parse_blueprint_dict(p_id, p_ir_dict, bp, parse_err)) {
+		ERR_PRINT(vformat("HFLuisaRenderer::register_blueprint('%s') parse error: %s", p_id, parse_err));
+		return false;
+	}
+	std::string reg_err;
+	if (!scene_manager.register_blueprint(bp, &reg_err)) {
+		ERR_PRINT(vformat("HFLuisaRenderer::register_blueprint('%s') failed: %s", p_id, String::utf8(reg_err.c_str())));
+		return false;
+	}
+	return true;
+}
+
+Dictionary HFLuisaRenderer::reload_blueprint(const String &p_id, const Dictionary &p_ir_dict) {
+	Dictionary out;
+	out["ok"] = false;
+	out["affected_instances"] = 0;
+	out["reload_ms"] = 0.0;
+	out["error"] = "";
+
+	hf::HFBlueprintPod bp;
+	String parse_err;
+	if (!parse_blueprint_dict(p_id, p_ir_dict, bp, parse_err)) {
+		out["error"] = parse_err;
+		ERR_PRINT(vformat("HFLuisaRenderer::reload_blueprint('%s') parse error: %s", p_id, parse_err));
+		return out;
+	}
+	uint32_t affected = 0u;
+	double ms = 0.0;
+	std::string reg_err;
+	bool ok = scene_manager.reload_blueprint(bp, &affected, &ms, &reg_err);
+	out["ok"] = ok;
+	out["affected_instances"] = static_cast<int>(affected);
+	out["reload_ms"] = ms;
+	if (!ok) {
+		out["error"] = String::utf8(reg_err.c_str());
+	}
+	return out;
+}
+
+int HFLuisaRenderer::spawn_instance(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg, float p_scale, int p_parent_id, const String &p_socket_name, int p_mat_override, int p_part_id, float p_smin_world_k) {
+	hf::HFInstanceDescPod desc;
+	desc.blueprint_id = std::string(p_blueprint_id.utf8().get_data());
+	desc.pos[0] = p_pos.x;
+	desc.pos[1] = p_pos.y;
+	desc.pos[2] = p_pos.z;
+	desc.rot_rad[0] = p_rot_deg.x * kDeg2Rad;
+	desc.rot_rad[1] = p_rot_deg.y * kDeg2Rad;
+	desc.rot_rad[2] = p_rot_deg.z * kDeg2Rad;
+	desc.scale = MAX(p_scale, 0.01f);
+	desc.parent_id = static_cast<uint32_t>(MAX(p_parent_id, 0));
+	desc.socket_name = std::string(p_socket_name.utf8().get_data());
+	desc.material_override = p_mat_override;
+	desc.part_id = static_cast<uint32_t>(MAX(p_part_id, 0));
+	desc.smin_world_k = MAX(p_smin_world_k, 0.0f);
+	desc.flags = 2u; // visible
+	return static_cast<int>(scene_manager.spawn_instance(desc));
+}
+
+bool HFLuisaRenderer::remove_instance(int p_instance_id) {
+	if (p_instance_id <= 0) {
+		return false;
+	}
+	return scene_manager.remove_instance(static_cast<uint32_t>(p_instance_id));
+}
+
+void HFLuisaRenderer::clear_instances() {
+	scene_manager.clear_instances();
+}
+
+bool HFLuisaRenderer::update_instance_transform(int p_instance_id, const Vector3 &p_pos, const Vector3 &p_rot_deg, float p_scale) {
+	if (p_instance_id <= 0) {
+		return false;
+	}
+	float pos[3] = { p_pos.x, p_pos.y, p_pos.z };
+	float rot[3] = { p_rot_deg.x * kDeg2Rad, p_rot_deg.y * kDeg2Rad, p_rot_deg.z * kDeg2Rad };
+	return scene_manager.update_instance_transform(static_cast<uint32_t>(p_instance_id), pos, rot, MAX(p_scale, 0.01f));
+}
+
+bool HFLuisaRenderer::attach_to_socket(int p_instance_id, int p_parent_id, const String &p_socket_name, const Vector3 &p_local_pos, const Vector3 &p_local_rot_deg, float p_scale) {
+	if (p_instance_id <= 0) {
+		return false;
+	}
+	float pos[3] = { p_local_pos.x, p_local_pos.y, p_local_pos.z };
+	float rot[3] = { p_local_rot_deg.x * kDeg2Rad, p_local_rot_deg.y * kDeg2Rad, p_local_rot_deg.z * kDeg2Rad };
+	return scene_manager.attach_to_socket(
+			static_cast<uint32_t>(p_instance_id),
+			static_cast<uint32_t>(MAX(p_parent_id, 0)),
+			std::string(p_socket_name.utf8().get_data()),
+			pos,
+			rot,
+			MAX(p_scale, 0.01f));
+}
+
+Dictionary HFLuisaRenderer::stamp_blueprint_to_world(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg, float p_scale, const String &p_combine_op, float p_smooth_k, int p_mat_override, bool p_revert_only) {
+	if (!initialized) {
+		Dictionary d;
+		d["ok"] = false;
+		d["stamp_ms"] = 0.0;
+		return d;
+	}
+	{
+		MutexLock lock(params_mtx);
+		hf::HFWorldStampPod st;
+		st.blueprint_id = std::string(p_blueprint_id.utf8().get_data());
+		st.pos[0] = p_pos.x;
+		st.pos[1] = p_pos.y;
+		st.pos[2] = p_pos.z;
+		st.rot_rad[0] = p_rot_deg.x * kDeg2Rad;
+		st.rot_rad[1] = p_rot_deg.y * kDeg2Rad;
+		st.rot_rad[2] = p_rot_deg.z * kDeg2Rad;
+		st.scale = MAX(p_scale, 0.01f);
+		st.combine_op = hf::parse_sdf_combine_op(std::string(p_combine_op.utf8().get_data()));
+		st.smooth_k = MAX(p_smooth_k, 0.01f);
+		st.mat_override = p_mat_override;
+		st.revert_only = p_revert_only;
+		pending_stamp_pod = st;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_stamp_blueprint_to_world));
+		rs->sync();
+	} else {
+		_rt_stamp_blueprint_to_world();
+	}
+	MutexLock lock(params_mtx);
+	return stamp_result_cache;
+}
+
+Dictionary HFLuisaRenderer::analyze_silhouette_metrics(int p_body_entity_id, int p_hat_entity_id) {
+	if (!initialized) {
+		Dictionary d;
+		d["body_pixels"] = 0;
+		d["hat_pixels"] = 0;
+		d["total_pixels"] = 0;
+		d["hat_area_ratio"] = 0.0;
+		d["mask_64x64"] = PackedByteArray();
+		return d;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_analyze_silhouette_metrics).bind(p_body_entity_id, p_hat_entity_id));
+		rs->sync();
+	} else {
+		_rt_analyze_silhouette_metrics(p_body_entity_id, p_hat_entity_id);
+	}
+	MutexLock lock(params_mtx);
+	return silhouette_result_cache;
+}
+
+Dictionary HFLuisaRenderer::get_scene_stats() const {
+	hf::HFSceneManagerStats sc = scene_manager.get_stats();
+	Dictionary d;
+	d["blueprint_count"] = static_cast<int>(sc.blueprint_count);
+	d["total_op_count"] = static_cast<int>(sc.total_ir_ops);
+	d["baked_local_bricks"] = static_cast<int>(sc.baked_local_bricks);
+	d["active_instances"] = static_cast<int>(sc.active_instances);
+	d["visible_instances_last"] = static_cast<int>(sc.visible_instances_last);
+	d["static_stamp_count"] = static_cast<int>(sc.static_stamp_count);
+	d["last_cpu_sync_ms"] = sc.last_cpu_sync_ms;
+	d["last_reload_ms"] = sc.last_reload_ms;
+	d["vram_scene_mb"] = static_cast<int>(sc.vram_scene_mb);
+	d["compile_ms"] = scene_manager.get_compile_ms();
+	return d;
 }
 
 void HFLuisaRenderer::reset_profiler() {
@@ -1488,6 +2115,18 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("clear_dynamic_voxels"), &HFLuisaRenderer::clear_dynamic_voxels);
 	ClassDB::bind_method(D_METHOD("pick_world_pos", "screen_uv"), &HFLuisaRenderer::pick_world_pos);
 	ClassDB::bind_method(D_METHOD("probe_seam_continuity"), &HFLuisaRenderer::probe_seam_continuity);
+
+	ClassDB::bind_method(D_METHOD("set_world_variant", "variant"), &HFLuisaRenderer::set_world_variant);
+	ClassDB::bind_method(D_METHOD("register_blueprint", "id", "ir_dict"), &HFLuisaRenderer::register_blueprint);
+	ClassDB::bind_method(D_METHOD("reload_blueprint", "id", "ir_dict"), &HFLuisaRenderer::reload_blueprint);
+	ClassDB::bind_method(D_METHOD("spawn_instance", "blueprint_id", "pos", "rot_deg", "scale", "parent_id", "socket_name", "mat_override", "part_id", "smin_world_k"), &HFLuisaRenderer::spawn_instance, DEFVAL(Vector3()), DEFVAL(1.0f), DEFVAL(0), DEFVAL(String()), DEFVAL(-1), DEFVAL(0), DEFVAL(0.0f));
+	ClassDB::bind_method(D_METHOD("remove_instance", "instance_id"), &HFLuisaRenderer::remove_instance);
+	ClassDB::bind_method(D_METHOD("clear_instances"), &HFLuisaRenderer::clear_instances);
+	ClassDB::bind_method(D_METHOD("update_instance_transform", "instance_id", "pos", "rot_deg", "scale"), &HFLuisaRenderer::update_instance_transform, DEFVAL(1.0f));
+	ClassDB::bind_method(D_METHOD("attach_to_socket", "instance_id", "parent_id", "socket_name", "local_pos", "local_rot_deg", "scale"), &HFLuisaRenderer::attach_to_socket, DEFVAL(Vector3()), DEFVAL(Vector3()), DEFVAL(1.0f));
+	ClassDB::bind_method(D_METHOD("stamp_blueprint_to_world", "blueprint_id", "pos", "rot_deg", "scale", "combine_op", "smooth_k", "mat_override", "revert_only"), &HFLuisaRenderer::stamp_blueprint_to_world, DEFVAL(Vector3()), DEFVAL(1.0f), DEFVAL(String("smin")), DEFVAL(0.14f), DEFVAL(-1), DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("analyze_silhouette_metrics", "body_entity_id", "hat_entity_id"), &HFLuisaRenderer::analyze_silhouette_metrics, DEFVAL(0), DEFVAL(0));
+	ClassDB::bind_method(D_METHOD("get_scene_stats"), &HFLuisaRenderer::get_scene_stats);
 
 	ClassDB::bind_method(D_METHOD("reset_profiler"), &HFLuisaRenderer::reset_profiler);
 	ClassDB::bind_method(D_METHOD("get_stats"), &HFLuisaRenderer::get_stats);

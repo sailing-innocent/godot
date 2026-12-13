@@ -1,4 +1,6 @@
 #include "hf_sparse_voxel_field.h"
+#include "hf_scene_manager.h"
+#include "hf_sdf_ir_dsl.h"
 #include "hf_voxel_gpu_resources.h"
 
 #ifdef HF_LUISA_RENDERER_ENABLED
@@ -278,6 +280,18 @@ struct HFSparseVoxelField::Impl {
 	std::optional<Shader1D<Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>>> sh_finalize_top_counts;
 	std::optional<Shader1D<Buffer<uint>, Buffer<uint>>> sh_relax_coarse_dist;
 
+	// Spike 3 Static-World DSL Blueprint Stamping Kernels
+	std::optional<Shader1D<
+			Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>,
+			HFGpuStampDesc, HFSpike2Uniforms>>
+			sh_stamp_collect_bricks;
+	std::optional<Shader1D<
+			Volume<float>, Volume<float>, Volume<float>,
+			Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>,
+			Buffer<uint>, Buffer<uint>, Buffer<uint>,
+			Buffer<HFGpuSdfOp>, HFGpuStampDesc, HFSpike2Uniforms>>
+			sh_stamp_rebuild_bricks;
+
 	// Persistent host staging storage (kept alive across async GPU commits!)
 	std::array<HFGpuVoxelBrush, kEditLogCapacity> host_edit_log = {};
 	std::array<HFGpuVoxelBrush, kMaxMarkBrushesPerFrame> host_mark_brushes = {};
@@ -293,6 +307,7 @@ struct HFSparseVoxelField::Impl {
 
 	bool ready = false;
 	bool world_initialized = false;
+	uint32_t current_scene_variant = 0xFFFFFFFFu;
 	double compile_ms = 0.0;
 
 	// Cached host counter snapshot
@@ -466,117 +481,136 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 	// so Cascade 0 -> Cascade 1 transitions have ZERO frequency jump or seam cracks!
 	//
 	// Returns signed distance; writes initial AttrA & AttrB via out refs.
-	Callable eval_static_world = [&](Float3 p, Float4 &r_attr_a, Float4 &r_attr_b) noexcept {
-		Float r_xz = length(p.xz());
-		Float max_xz = max(abs(p.x), abs(p.z));
+	Callable eval_static_world = [&](Float3 p, UInt scene_variant, Float4 &r_attr_a, Float4 &r_attr_b) noexcept {
+		Float out_d = def(p.y);
+		r_attr_a = make_float4(float(HF_WMAT_WASTELAND_EARTH) * (1.0f / 255.0f), 0.12f, 0.0f, 0.0f);
+		r_attr_b = make_float4(0.50f, 0.08f, 0.0f, 0.0f);
 
-		// 1. Continuous macro terrain across all 192m x 192m
-		Float h_pit = -0.58f * exp(-r_xz * r_xz * 0.036f);
-		Float h_undul = 0.24f * sin(p.x * 0.11f) * cos(p.z * 0.10f) + 0.12f * sin(p.x * 0.23f - p.z * 0.19f);
-		Float h_slope = smoothstep(10.5f, 44.0f, r_xz) * 3.6f + smoothstep(42.0f, 82.0f, r_xz) * 6.8f;
-		Float h_terrace = 0.22f * sin(h_slope * 2.1f) * smoothstep(11.0f, 17.0f, r_xz);
+		$if (scene_variant == 1u) {
+			// TS-03 Mode A (ART-BENCH-02): clean flat matte clay studio stage at y = 0!
+			out_d = p.y;
+			r_attr_a = make_float4(float(HF_WMAT_WASTELAND_EARTH) * (1.0f / 255.0f), 0.08f, 0.0f, 0.0f);
+			r_attr_b = make_float4(0.50f, 0.05f, 0.0f, 0.0f);
+		}
+		$elif (scene_variant == 2u) {
+			// TS-03 Mode B (Mini Act 1 Waste-Clay Slope): gentle 40m x 40m sculpted hillside base ONLY.
+			// All buildings (old brick kiln, broken porcelain mounds, drainage trough, wood boardwalk)
+			// are 100% pure-code DSL stamped via stamp_blueprint_to_world()!
+			Float r_xz = length(p.xz());
+			Float slope_z = smoothstep(14.0f, -18.0f, p.z) * 2.4f;
+			Float h_roll = 0.22f * sin(p.x * 0.17f) * cos(p.z * 0.15f) + 0.09f * sin(p.x * 0.38f + p.z * 0.31f);
+			Float h_basin = -0.32f * exp(-((p.x + 2.5f) * (p.x + 2.5f) + (p.z - 4.5f) * (p.z - 4.5f)) * 0.055f);
+			Float h_rim = smoothstep(22.0f, 58.0f, r_xz) * 5.2f;
+			Float ty = 0.08f + slope_z + h_roll + h_basin + h_rim;
+			out_d = (p.y - ty) * 0.94f;
+			Float wet_b = clamp(exp(-((p.x + 2.5f) * (p.x + 2.5f) + (p.z - 4.5f) * (p.z - 4.5f)) * 0.06f) * 0.72f, 0.08f, 0.78f);
+			r_attr_a = make_float4(float(HF_WMAT_WASTELAND_EARTH) * (1.0f / 255.0f), wet_b, 0.0f, 0.0f);
+			r_attr_b = make_float4(0.50f, 0.22f, 0.0f, 0.0f);
+		}
+		$else {
+			// TS-02 Default: 160m x 160m 3-Scale Wasteland + Mud Pit + Broken Porcelain Slope + Drainage Trough + Far Factory
+			Float r_xz = length(p.xz());
+			Float max_xz = max(abs(p.x), abs(p.z));
 
-		// C0 fine mud-pit surface ripples (strictly feathered to 0 by |x|,|z|=10.2m for seamless C0->C1!)
-		Float c0_fade = 1.0f - smoothstep(7.8f, 10.2f, max_xz);
-		Float h_c0_ripple = (0.045f * sin(p.x * 1.6f + p.z * 1.1f) + 0.028f * cos(p.x * 2.9f - p.z * 2.5f)) * c0_fade;
+			// 1. Continuous macro terrain across all 192m x 192m
+			Float h_pit = -0.58f * exp(-r_xz * r_xz * 0.036f);
+			Float h_undul = 0.24f * sin(p.x * 0.11f) * cos(p.z * 0.10f) + 0.12f * sin(p.x * 0.23f - p.z * 0.19f);
+			Float h_slope = smoothstep(10.5f, 44.0f, r_xz) * 3.6f + smoothstep(42.0f, 82.0f, r_xz) * 6.8f;
+			Float h_terrace = 0.22f * sin(h_slope * 2.1f) * smoothstep(11.0f, 17.0f, r_xz);
 
-		Float terrain_y = 0.12f + h_pit + h_undul + h_slope + h_terrace + h_c0_ripple;
-		// Approximate true Euclidean signed distance factor (1 / sqrt(1 + |grad h|^2)) so |grad d| ~= 1.0 everywhere!
-		Float slope_grad = smoothstep(9.0f, 36.0f, r_xz) * 0.24f + 0.05f;
-		Float d_terrain = (p.y - terrain_y) * rsqrt(1.0f + slope_grad * slope_grad);
+			// C0 fine mud-pit surface ripples (strictly feathered to 0 by |x|,|z|=10.2m for seamless C0->C1!)
+			Float c0_fade = 1.0f - smoothstep(7.8f, 10.2f, max_xz);
+			Float h_c0_ripple = (0.045f * sin(p.x * 1.6f + p.z * 1.1f) + 0.028f * cos(p.x * 2.9f - p.z * 2.5f)) * c0_fade;
 
-		Float d = def(d_terrain);
-		Float mat_id = def(float(HF_WMAT_WASTELAND_EARTH));
+			Float terrain_y = 0.12f + h_pit + h_undul + h_slope + h_terrace + h_c0_ripple;
+			Float slope_grad = smoothstep(9.0f, 36.0f, r_xz) * 0.24f + 0.05f;
+			Float d_terrain = (p.y - terrain_y) * rsqrt(1.0f + slope_grad * slope_grad);
 
-		// 2. Cascade 0 near-field clay basin plinth & sculpted mounds (inside |x|,|z| < 9m)
-		Float d_plinth = sd_capped_cone(p - make_float3(0.0f, -0.05f, 0.0f), 0.22f, 2.35f, 2.05f) - 0.05f;
-		Float d_hearth = sd_capped_cone(p - make_float3(-5.2f, 0.25f, 3.4f), 0.55f, 1.35f, 0.72f) - 0.12f;
-		Float d_mound = sd_round_box(p - make_float3(5.0f, 0.18f, -3.2f), make_float3(1.15f, 0.42f, 0.95f), 0.24f);
-		Float d_c0_props = min(d_plinth, min(d_hearth, d_mound));
-		Float d_with_c0 = smin(d, d_c0_props, 0.22f);
-		$if (d_c0_props < d + 0.12f) {
-			mat_id = ite(d_hearth < d_plinth & d_hearth < d_mound, float(HF_WMAT_KILN_BRICK), float(HF_WMAT_LIVE_CLAY));
+			Float d = def(d_terrain);
+			Float mat_id = def(float(HF_WMAT_WASTELAND_EARTH));
+
+			// 2. Cascade 0 near-field clay basin plinth & sculpted mounds (inside |x|,|z| < 9m)
+			Float d_plinth = sd_capped_cone(p - make_float3(0.0f, -0.05f, 0.0f), 0.22f, 2.35f, 2.05f) - 0.05f;
+			Float d_hearth = sd_capped_cone(p - make_float3(-5.2f, 0.25f, 3.4f), 0.55f, 1.35f, 0.72f) - 0.12f;
+			Float d_mound = sd_round_box(p - make_float3(5.0f, 0.18f, -3.2f), make_float3(1.15f, 0.42f, 0.95f), 0.24f);
+			Float d_c0_props = min(d_plinth, min(d_hearth, d_mound));
+			Float d_with_c0 = smin(d, d_c0_props, 0.22f);
+			$if (d_c0_props < d + 0.12f) {
+				mat_id = ite(d_hearth < d_plinth & d_hearth < d_mound, float(HF_WMAT_KILN_BRICK), float(HF_WMAT_LIVE_CLAY));
+			};
+			d = d_with_c0;
+
+			// 3. Cascade 1 mid-field: Broken Porcelain Terraced Slope (left bank) & Kiln Brick Ruins (right bank)
+			Float d_porc_1 = sd_round_box(p - make_float3(-18.5f, 1.85f, -4.0f), make_float3(4.2f, 1.45f, 9.5f), 0.45f);
+			Float d_porc_2 = sd_round_box(p - make_float3(-22.5f, 3.45f, -5.5f), make_float3(3.4f, 1.75f, 7.2f), 0.45f);
+			Float d_porc = smin(d_porc_1, d_porc_2, 0.55f);
+			Float d_before_porc = d;
+			d = smin(d, d_porc, 0.45f);
+			$if (d_porc < d_before_porc + 0.25f) {
+				mat_id = float(HF_WMAT_PORCELAIN_SHARD);
+			};
+
+			Float d_ruin_a = sd_round_box(p - make_float3(18.5f, 2.5f, -4.5f), make_float3(1.1f, 2.4f, 1.2f), 0.18f);
+			Float d_ruin_b = sd_round_box(p - make_float3(18.5f, 2.5f, 3.5f), make_float3(1.1f, 2.4f, 1.2f), 0.18f);
+			Float d_ruin_lintel = sd_round_box(p - make_float3(18.5f, 4.9f, -0.5f), make_float3(1.25f, 0.65f, 5.4f), 0.16f);
+			Float d_ruins = smin(min(d_ruin_a, d_ruin_b), d_ruin_lintel, 0.28f);
+			Float d_before_ruin = d;
+			d = smin(d, d_ruins, 0.30f);
+			$if (d_ruins < d_before_ruin + 0.20f) {
+				mat_id = float(HF_WMAT_KILN_BRICK);
+			};
+
+			// 4. Cascade 1 Elevated Industrial Drainage Iron Trough (z = -18m, x in [-26..+26], y = 5.2m)
+			Float d_trough_outer = sd_round_box(p - make_float3(0.0f, 5.2f, -18.0f), make_float3(26.0f, 1.05f, 1.45f), 0.16f);
+			Float d_trough_cut = sd_round_box(p - make_float3(0.0f, 5.75f, -18.0f), make_float3(26.6f, 0.85f, 0.88f), 0.10f);
+			Float d_trough_beam = max(d_trough_outer, -d_trough_cut);
+			Float px_rep = p.x - clamp(floor(p.x / 10.0f + 0.5f), -2.0f, 2.0f) * 10.0f;
+			Float d_piers = sd_round_box(make_float3(px_rep, p.y - 2.3f, p.z + 18.0f), make_float3(0.85f, 2.95f, 1.05f), 0.14f);
+			Float d_trough = smin(d_trough_beam, d_piers, 0.22f);
+			Float d_before_tr = d;
+			d = min(d, d_trough);
+			$if (d_trough < d_before_tr + 0.05f) {
+				mat_id = float(HF_WMAT_IRON_TROUGH);
+			};
+
+			// 5. Cascade 2 Far Giant Steam Factory Curtain Wall, Smokestacks & Babel Hat-Colossus
+			Float d_wall = sd_round_box(p - make_float3(0.0f, 15.0f, -68.0f), make_float3(74.0f, 18.0f, 4.2f), 0.65f);
+			Float bx_rep = p.x - clamp(floor(p.x / 16.0f + 0.5f), -4.0f, 4.0f) * 16.0f;
+			Float d_buttress = sd_round_box(make_float3(bx_rep, p.y - 17.5f, p.z + 64.5f), make_float3(2.2f, 20.5f, 2.8f), 0.5f);
+			Float d_stack_l = sd_capped_cone(p - make_float3(-42.0f, 29.0f, -71.0f), 27.0f, 5.2f, 2.8f) - 0.4f;
+			Float d_stack_r = sd_capped_cone(p - make_float3(42.0f, 29.0f, -71.0f), 27.0f, 5.2f, 2.8f) - 0.4f;
+			Float d_babel_base = sd_capped_cone(p - make_float3(0.0f, 24.0f, -74.0f), 24.0f, 14.5f, 7.5f) - 0.6f;
+			Float d_babel_spire = sd_capped_cone(p - make_float3(0.0f, 49.0f, -74.0f), 16.0f, 7.8f, 2.8f) - 0.5f;
+			Float d_babel_brim = sd_torus(p - make_float3(0.0f, 45.0f, -74.0f), 11.5f, 1.85f);
+			Float d_babel = smin(smin(d_babel_base, d_babel_spire, 1.8f), d_babel_brim, 1.4f);
+
+			Float d_cliff_l = sd_round_box(p - make_float3(-76.0f, 11.0f, -18.0f), make_float3(6.5f, 14.0f, 54.0f), 1.5f);
+			Float d_cliff_r = sd_round_box(p - make_float3(76.0f, 11.0f, -18.0f), make_float3(6.5f, 14.0f, 54.0f), 1.5f);
+
+			Float d_far = min(min(d_wall, d_buttress), min(min(d_stack_l, d_stack_r), d_babel));
+			d_far = min(d_far, min(d_cliff_l, d_cliff_r));
+
+			Float d_before_far = d;
+			d = smin(d, d_far, 1.2f);
+			$if (d_far < d_before_far + 0.6f) {
+				mat_id = float(HF_WMAT_FACTORY_STONE);
+			};
+
+			Float pit_wet = clamp(exp(-r_xz * r_xz * 0.045f) * 0.78f * smoothstep(0.6f, -0.35f, p.y), 0.0f, 0.85f);
+			Float hearth_d = length(p - make_float3(-5.2f, 0.45f, 3.4f));
+			Float heat_w = clamp(exp(-hearth_d * hearth_d * 0.22f) * 0.92f, 0.0f, 1.0f);
+			Float frost_d = length(p.xz() - make_float2(6.5f, -5.5f));
+			Float snow_w = clamp(exp(-frost_d * frost_d * 0.08f) * 0.75f, 0.0f, 0.9f);
+			Float dry_w = clamp(smoothstep(4.5f, 10.0f, r_xz) * (1.0f - smoothstep(14.0f, 24.0f, r_xz)) * 0.48f + heat_w * 0.55f, 0.0f, 0.9f);
+
+			Float thermal = clamp(0.50f + heat_w * 0.46f - snow_w * 0.42f, 0.0f, 1.0f);
+			Float wetness = clamp(pit_wet * (1.0f - heat_w * 0.8f) * (1.0f - snow_w * 0.6f), 0.0f, 1.0f);
+
+			r_attr_a = make_float4(mat_id * (1.0f / 255.0f), wetness, snow_w, 0.0f);
+			r_attr_b = make_float4(thermal, dry_w, 0.0f, 0.0f);
+			out_d = d;
 		};
-		d = d_with_c0;
-
-		// 3. Cascade 1 mid-field: Broken Porcelain Terraced Slope (left bank) & Kiln Brick Ruins (right bank)
-		Float d_porc_1 = sd_round_box(p - make_float3(-18.5f, 1.85f, -4.0f), make_float3(4.2f, 1.45f, 9.5f), 0.45f);
-		Float d_porc_2 = sd_round_box(p - make_float3(-22.5f, 3.45f, -5.5f), make_float3(3.4f, 1.75f, 7.2f), 0.45f);
-		Float d_porc = smin(d_porc_1, d_porc_2, 0.55f);
-		Float d_before_porc = d;
-		d = smin(d, d_porc, 0.45f);
-		$if (d_porc < d_before_porc + 0.25f) {
-			mat_id = float(HF_WMAT_PORCELAIN_SHARD);
-		};
-
-		// Kiln brick arches on right flank (x ~ +18..+24m)
-		Float d_ruin_a = sd_round_box(p - make_float3(18.5f, 2.5f, -4.5f), make_float3(1.1f, 2.4f, 1.2f), 0.18f);
-		Float d_ruin_b = sd_round_box(p - make_float3(18.5f, 2.5f, 3.5f), make_float3(1.1f, 2.4f, 1.2f), 0.18f);
-		Float d_ruin_lintel = sd_round_box(p - make_float3(18.5f, 4.9f, -0.5f), make_float3(1.25f, 0.65f, 5.4f), 0.16f);
-		Float d_ruins = smin(min(d_ruin_a, d_ruin_b), d_ruin_lintel, 0.28f);
-		Float d_before_ruin = d;
-		d = smin(d, d_ruins, 0.30f);
-		$if (d_ruins < d_before_ruin + 0.20f) {
-			mat_id = float(HF_WMAT_KILN_BRICK);
-		};
-
-		// 4. Cascade 1 Elevated Industrial Drainage Iron Trough (z = -18m, x in [-26..+26], y = 5.2m)
-		Float d_trough_outer = sd_round_box(p - make_float3(0.0f, 5.2f, -18.0f), make_float3(26.0f, 1.05f, 1.45f), 0.16f);
-		Float d_trough_cut = sd_round_box(p - make_float3(0.0f, 5.75f, -18.0f), make_float3(26.6f, 0.85f, 0.88f), 0.10f);
-		Float d_trough_beam = max(d_trough_outer, -d_trough_cut);
-		// 5 repeating bridge piers along x = -20, -10, 0, +10, +20
-		Float px_rep = p.x - clamp(floor(p.x / 10.0f + 0.5f), -2.0f, 2.0f) * 10.0f;
-		Float d_piers = sd_round_box(make_float3(px_rep, p.y - 2.3f, p.z + 18.0f), make_float3(0.85f, 2.95f, 1.05f), 0.14f);
-		Float d_trough = smin(d_trough_beam, d_piers, 0.22f);
-		Float d_before_tr = d;
-		d = min(d, d_trough);
-		$if (d_trough < d_before_tr + 0.05f) {
-			mat_id = float(HF_WMAT_IRON_TROUGH);
-		};
-
-		// 5. Cascade 2 Far Giant Steam Factory Curtain Wall, Smokestacks & Babel Hat-Colossus (z ~ -68m..-76m)
-		Float d_wall = sd_round_box(p - make_float3(0.0f, 15.0f, -68.0f), make_float3(74.0f, 18.0f, 4.2f), 0.65f);
-		// Rhythmic giant buttress pilasters along curtain wall (every 16m)
-		Float bx_rep = p.x - clamp(floor(p.x / 16.0f + 0.5f), -4.0f, 4.0f) * 16.0f;
-		Float d_buttress = sd_round_box(make_float3(bx_rep, p.y - 17.5f, p.z + 64.5f), make_float3(2.2f, 20.5f, 2.8f), 0.5f);
-		// Twin giant smokestacks
-		Float d_stack_l = sd_capped_cone(p - make_float3(-42.0f, 29.0f, -71.0f), 27.0f, 5.2f, 2.8f) - 0.4f;
-		Float d_stack_r = sd_capped_cone(p - make_float3(42.0f, 29.0f, -71.0f), 27.0f, 5.2f, 2.8f) - 0.4f;
-		// Central Babel-like Hat Colossus rising to y = 66m!
-		Float d_babel_base = sd_capped_cone(p - make_float3(0.0f, 24.0f, -74.0f), 24.0f, 14.5f, 7.5f) - 0.6f;
-		Float d_babel_spire = sd_capped_cone(p - make_float3(0.0f, 49.0f, -74.0f), 16.0f, 7.8f, 2.8f) - 0.5f;
-		Float d_babel_brim = sd_torus(p - make_float3(0.0f, 45.0f, -74.0f), 11.5f, 1.85f);
-		Float d_babel = smin(smin(d_babel_base, d_babel_spire, 1.8f), d_babel_brim, 1.4f);
-
-		// Flanking distant furnace-rim cliff walls (x = +-76m)
-		Float d_cliff_l = sd_round_box(p - make_float3(-76.0f, 11.0f, -18.0f), make_float3(6.5f, 14.0f, 54.0f), 1.5f);
-		Float d_cliff_r = sd_round_box(p - make_float3(76.0f, 11.0f, -18.0f), make_float3(6.5f, 14.0f, 54.0f), 1.5f);
-
-		Float d_far = min(min(d_wall, d_buttress), min(min(d_stack_l, d_stack_r), d_babel));
-		d_far = min(d_far, min(d_cliff_l, d_cliff_r));
-
-		Float d_before_far = d;
-		d = smin(d, d_far, 1.2f);
-		$if (d_far < d_before_far + 0.6f) {
-			mat_id = float(HF_WMAT_FACTORY_STONE);
-		};
-
-		// 6. Physical Initial Environmental Channels (AttrA & AttrB)
-		// AttrA = (mat_id / 255, wetness, snow_frost, paint_cover)
-		// AttrB = (thermal [0.5=ambient], dry_crack_scorch, paint_palette_idx/255, flags/255)
-		Float pit_wet = clamp(exp(-r_xz * r_xz * 0.045f) * 0.78f * smoothstep(0.6f, -0.35f, p.y), 0.0f, 0.85f);
-		Float hearth_d = length(p - make_float3(-5.2f, 0.45f, 3.4f));
-		Float heat_w = clamp(exp(-hearth_d * hearth_d * 0.22f) * 0.92f, 0.0f, 1.0f);
-		Float frost_d = length(p.xz() - make_float2(6.5f, -5.5f));
-		Float snow_w = clamp(exp(-frost_d * frost_d * 0.08f) * 0.75f, 0.0f, 0.9f);
-		Float dry_w = clamp(smoothstep(4.5f, 10.0f, r_xz) * (1.0f - smoothstep(14.0f, 24.0f, r_xz)) * 0.48f + heat_w * 0.55f, 0.0f, 0.9f);
-
-		Float thermal = clamp(0.50f + heat_w * 0.46f - snow_w * 0.42f, 0.0f, 1.0f);
-		Float wetness = clamp(pit_wet * (1.0f - heat_w * 0.8f) * (1.0f - snow_w * 0.6f), 0.0f, 1.0f);
-
-		r_attr_a = make_float4(mat_id * (1.0f / 255.0f), wetness, snow_w, 0.0f);
-		r_attr_b = make_float4(thermal, dry_w, 0.0f, 0.0f);
-		return d;
+		return out_d;
 	};
 
 	// Evaluate brush signed distance for all 4 shapes (SPHERE, CAPSULE, CONE, NOISE_BLOB).
@@ -603,7 +637,7 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 
 	// Apply one brush operation (ADD / SUB / SMIN / PAINT / WET / HEAT / FREEZE / WATER / REVERT)
 	// in-place to voxel (d, attr_a, attr_b).
-	Callable apply_brush_to_voxel = [&](Float3 wp, Float vs, Var<HFGpuVoxelBrush> br, Bool mark_user_flag,
+	Callable apply_brush_to_voxel = [&](Float3 wp, Float vs, UInt scene_variant, Var<HFGpuVoxelBrush> br, Bool mark_user_flag,
 											Float &io_d, Float4 &io_attr_a, Float4 &io_attr_b) noexcept {
 		UInt op = br.shape_op_seq.y;
 		$if (op == uint(HF_VBRUSH_OP_ERASE_MARK)) {
@@ -704,7 +738,7 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 			$if (db <= k) {
 				Float4 st_a = make_float4(0.0f);
 				Float4 st_b = make_float4(0.0f);
-				Float st_d = eval_static_world(wp, st_a, st_b);
+				Float st_d = eval_static_world(wp, scene_variant, st_a, st_b);
 				io_d = st_d;
 				io_attr_a = st_a;
 				io_attr_b = st_b;
@@ -780,7 +814,7 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 
 		Float4 dummy_a = make_float4(0.0f);
 		Float4 dummy_b = make_float4(0.0f);
-		Float d_center = eval_static_world(b_center, dummy_a, dummy_b);
+		Float d_center = eval_static_world(b_center, u.view_screen.w, dummy_a, dummy_b);
 		// Conservative Lipschitz culling threshold: padded half-diagonal (8.66*vs) + narrow band (2.5*vs)
 		Float cull_thresh = vs * 11.2f;
 
@@ -912,7 +946,7 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 						// Moving brush prev footprint: only skip unallocated bricks if static terrain is also far away.
 						Float4 tmp_a = make_float4(0.0f);
 						Float4 tmp_b = make_float4(0.0f);
-						Float d_st = eval_static_world(b_center, tmp_a, tmp_b);
+						Float d_st = eval_static_world(b_center, u.view_screen.w, tmp_a, tmp_b);
 						$if (abs(d_st) > vs * 11.2f) {
 							skip = true;
 						};
@@ -1177,7 +1211,7 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 
 				// Step A: Initialize voxel from static world or existing brick atlas.
 				$if (was_empty_out | was_empty_in) {
-					d_val = eval_static_world(wp, a_val, b_val);
+					d_val = eval_static_world(wp, u.view_screen.w, a_val, b_val);
 					$if (was_empty_out & !touch_stress & touch_edit) {
 						// Preserve previously carved cavities if this empty brick was carved away earlier!
 						d_val = max(d_val, band);
@@ -1194,7 +1228,7 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 					// so moving stress spheres erase cleanly and recycle air bricks!
 					Bool is_user_edited = (b_val.w * 255.0f) >= 0.5f;
 					$if (touch_stress & !is_user_edited) {
-						d_val = eval_static_world(wp, a_val, b_val);
+						d_val = eval_static_world(wp, u.view_screen.w, a_val, b_val);
 					};
 				};
 
@@ -1206,7 +1240,7 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 						// Fast brick-level reject before evaluating voxel brush
 						Float infl = b_half_diag + max(br.pos_b_smooth.w, 0.08f) + band * 1.2f;
 						$if (eval_brush_sdf(b_center, br) <= infl) {
-							apply_brush_to_voxel(wp, vs, br, true, d_val, a_val, b_val);
+							apply_brush_to_voxel(wp, vs, u.view_screen.w, br, true, d_val, a_val, b_val);
 						};
 						s += 1u;
 					};
@@ -1218,7 +1252,7 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 						Var<HFGpuVoxelBrush> sbr = stress_brushes.read(si);
 						Float infl = b_half_diag + max(sbr.pos_b_smooth.w, 0.08f) + band * 1.2f;
 						$if (eval_brush_sdf(b_center, sbr) <= infl) {
-							apply_brush_to_voxel(wp, vs, sbr, false, d_val, a_val, b_val);
+							apply_brush_to_voxel(wp, vs, u.view_screen.w, sbr, false, d_val, a_val, b_val);
 						};
 					};
 				};
@@ -1379,6 +1413,302 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 		dist_out.write(m_idx, min(best, 3u));
 	};
 
+	// Spike 3 Static-World DSL Blueprint Stamping Kernels:
+	// 1) Collect all bricks in clipped C0/C1/C2 AABB (allocate free slots if needed, save prior empty bits)
+	Kernel1D k_stamp_collect_bricks = [&](BufferUInt ind_grid,
+											  BufferUInt free_stack,
+											  BufferUInt dispatch_q,
+											  BufferUInt dirty_m,
+											  BufferUInt cnt,
+											  Var<HFGpuStampDesc> stamp,
+											  Var<HFSpike2Uniforms> u) noexcept {
+		set_block_size(256u);
+		UInt tid = dispatch_id().x;
+		UInt v0 = u.mark_offsets_cnt.x;
+		UInt v01 = u.mark_offsets_cnt.y;
+		UInt v_tot = u.mark_offsets_cnt.z;
+		$if (tid >= v_tot) {
+			$return();
+		};
+
+		UInt c = def(0u);
+		UInt local = def(tid);
+		UInt4 box = def(u.mark_c0_min_dims);
+		$if (tid >= v01) {
+			c = 2u;
+			local = tid - v01;
+			box = u.mark_c2_min_dims;
+		}
+		$elif (tid >= v0) {
+			c = 1u;
+			local = tid - v0;
+			box = u.mark_c1_min_dims;
+		};
+
+		UInt dx = box.w & 0x3FFu;
+		UInt dy = (box.w >> 10u) & 0x3FFu;
+		UInt dz = (box.w >> 20u) & 0x3FFu;
+		$if (dx == 0u | dy == 0u | dz == 0u) {
+			$return();
+		};
+
+		UInt slice = dx * dz;
+		UInt oy = local / slice;
+		UInt rem = local - oy * slice;
+		UInt oz = rem / dx;
+		UInt ox = rem - oz * dx;
+		UInt3 ub = make_uint3(box.x + ox, box.y + oy, box.z + oz);
+		UInt b_idx = encode_brick_global(c, ub);
+
+		UInt cur_ind = ind_grid.read(b_idx);
+		Bool is_alloc = (cur_ind & kIndAllocatedBit) != 0u;
+		Bool revert_only = ((stamp.op_meta.w >> 16u) != 0u);
+		UInt comb = stamp.op_meta.z;
+
+		$if (!is_alloc) {
+			Float4 ovs = cascade_origin_vs_dsl(c, u);
+			Float vs = ovs.w;
+			Float bw = vs * float(kBrickDim);
+			Float3 b_center = ovs.xyz() + (make_float3(ub) + 0.5f) * bw;
+
+			$if (revert_only) {
+				// Only reallocate unallocated bricks during revert if base static terrain passes nearby.
+				Float4 tmp_a = make_float4(0.0f);
+				Float4 tmp_b = make_float4(0.0f);
+				Float d_st = eval_static_world(b_center, u.view_screen.w, tmp_a, tmp_b);
+				$if (abs(d_st) > vs * 11.2f) {
+					$return();
+				};
+			}
+			$elif ((comb == uint(HF_CSG_SUBTRACT) | comb == uint(HF_CSG_SMAX)) & cur_ind == kIndEmptyOutside) {
+				// Subtracting from empty air cannot create a surface.
+				$return();
+			};
+
+			UInt slot = pop_free_slot(cnt, free_stack);
+			$if (slot == 0xFFFFFFFFu) {
+				$return();
+			};
+			UInt prior_bit = ite(cur_ind == kIndEmptyInside, 512u, 256u);
+			dirty_m.write(b_idx, prior_bit);
+			ind_grid.write(b_idx, kIndAllocatedBit | slot);
+			cnt.atomic(kS2CntAllocatedTotal).fetch_add(1u);
+		}
+		$else {
+			dirty_m.write(b_idx, 0u);
+		};
+
+		UInt q_idx = cnt.atomic(kS2CntDispatch).fetch_add(1u);
+		$if (q_idx < kPoolCapacity) {
+			dispatch_q.write(q_idx, b_idx);
+		};
+	};
+
+	// 2) Cooperatively evaluate stamped HF-DSL v1 blueprint across 10x10x10 padded brick & update TopGrid/Recycle!
+	Callable eval_ir_stamp = dsl_ir::make_eval_sdf_ir_callable();
+	Kernel1D k_stamp_rebuild_bricks = [&](VolumeFloat sdf_tex,
+											  VolumeFloat attr_a_tex,
+											  VolumeFloat attr_b_tex,
+											  BufferUInt ind_grid,
+											  BufferUInt top_lo,
+											  BufferUInt top_hi,
+											  BufferUInt free_stack,
+											  BufferUInt dispatch_q,
+											  BufferUInt dirty_m,
+											  BufferUInt cnt,
+											  BufferVar<HFGpuSdfOp> ops_buf,
+											  Var<HFGpuStampDesc> stamp,
+											  Var<HFSpike2Uniforms> u) noexcept {
+		set_block_size(256u);
+		UInt q_idx = block_id().x;
+		UInt tid = thread_id().x;
+
+		Shared<uint> s_flags{ 4u }; // [0]=has_pos, [1]=has_neg, [2]=has_near
+		$if (tid < 4u) {
+			s_flags[tid] = 0u;
+		};
+		sync_block();
+
+		UInt b_idx = dispatch_q.read(q_idx);
+		$if (b_idx >= kTotalLogicalBricks) {
+			$return();
+		};
+		UInt ind = ind_grid.read(b_idx);
+		$if ((ind & kIndAllocatedBit) == 0u) {
+			$if (tid == 0u) {
+				dirty_m.write(b_idx, 0u);
+			};
+			$return();
+		};
+
+		UInt slot = ind & kIndSlotMask;
+		UInt4 dec = decode_brick_global(b_idx);
+		UInt3 ub = dec.xyz();
+		UInt c = dec.w;
+		UInt3 atlas_orig = slot_to_atlas_origin(slot);
+		Float4 ovs = cascade_origin_vs_dsl(c, u);
+		Float3 wmin = ovs.xyz();
+		Float vs = ovs.w;
+		Float band = vs * 4.5f;
+
+		UInt dmark = dirty_m.read(b_idx);
+		Bool was_empty_out = (dmark & 256u) != 0u;
+		Bool was_empty_in = (dmark & 512u) != 0u;
+
+		Bool revert_only = ((stamp.op_meta.w >> 16u) != 0u);
+		UInt op_off = stamp.op_meta.x;
+		UInt op_cnt = stamp.op_meta.y;
+		UInt comb = stamp.op_meta.z;
+		UInt mat_ov_enc = stamp.op_meta.w & 0xFFu;
+		Float scale_u = stamp.aabb_min_scale.w;
+		Float k_val = max(stamp.aabb_max_k.w, 0.01f);
+
+		UInt local_pos = def(0u);
+		UInt local_neg = def(0u);
+		UInt local_near = def(0u);
+
+		$for (k, 4u) {
+			UInt linear = tid + k * 256u;
+			$if (linear < 1000u) {
+				UInt lz = linear / 100u;
+				UInt rem = linear - lz * 100u;
+				UInt ly = rem / 10u;
+				UInt lx = rem - ly * 10u;
+
+				Float3 v_coord = make_float3(ub * kBrickDim) + make_float3(cast<float>(lx) - 0.5f, cast<float>(ly) - 0.5f, cast<float>(lz) - 0.5f);
+				Float3 wp = wmin + v_coord * vs;
+				UInt3 tex_coord = atlas_orig + make_uint3(lx, ly, lz);
+
+				Float d_val = def(0.0f);
+				Float4 a_val = def(make_float4(0.0f));
+				Float4 b_val = def(make_float4(0.5f, 0.0f, 0.0f, 0.0f));
+
+				$if (revert_only) {
+					// Restore clean procedural base terrain (used before hot-reload static re-stamp!)
+					d_val = eval_static_world(wp, u.view_screen.w, a_val, b_val);
+				}
+				$else {
+					$if (was_empty_out | was_empty_in) {
+						d_val = eval_static_world(wp, u.view_screen.w, a_val, b_val);
+						$if (was_empty_out) {
+							d_val = max(d_val, band);
+						}
+						$else {
+							d_val = min(d_val, -band);
+						};
+					}
+					$else {
+						d_val = sdf_tex.read(tex_coord).x;
+						a_val = attr_a_tex.read(tex_coord);
+						b_val = attr_b_tex.read(tex_coord);
+					};
+
+					Float3 lp = make_float3(
+							dot(stamp.inv_row0.xyz(), wp) + stamp.inv_row0.w,
+							dot(stamp.inv_row1.xyz(), wp) + stamp.inv_row1.w,
+							dot(stamp.inv_row2.xyz(), wp) + stamp.inv_row2.w);
+					Float2 ir = eval_ir_stamp(lp, ops_buf, op_off, op_cnt);
+					Float d_bp = ir.x * scale_u;
+					Float bp_mat = ite(mat_ov_enc > 0u, cast<float>(mat_ov_enc - 1u), ir.y);
+					Float prev_d = d_val;
+
+					$if (comb == uint(HF_CSG_UNION)) {
+						$if (d_bp < d_val) {
+							d_val = d_bp;
+							a_val.x = bp_mat * (1.0f / 255.0f);
+							a_val.y = min(a_val.y, 0.25f);
+						};
+					}
+					$elif (comb == uint(HF_CSG_SMIN)) {
+						d_val = smin(d_val, d_bp, k_val);
+						$if (d_bp < prev_d + k_val * 0.35f) {
+							a_val.x = bp_mat * (1.0f / 255.0f);
+							a_val.y = min(a_val.y, 0.25f);
+						};
+					}
+					$elif (comb == uint(HF_CSG_SUBTRACT)) {
+						d_val = max(d_val, -d_bp);
+					}
+					$elif (comb == uint(HF_CSG_SMAX)) {
+						d_val = smax(d_val, -d_bp, k_val);
+					}
+					$elif (comb == uint(HF_CSG_CHAMFER_UNION)) {
+						Float ch = min(min(d_val, d_bp), (d_val + d_bp - k_val) * 0.70710678f);
+						$if (d_bp < prev_d) {
+							a_val.x = bp_mat * (1.0f / 255.0f);
+						};
+						d_val = ch;
+					};
+					b_val.w = max(b_val.w, 1.0f / 255.0f);
+				};
+
+				Float d_clamped = clamp(d_val, -band * 1.25f, band * 1.25f);
+				sdf_tex.write(tex_coord, make_float4(d_clamped, 0.0f, 0.0f, 0.0f));
+				attr_a_tex.write(tex_coord, clamp(a_val, 0.0f, 1.0f));
+				attr_b_tex.write(tex_coord, clamp(b_val, 0.0f, 1.0f));
+
+				$if (d_val >= 0.0f) {
+					local_pos = 1u;
+				}
+				$else {
+					local_neg = 1u;
+				};
+				$if (lx >= 1u & lx <= 8u & ly >= 1u & ly <= 8u & lz >= 1u & lz <= 8u) {
+					$if (abs(d_val) <= vs * 2.2f) {
+						local_near = 1u;
+					};
+				};
+			};
+		};
+
+		$if (local_pos != 0u) {
+			s_flags.atomic(0u).fetch_or(1u);
+		};
+		$if (local_neg != 0u) {
+			s_flags.atomic(1u).fetch_or(1u);
+		};
+		$if (local_near != 0u) {
+			s_flags.atomic(2u).fetch_or(1u);
+		};
+		sync_block();
+
+		$if (tid == 0u) {
+			dirty_m.write(b_idx, 0u);
+			UInt has_pos = s_flags[0u];
+			UInt has_neg = s_flags[1u];
+			UInt has_near = s_flags[2u];
+			Bool keep_surface = ((has_pos != 0u) & (has_neg != 0u)) | (has_near != 0u);
+
+			UInt3 m = ub >> 2u;
+			UInt3 sub = ub & 3u;
+			UInt m_idx = top_linear_idx(c, m);
+			UInt bit = sub.x + (sub.y << 2u) + (sub.z << 4u);
+
+			$if (keep_surface) {
+				$if (bit < 32u) {
+					top_lo.atomic(m_idx).fetch_or(1u << bit);
+				}
+				$else {
+					top_hi.atomic(m_idx).fetch_or(1u << (bit - 32u));
+				};
+			}
+			$else {
+				$if (bit < 32u) {
+					top_lo.atomic(m_idx).fetch_and(~(1u << bit));
+				}
+				$else {
+					top_hi.atomic(m_idx).fetch_and(~(1u << (bit - 32u)));
+				};
+				ind_grid.write(b_idx, ite(has_neg != 0u, kIndEmptyInside, kIndEmptyOutside));
+				UInt push_idx = cnt.atomic(kS2CntFreeTop).fetch_add(1u);
+				$if (push_idx < kPoolCapacity) {
+					free_stack.write(push_idx, slot);
+				};
+				cnt.atomic(kS2CntReclaimedTotal).fetch_add(1u);
+			};
+		};
+	};
+
 	impl->sh_reset_indirection.emplace(p_device.compile(k_reset_indirection));
 	impl->sh_reset_pool.emplace(p_device.compile(k_reset_pool));
 	impl->sh_classify_world.emplace(p_device.compile(k_classify_world));
@@ -1391,6 +1721,8 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 	impl->sh_rebuild_dirty_bricks.emplace(p_device.compile(k_rebuild_dirty_bricks));
 	impl->sh_finalize_top_counts.emplace(p_device.compile(k_finalize_top_counts));
 	impl->sh_relax_coarse_dist.emplace(p_device.compile(k_relax_coarse_dist));
+	impl->sh_stamp_collect_bricks.emplace(p_device.compile(k_stamp_collect_bricks));
+	impl->sh_stamp_rebuild_bricks.emplace(p_device.compile(k_stamp_rebuild_bricks));
 
 	auto t1 = Clock::now();
 	impl->compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1471,6 +1803,7 @@ void HFSparseVoxelField::rebuild_world(Stream &p_stream, const HFSpike2Params &p
 	p_stream << impl->counters.view(kS2CntReclaimedTotal, 2u).copy_from(kZeroReclaim) << synchronize();
 	impl->cached_cnt[kS2CntReclaimedTotal] = 0u;
 	impl->cached_cnt[kS2CntAllocatedTotal] = 0u;
+	impl->current_scene_variant = p_params.scene_variant;
 	impl->world_initialized = true;
 }
 
@@ -1478,9 +1811,102 @@ void HFSparseVoxelField::ensure_world_ready(Stream &p_stream, const HFSpike2Para
 	if (!impl || !impl->ready) {
 		return;
 	}
-	if (!impl->world_initialized) {
+	if (!impl->world_initialized || impl->current_scene_variant != p_params.scene_variant) {
 		rebuild_world(p_stream, p_params);
 	}
+}
+
+double HFSparseVoxelField::stamp_blueprint_to_world(
+		Stream &p_stream,
+		const HFSceneGpuView &p_scene,
+		const HFGpuStampDesc &p_stamp,
+		const HFSpike2Params &p_params) {
+	if (!impl || !impl->ready || !p_scene.ops_buf) {
+		return -1.0;
+	}
+	ensure_world_ready(p_stream, p_params);
+
+	using Clock = std::chrono::steady_clock;
+	auto t0 = Clock::now();
+
+	float3 union_min = make_float3(p_stamp.aabb_min_scale.x, p_stamp.aabb_min_scale.y, p_stamp.aabb_min_scale.z);
+	float3 union_max = make_float3(p_stamp.aabb_max_k.x, p_stamp.aabb_max_k.y, p_stamp.aabb_max_k.z);
+	HFSpike2Uniforms u = build_field_uniforms(
+			p_params,
+			1280u,
+			720u,
+			0u,
+			impl->latest_edit_seq,
+			0u,
+			1u,
+			union_min,
+			union_max);
+
+	if (u.mark_offsets_cnt.z == 0u) {
+		return 0.0;
+	}
+
+	static constexpr uint32_t kZeroDispatch = 0u;
+	p_stream
+			<< impl->counters.view(kS2CntDispatch, 1u).copy_from(&kZeroDispatch)
+			<< (*impl->sh_stamp_collect_bricks)(
+					   impl->indirection_grid,
+					   impl->free_brick_stack,
+					   impl->dispatch_dirty_q,
+					   impl->dirty_marks,
+					   impl->counters,
+					   p_stamp,
+					   u)
+					   .dispatch(u.mark_offsets_cnt.z)
+			<< (*impl->sh_prep_full_rebuild_indirect)(impl->counters, impl->dirty_indirect).dispatch(1u)
+			<< (*impl->sh_stamp_rebuild_bricks)(
+					   impl->sdf_atlas,
+					   impl->attr_a_atlas,
+					   impl->attr_b_atlas,
+					   impl->indirection_grid,
+					   impl->top_grid_lo,
+					   impl->top_grid_hi,
+					   impl->free_brick_stack,
+					   impl->dispatch_dirty_q,
+					   impl->dirty_marks,
+					   impl->counters,
+					   *p_scene.ops_buf,
+					   p_stamp,
+					   u)
+					   .dispatch(impl->dirty_indirect, 0u, 1u)
+			<< (*impl->sh_finalize_top_counts)(
+					   impl->top_grid_lo,
+					   impl->top_grid_hi,
+					   impl->top_coarse_dist,
+					   impl->counters)
+					   .dispatch(kTotalTopCells)
+			<< (*impl->sh_relax_coarse_dist)(impl->top_coarse_dist, impl->top_coarse_dist_tmp).dispatch(kTotalTopCells)
+			<< (*impl->sh_relax_coarse_dist)(impl->top_coarse_dist_tmp, impl->top_coarse_dist).dispatch(kTotalTopCells)
+			<< impl->counters.copy_to(impl->cached_cnt.data())
+			<< synchronize();
+
+	auto t1 = Clock::now();
+	return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+double HFSparseVoxelField::stamp_world_from_scene(
+		Stream &p_stream,
+		HFSceneManager &p_scene,
+		const HFWorldStampPod &p_stamp,
+		const HFSpike2Params &p_params) {
+	if (!impl || !impl->ready || !p_scene.is_ready()) {
+		return -1.0;
+	}
+	p_scene.flush_ops_to_gpu(p_stream);
+	HFGpuStampDesc gpu_stamp;
+	if (!p_scene.build_world_stamp_desc(p_stamp, gpu_stamp)) {
+		return -1.0;
+	}
+	double ms = stamp_blueprint_to_world(p_stream, p_scene.get_gpu_view(), gpu_stamp, p_params);
+	if (ms >= 0.0 && !p_stamp.revert_only) {
+		p_scene.record_static_stamp_count(1u, false);
+	}
+	return ms;
 }
 
 void HFSparseVoxelField::submit_brush(const HFVoxelBrushPod &p_brush) {
@@ -1777,6 +2203,8 @@ void HFSparseVoxelField::release() noexcept {
 	impl->sh_rebuild_dirty_bricks.reset();
 	impl->sh_finalize_top_counts.reset();
 	impl->sh_relax_coarse_dist.reset();
+	impl->sh_stamp_collect_bricks.reset();
+	impl->sh_stamp_rebuild_bricks.reset();
 
 	impl->sdf_atlas = {};
 	impl->attr_a_atlas = {};
@@ -1818,6 +2246,8 @@ void HFSparseVoxelField::rebuild_world(luisa::compute::Stream &, const hf::HFSpi
 void HFSparseVoxelField::ensure_world_ready(luisa::compute::Stream &, const hf::HFSpike2Params &) {}
 void HFSparseVoxelField::submit_brush(const hf::HFVoxelBrushPod &) {}
 void HFSparseVoxelField::clear_dynamic_voxels(luisa::compute::Stream &, const hf::HFSpike2Params &) {}
+double HFSparseVoxelField::stamp_blueprint_to_world(luisa::compute::Stream &, const hf::HFSceneGpuView &, const HFGpuStampDesc &, const hf::HFSpike2Params &) { return -1.0; }
+double HFSparseVoxelField::stamp_world_from_scene(luisa::compute::Stream &, HFSceneManager &, const hf::HFWorldStampPod &, const hf::HFSpike2Params &) { return -1.0; }
 bool HFSparseVoxelField::record_pass0_dirty_update(luisa::compute::CommandList &, const hf::HFSpike2Params &, uint32_t, uint32_t, uint64_t) { return false; }
 void HFSparseVoxelField::refresh_gpu_counters(luisa::compute::Stream &) {}
 hf::HFWorldFieldStats HFSparseVoxelField::get_stats() const noexcept { return {}; }

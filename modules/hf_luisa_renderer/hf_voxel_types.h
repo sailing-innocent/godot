@@ -117,7 +117,7 @@ enum HFVoxelBrushOp : uint32_t {
 	HF_VBRUSH_OP_ERASE_MARK = 99u, // Internal dirty-only footprint marker
 };
 
-// Spike 2 Debug Overlay Visualization Modes (Spike 2 Section II.3 & Section IV)
+// Spike 2 & Spike 3 Debug Overlay Visualization Modes
 enum HFSpike2DebugView : uint32_t {
 	HF_S2_DEBUG_LIT = 0u,
 	HF_S2_DEBUG_NORMALS = 1u,
@@ -126,6 +126,9 @@ enum HFSpike2DebugView : uint32_t {
 	HF_S2_DEBUG_CASCADE_LOD = 4u,
 	HF_S2_DEBUG_ENV_CHANNELS = 5u,
 	HF_S2_DEBUG_CURVATURE_AO = 6u,
+	HF_S2_DEBUG_SILHOUETTE = 7u,    // ART-BENCH-02 pure black dynamic entity silhouette
+	HF_S2_DEBUG_ENTITY_ID = 8u,     // Per-entity & part_id vivid false color
+	HF_S2_DEBUG_SILHOUETTE_64 = 9u, // 64x64 quantized thumbnail silhouette check
 };
 
 // Host POD for voxel brush submission from GDScript / self-tests

@@ -12,9 +12,15 @@ class Device;
 class Stream;
 } // namespace luisa::compute
 
+class HFSceneManager;
+
 namespace hf {
 struct HFWorldGpuView;
-}
+struct HFSceneGpuView;
+struct HFWorldStampPod;
+} // namespace hf
+
+struct HFGpuStampDesc;
 
 // Callback bridge matching Spike 1's HFGpuProfiler marker hooks.
 struct HFS2MarkerHooks {
@@ -59,6 +65,20 @@ public:
 
 	// Clear all dynamic edits and reset cleanly to static baseline.
 	void clear_dynamic_voxels(luisa::compute::Stream &p_stream, const hf::HFSpike2Params &p_params);
+
+	// Spike 3 Static-World Stamping: bake (or revert) a compiled HF-DSL blueprint directly into WorldBrickField!
+	// Zero per-frame traversal cost; returns GPU stamp time in ms.
+	double stamp_blueprint_to_world(
+			luisa::compute::Stream &p_stream,
+			const hf::HFSceneGpuView &p_scene_view,
+			const HFGpuStampDesc &p_stamp,
+			const hf::HFSpike2Params &p_params);
+
+	double stamp_world_from_scene(
+			luisa::compute::Stream &p_stream,
+			HFSceneManager &p_scene,
+			const hf::HFWorldStampPod &p_stamp,
+			const hf::HFSpike2Params &p_params);
 
 	// Record Pass 0 (DirtyBrickUpdate + TopGrid coarse distance update) into p_cmd_list.
 	// Returns true if any dirty work was dispatched this frame.
