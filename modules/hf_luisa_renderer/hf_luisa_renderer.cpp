@@ -10,6 +10,7 @@
 #include "core/os/os.h"
 #include "core/os/time.h"
 #include "core/string/ustring.h"
+#include "core/variant/array.h"
 #include "servers/rendering/rendering_context_driver.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
@@ -53,6 +54,58 @@ static Dictionary stat_summary_to_dict(const HFGpuProfiler::StatSummary &s) {
 	d["p99"] = s.p99;
 	d["max"] = s.max_val;
 	return d;
+}
+
+static uint32_t parse_brush_shape(const Variant &v) {
+	if (v.get_type() == Variant::STRING || v.get_type() == Variant::STRING_NAME) {
+		String s = String(v).to_lower();
+		if (s == "capsule") {
+			return hf::HF_VBRUSH_SHAPE_CAPSULE;
+		}
+		if (s == "cone") {
+			return hf::HF_VBRUSH_SHAPE_CONE;
+		}
+		if (s == "noise_blob" || s == "noise" || s == "blob") {
+			return hf::HF_VBRUSH_SHAPE_NOISE_BLOB;
+		}
+		return hf::HF_VBRUSH_SHAPE_SPHERE;
+	}
+	return static_cast<uint32_t>(CLAMP(int(v), 0, 3));
+}
+
+static uint32_t parse_brush_op(const Variant &v) {
+	if (v.get_type() == Variant::STRING || v.get_type() == Variant::STRING_NAME) {
+		String s = String(v).to_lower();
+		if (s == "add") {
+			return hf::HF_VBRUSH_OP_ADD;
+		}
+		if (s == "sub" || s == "carve") {
+			return hf::HF_VBRUSH_OP_SUB;
+		}
+		if (s == "smin" || s == "mud") {
+			return hf::HF_VBRUSH_OP_SMIN;
+		}
+		if (s == "paint" || s == "primer") {
+			return hf::HF_VBRUSH_OP_PAINT;
+		}
+		if (s == "wet") {
+			return hf::HF_VBRUSH_OP_WET;
+		}
+		if (s == "heat" || s == "fire") {
+			return hf::HF_VBRUSH_OP_HEAT;
+		}
+		if (s == "freeze" || s == "snow") {
+			return hf::HF_VBRUSH_OP_FREEZE;
+		}
+		if (s == "water") {
+			return hf::HF_VBRUSH_OP_WATER;
+		}
+		if (s == "revert") {
+			return hf::HF_VBRUSH_OP_REVERT;
+		}
+		return hf::HF_VBRUSH_OP_SMIN;
+	}
+	return static_cast<uint32_t>(CLAMP(int(v), 0, 8));
 }
 
 } // namespace
@@ -132,24 +185,90 @@ bool HFLuisaRenderer::_ensure_device_rt() {
 
 	gpu_profiler.initialize(vk_physical_device, vk_device, queue_family);
 
-	double sparse_compile_ms = 0.0;
-	bool sparse_ok = sparse_pipeline.initialize(*luisa_device, *luisa_stream, &sparse_compile_ms);
-	ERR_FAIL_COND_V_MSG(!sparse_ok, false, "HFLuisaRenderer: failed to initialize HFSparseVoxelPipeline (Strict-XIR).");
-
-	double wb_compile_ms = 0.0;
-	bool wb_ok = whitebox_pipeline.compile(*luisa_device, &wb_compile_ms);
-	ERR_FAIL_COND_V_MSG(!wb_ok, false, "HFLuisaRenderer: failed to compile whitebox SDF Strict-XIR fallback.");
-
-	shader_compile_ms = sparse_compile_ms + wb_compile_ms;
+	uint32_t init_scene_mode = 0u;
+	{
+		MutexLock lock(params_mtx);
+		init_scene_mode = sparse_params.scene_mode;
+	}
+	shader_compile_ms = 0.0;
 	initialized = true;
-	print_line(vformat("HFLuisaRenderer: initialized single-VkDevice LuisaCompute Vulkan %d.%d.%d (GPU=%s, 151M Sparse Voxel + Dual Path Strict-XIR compiled in %.1f ms).",
+
+	if (!_ensure_active_pipeline_rt(init_scene_mode)) {
+		initialized = false;
+		ERR_FAIL_V_MSG(false, "HFLuisaRenderer: failed to initialize active Strict-XIR pipeline.");
+	}
+
+	print_line(vformat("HFLuisaRenderer: initialized single-VkDevice LuisaCompute Vulkan %d.%d.%d (GPU=%s, pipeline=%s, Strict-XIR compiled in %.1f ms).",
 			VK_API_VERSION_MAJOR(negotiated_api_version),
 			VK_API_VERSION_MINOR(negotiated_api_version),
 			VK_API_VERSION_PATCH(negotiated_api_version),
 			String::utf8(gpu_profiler.get_gpu_name().c_str()),
+			spike2_active ? "Spike2-3Cascade-GBuffer (322M voxels)" : "Spike1-DualPath (151M voxels)",
 			shader_compile_ms));
 	return true;
 #endif
+}
+
+bool HFLuisaRenderer::_ensure_active_pipeline_rt(uint32_t p_scene_mode) {
+	if (!luisa_device || !luisa_stream) {
+		return false;
+	}
+	const bool want_s2 = (p_scene_mode == 2u);
+	if (want_s2) {
+		if (sparse_pipeline.is_ready()) {
+			luisa_stream->synchronize();
+			sparse_pipeline.release();
+		}
+		if (!voxel_field.is_ready()) {
+			double c1 = 0.0;
+			if (!voxel_field.initialize(*luisa_device, *luisa_stream, &c1)) {
+				return false;
+			}
+			shader_compile_ms += c1;
+		}
+		if (!gbuffer_pipeline.is_ready()) {
+			double c2 = 0.0;
+			if (!gbuffer_pipeline.initialize(*luisa_device, &c2)) {
+				return false;
+			}
+			shader_compile_ms += c2;
+		}
+		if (output_width > 0u && output_height > 0u) {
+			if (!gbuffer_pipeline.ensure_screen_targets(*luisa_device, output_width, output_height)) {
+				return false;
+			}
+		}
+		spike2_active = true;
+		return true;
+	}
+
+	// Spike 1 legacy compatibility mode (scene_mode == 0 or 1)
+	if (gbuffer_pipeline.is_ready() || voxel_field.is_ready()) {
+		luisa_stream->synchronize();
+		gbuffer_pipeline.release();
+		voxel_field.release();
+	}
+	if (!sparse_pipeline.is_ready()) {
+		double c1 = 0.0;
+		if (!sparse_pipeline.initialize(*luisa_device, *luisa_stream, &c1)) {
+			return false;
+		}
+		shader_compile_ms += c1;
+	}
+	if (!whitebox_pipeline.is_compiled()) {
+		double c2 = 0.0;
+		if (!whitebox_pipeline.compile(*luisa_device, &c2)) {
+			return false;
+		}
+		shader_compile_ms += c2;
+	}
+	if (output_width > 0u && output_height > 0u) {
+		if (!sparse_pipeline.ensure_screen_targets(*luisa_device, output_width, output_height)) {
+			return false;
+		}
+	}
+	spike2_active = false;
+	return true;
 }
 
 void HFLuisaRenderer::_destroy_output_rt() {
@@ -244,10 +363,13 @@ bool HFLuisaRenderer::_create_or_resize_output_rt(uint32_t p_width, uint32_t p_h
 		ERR_FAIL_V_MSG(false, "HFLuisaRenderer: NativeResourceExt::create_native_image() failed.");
 	}
 
-	if (!sparse_pipeline.ensure_screen_targets(*luisa_device, p_width, p_height)) {
+	bool targets_ok = spike2_active
+			? gbuffer_pipeline.ensure_screen_targets(*luisa_device, p_width, p_height)
+			: sparse_pipeline.ensure_screen_targets(*luisa_device, p_width, p_height);
+	if (!targets_ok) {
 		delete new_image;
 		rd->free_rid(new_rd_rid);
-		ERR_FAIL_V_MSG(false, "HFLuisaRenderer: failed to allocate sparse pipeline screen G-Buffer targets.");
+		ERR_FAIL_V_MSG(false, "HFLuisaRenderer: failed to allocate screen G-Buffer targets.");
 	}
 
 	output_image = new_image;
@@ -258,8 +380,6 @@ bool HFLuisaRenderer::_create_or_resize_output_rt(uint32_t p_width, uint32_t p_h
 	shared_output_state.output_initialized_for_godot.store(false, std::memory_order_release);
 	shared_output_state.output_texture_handle.store(output_image->handle(), std::memory_order_release);
 
-	// Dispatch an initial synchronous frame so the output image has valid pixels and
-	// sits in SHADER_READ_ONLY_OPTIMAL before Godot binds Texture2DRD.
 	_dispatch_frame_rt(0.0f, true);
 
 	if (!output_texture.is_valid()) {
@@ -282,24 +402,69 @@ void HFLuisaRenderer::_dispatch_frame_rt(float p_time_sec, bool p_synchronize) {
 	}
 	HFSparseVoxelParams s_snap;
 	HFWhiteboxParams w_snap;
+	hf::HFSpike2Params s2_snap;
 	{
 		MutexLock lock(params_mtx);
 		sparse_params.time_sec = p_time_sec;
 		whitebox_params.time_sec = p_time_sec;
+		spike2_params.time_sec = p_time_sec;
 		s_snap = sparse_params;
 		w_snap = whitebox_params;
+		s2_snap = spike2_params;
+	}
+
+	if (!_ensure_active_pipeline_rt(s_snap.scene_mode)) {
+		return;
 	}
 
 	const uint64_t f_idx = frame_count.load(std::memory_order_relaxed);
 	uint64_t t0 = Time::get_singleton()->get_ticks_usec();
 
-	if (s_snap.render_mode == HF_RENDER_WHITEBOX_FALLBACK) {
+	if (spike2_active) {
+		// Ensure 3-cascade static world builds BEFORE enabling output_write_pass_active!
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+		voxel_field.ensure_world_ready(*luisa_stream, s2_snap);
+
+		HFS2MarkerHooks markers = {};
+		const HFS2MarkerHooks *marker_ptr = nullptr;
+		if (gpu_profiler.is_valid()) {
+			hf::HFWorldFieldStats ws = voxel_field.get_stats();
+			HFGpuProfiler::FrameMetadata meta;
+			meta.frame_index = f_idx;
+			meta.width = output_width;
+			meta.height = output_height;
+			meta.render_mode = HF_RENDER_SPARSE_RAYMARCH;
+			meta.scene_mode = 2u;
+			meta.active_bricks = ws.active_bricks_total;
+			meta.dirty_bricks = ws.dirty_bricks_last;
+			meta.visible_bricks = ws.active_bricks_total;
+			meta.vram_total_mb = ws.vram_total_mb + gbuffer_pipeline.get_vram_gbuffer_mb();
+			markers.user = &gpu_profiler;
+			markers.slot = gpu_profiler.begin_frame(meta);
+			markers.begin_cmd = &hf_profiler_begin_cb;
+			markers.mark_cmd = &hf_profiler_mark_cb;
+			marker_ptr = &markers;
+		}
+		shared_output_state.output_write_pass_active.store(true, std::memory_order_release);
+		gbuffer_pipeline.dispatch_frame(
+				*luisa_stream,
+				voxel_field,
+				*output_image,
+				output_width,
+				output_height,
+				s2_snap,
+				f_idx,
+				marker_ptr,
+				p_synchronize);
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+		if (p_synchronize && gpu_profiler.is_valid()) {
+			gpu_profiler.harvest_ready(true);
+		}
+	} else if (s_snap.render_mode == HF_RENDER_WHITEBOX_FALLBACK) {
 		shared_output_state.output_write_pass_active.store(true, std::memory_order_release);
 		whitebox_pipeline.dispatch(*luisa_stream, *output_image, output_width, output_height, w_snap, p_synchronize);
 		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
 	} else {
-		// Ensure static world rebuilds BEFORE enabling output_write_pass_active so non-output
-		// world-init submits never prematurely flip output_initialized_for_godot!
 		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
 		sparse_pipeline.ensure_world_ready(*luisa_stream, s_snap);
 
@@ -359,6 +524,29 @@ void HFLuisaRenderer::_rt_render_frame(float p_time_sec) {
 	_dispatch_frame_rt(p_time_sec, false);
 }
 
+void HFLuisaRenderer::_rt_step_frames(int p_count, float p_dt) {
+	if (!initialized || !luisa_stream) {
+		return;
+	}
+	float t = 0.0f;
+	{
+		MutexLock lock(params_mtx);
+		t = spike2_active ? spike2_params.time_sec : sparse_params.time_sec;
+	}
+	int n = MAX(p_count, 1);
+	for (int i = 0; i < n; ++i) {
+		t += p_dt;
+		_dispatch_frame_rt(t, false);
+	}
+	luisa_stream->synchronize();
+	if (spike2_active) {
+		voxel_field.refresh_gpu_counters(*luisa_stream);
+	} else {
+		sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+	}
+	gpu_profiler.harvest_ready(true);
+}
+
 void HFLuisaRenderer::_rt_resize(int p_width, int p_height) {
 	bool ok = false;
 	if (initialized) {
@@ -374,15 +562,29 @@ void HFLuisaRenderer::_rt_rebuild_world() {
 		return;
 	}
 	HFSparseVoxelParams snap;
+	hf::HFSpike2Params s2_snap;
 	{
 		MutexLock lock(params_mtx);
 		snap = sparse_params;
+		s2_snap = spike2_params;
 	}
-	sparse_pipeline.rebuild_world(*luisa_stream, snap.scene_mode, snap);
+	if (!_ensure_active_pipeline_rt(snap.scene_mode)) {
+		return;
+	}
+	shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+	if (spike2_active) {
+		voxel_field.rebuild_world(*luisa_stream, s2_snap);
+	} else {
+		sparse_pipeline.rebuild_world(*luisa_stream, snap.scene_mode, snap);
+	}
 }
 
 void HFLuisaRenderer::_rt_clear_brushes() {
 	if (!initialized || !luisa_stream) {
+		return;
+	}
+	if (spike2_active) {
+		_rt_clear_dynamic_voxels();
 		return;
 	}
 	sparse_pipeline.clear_persistent_brushes();
@@ -391,7 +593,23 @@ void HFLuisaRenderer::_rt_clear_brushes() {
 		MutexLock lock(params_mtx);
 		snap = sparse_params;
 	}
+	shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
 	sparse_pipeline.rebuild_world(*luisa_stream, snap.scene_mode, snap);
+}
+
+void HFLuisaRenderer::_rt_clear_dynamic_voxels() {
+	if (!initialized || !luisa_stream) {
+		return;
+	}
+	hf::HFSpike2Params s2_snap;
+	{
+		MutexLock lock(params_mtx);
+		s2_snap = spike2_params;
+	}
+	shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+	if (voxel_field.is_ready()) {
+		voxel_field.clear_dynamic_voxels(*luisa_stream, s2_snap);
+	}
 }
 
 void HFLuisaRenderer::_rt_reset_profiler() {
@@ -405,25 +623,51 @@ void HFLuisaRenderer::_rt_reset_profiler() {
 void HFLuisaRenderer::_rt_harvest_profiler() {
 	if (luisa_stream) {
 		luisa_stream->synchronize();
-		sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+		if (spike2_active && voxel_field.is_ready()) {
+			voxel_field.refresh_gpu_counters(*luisa_stream);
+		} else if (sparse_pipeline.is_ready()) {
+			sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+		}
 	}
 	gpu_profiler.harvest_ready(true);
 }
 
 void HFLuisaRenderer::_rt_export_json(const String &p_path) {
-	if (luisa_stream) {
-		luisa_stream->synchronize();
-		sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+	_rt_harvest_profiler();
+	HFGpuProfiler::ExportExtraInfo extra;
+	if (spike2_active && voxel_field.is_ready()) {
+		hf::HFWorldFieldStats ws = voxel_field.get_stats();
+		uint32_t gb_mb = gbuffer_pipeline.get_vram_gbuffer_mb();
+		extra.spike_id = "spike-02";
+		extra.scene_id = "ts_02_sparse_voxel_sandbox";
+		extra.logical_voxels = ws.logical_voxels;
+		extra.logical_bricks = ws.logical_bricks;
+		extra.pool_capacity = ws.pool_capacity;
+		extra.active_bricks = ws.active_bricks_total;
+		extra.active_bricks_c0 = ws.active_bricks_cascade[0];
+		extra.active_bricks_c1 = ws.active_bricks_cascade[1];
+		extra.active_bricks_c2 = ws.active_bricks_cascade[2];
+		extra.free_bricks = ws.free_bricks;
+		extra.deferred_dirty_bricks = ws.deferred_dirty_bricks;
+		extra.reclaimed_bricks_total = ws.reclaimed_bricks_total;
+		extra.vram_brick_pool_mb = ws.vram_sdf_atlas_mb + ws.vram_attr_atlas_mb + ws.vram_index_queues_mb;
+		extra.vram_gbuffer_mb = gb_mb;
+		extra.vram_splat_mb = 0u;
+		extra.vram_total_mb = extra.vram_brick_pool_mb + gb_mb;
+	} else {
+		HFSparseVoxelStats vs = sparse_pipeline.get_stats();
+		extra.spike_id = "spike-01";
+		extra.logical_voxels = vs.logical_voxels;
+		extra.logical_bricks = vs.logical_bricks;
+		extra.pool_capacity = vs.pool_capacity;
+		extra.active_bricks = vs.active_bricks;
+		extra.vram_brick_pool_mb = vs.vram_brick_pool_mb;
+		extra.vram_gbuffer_mb = vs.vram_gbuffer_mb;
+		extra.vram_splat_mb = vs.vram_splat_mb;
+		extra.vram_total_mb = vs.vram_total_mb;
 	}
-	gpu_profiler.harvest_ready(true);
-	HFSparseVoxelStats vs = sparse_pipeline.get_stats();
 	CharString utf8 = p_path.utf8();
-	bool ok = gpu_profiler.export_json(
-			std::string(utf8.get_data()),
-			vs.vram_brick_pool_mb,
-			vs.vram_gbuffer_mb,
-			vs.vram_splat_mb,
-			vs.logical_voxels);
+	bool ok = gpu_profiler.export_json(std::string(utf8.get_data()), extra);
 	last_op_ok.store(ok, std::memory_order_release);
 }
 
@@ -442,22 +686,18 @@ void HFLuisaRenderer::_rt_run_benchmark(int p_scene_mode, int p_render_mode, int
 	if (!initialized || !luisa_stream) {
 		return;
 	}
-	uint32_t w = static_cast<uint32_t>(MAX(p_width, 64));
-	uint32_t h = static_cast<uint32_t>(MAX(p_height, 64));
-	if (!_create_or_resize_output_rt(w, h)) {
-		return;
-	}
+	uint32_t clamped_scene = static_cast<uint32_t>(CLAMP(p_scene_mode, 0, 2));
 	{
 		MutexLock lock(params_mtx);
-		sparse_params.scene_mode = static_cast<uint32_t>(CLAMP(p_scene_mode, 0, 1));
+		sparse_params.scene_mode = clamped_scene;
 		sparse_params.render_mode = static_cast<uint32_t>(CLAMP(p_render_mode, 0, 3));
-		if (sparse_params.scene_mode == HF_SCENE_STRESS_150M) {
+		if (clamped_scene == HF_SCENE_STRESS_150M) {
 			sparse_params.camera_dist = 18.5f;
 			sparse_params.camera_pitch_deg = 42.0f;
 			sparse_params.camera_target_x = 0.0f;
 			sparse_params.camera_target_y = 1.6f;
 			sparse_params.camera_target_z = 0.0f;
-		} else {
+		} else if (clamped_scene == HF_SCENE_HERO_GATE1C) {
 			sparse_params.camera_dist = 4.8f;
 			sparse_params.camera_pitch_deg = 55.0f;
 			sparse_params.camera_target_x = 0.0f;
@@ -466,12 +706,33 @@ void HFLuisaRenderer::_rt_run_benchmark(int p_scene_mode, int p_render_mode, int
 		}
 	}
 
-	HFSparseVoxelParams snap;
-	{
-		MutexLock lock(params_mtx);
-		snap = sparse_params;
+	if (!_ensure_active_pipeline_rt(clamped_scene)) {
+		return;
 	}
-	sparse_pipeline.rebuild_world(*luisa_stream, snap.scene_mode, snap);
+
+	uint32_t w = static_cast<uint32_t>(MAX(p_width, 64));
+	uint32_t h = static_cast<uint32_t>(MAX(p_height, 64));
+	if (!_create_or_resize_output_rt(w, h)) {
+		return;
+	}
+
+	shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+	if (spike2_active) {
+		hf::HFSpike2Params s2_snap;
+		{
+			MutexLock lock(params_mtx);
+			s2_snap = spike2_params;
+		}
+		voxel_field.ensure_world_ready(*luisa_stream, s2_snap);
+	} else {
+		HFSparseVoxelParams snap;
+		{
+			MutexLock lock(params_mtx);
+			snap = sparse_params;
+		}
+		sparse_pipeline.rebuild_world(*luisa_stream, snap.scene_mode, snap);
+	}
+
 	gpu_profiler.harvest_ready(true);
 	gpu_profiler.clear_history();
 
@@ -486,13 +747,16 @@ void HFLuisaRenderer::_rt_run_benchmark(int p_scene_mode, int p_render_mode, int
 	gpu_profiler.harvest_ready(true);
 	gpu_profiler.clear_history();
 
-	// Run steady-state asynchronous frames (zero CPU readbacks during sampling!).
 	for (int i = 0; i < samples; ++i) {
 		t += 0.016f;
 		_dispatch_frame_rt(t, false);
 	}
 	luisa_stream->synchronize();
-	sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+	if (spike2_active) {
+		voxel_field.refresh_gpu_counters(*luisa_stream);
+	} else {
+		sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+	}
 	gpu_profiler.harvest_ready(true);
 
 	{
@@ -522,6 +786,53 @@ void HFLuisaRenderer::_rt_save_screenshot(const String &p_path) {
 	}
 }
 
+void HFLuisaRenderer::_rt_pick_world_pos(float p_u, float p_v) {
+	Dictionary out;
+	out["hit"] = false;
+	if (initialized && luisa_stream && spike2_active && gbuffer_pipeline.is_ready()) {
+		hf::HFSpike2Params s2_snap;
+		{
+			MutexLock lock(params_mtx);
+			s2_snap = spike2_params;
+		}
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+		hf::HFPickResult r = gbuffer_pipeline.pick_screen_uv(*luisa_stream, p_u, p_v, s2_snap);
+		out["hit"] = r.hit;
+		out["depth"] = r.depth;
+		out["pos"] = Vector3(r.px, r.py, r.pz);
+		out["normal"] = Vector3(r.nx, r.ny, r.nz);
+		out["cascade"] = static_cast<int>(r.cascade_id);
+		out["mat_id"] = static_cast<int>(r.mat_id);
+		out["entity_id"] = static_cast<int>(r.entity_id);
+		out["part_id"] = static_cast<int>(r.part_id);
+	}
+	MutexLock lock(params_mtx);
+	pick_result_cache = out;
+}
+
+void HFLuisaRenderer::_rt_probe_seam_continuity() {
+	Dictionary out;
+	if (initialized && luisa_stream && spike2_active && gbuffer_pipeline.is_ready()) {
+		hf::HFSpike2Params s2_snap;
+		{
+			MutexLock lock(params_mtx);
+			s2_snap = spike2_params;
+		}
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+		hf::HFSeamContinuityReport rep = gbuffer_pipeline.probe_seam_continuity(*luisa_stream, s2_snap);
+		out["brick_boundary_pairs"] = static_cast<int>(rep.brick_boundary_pairs);
+		out["brick_seam_violations"] = static_cast<int>(rep.brick_seam_violations);
+		out["brick_max_normal_angle_deg"] = rep.brick_max_normal_angle_deg;
+		out["brick_p95_normal_angle_deg"] = rep.brick_p95_normal_angle_deg;
+		out["cascade_boundary_pairs"] = static_cast<int>(rep.cascade_boundary_pairs);
+		out["cascade_hole_count"] = static_cast<int>(rep.cascade_hole_count);
+		out["cascade_max_normal_angle_deg"] = rep.cascade_max_normal_angle_deg;
+		out["cascade_max_depth_jump_m"] = rep.cascade_max_depth_jump_m;
+	}
+	MutexLock lock(params_mtx);
+	seam_result_cache = out;
+}
+
 void HFLuisaRenderer::_rt_run_self_test() {
 	last_op_ok.store(false, std::memory_order_release);
 	_dispatch_frame_rt(0.5f, true);
@@ -529,7 +840,11 @@ void HFLuisaRenderer::_rt_run_self_test() {
 		ERR_PRINT("HFLuisaRenderer self-test: output image or RD RID invalid.");
 		return;
 	}
-	sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+	if (spike2_active) {
+		voxel_field.refresh_gpu_counters(*luisa_stream);
+	} else {
+		sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+	}
 
 	luisa::vector<std::array<uint8_t, 4u>> host_pixels(static_cast<size_t>(output_width) * static_cast<size_t>(output_height));
 	shared_output_state.output_write_pass_active.store(true, std::memory_order_release);
@@ -556,7 +871,24 @@ void HFLuisaRenderer::_rt_run_self_test() {
 		return;
 	}
 
-	HFSparseVoxelStats vs = sparse_pipeline.get_stats();
+	uint32_t active_b = 0u;
+	uint32_t pool_cap = 0u;
+	uint64_t log_vox = 0u;
+	uint32_t vram_mb = 0u;
+	if (spike2_active) {
+		hf::HFWorldFieldStats ws = voxel_field.get_stats();
+		active_b = ws.active_bricks_total;
+		pool_cap = ws.pool_capacity;
+		log_vox = ws.logical_voxels;
+		vram_mb = ws.vram_total_mb + gbuffer_pipeline.get_vram_gbuffer_mb();
+	} else {
+		HFSparseVoxelStats vs = sparse_pipeline.get_stats();
+		active_b = vs.active_bricks;
+		pool_cap = vs.pool_capacity;
+		log_vox = vs.logical_voxels;
+		vram_mb = vs.vram_total_mb;
+	}
+
 	const size_t center_idx = (size_t(output_height) / 2u) * size_t(output_width) + (size_t(output_width) / 2u);
 	const auto &c = host_pixels[center_idx];
 	print_line(vformat("HFLuisaRenderer self-test PASS: %dx%d Vulkan %d.%d.%d, active_bricks=%d/%d (logical=%dM voxels, vram=%dMB), luma=[%d..%d], centerRGBA=(%d,%d,%d,%d), compile=%.1fms.",
@@ -564,9 +896,9 @@ void HFLuisaRenderer::_rt_run_self_test() {
 			VK_API_VERSION_MAJOR(negotiated_api_version),
 			VK_API_VERSION_MINOR(negotiated_api_version),
 			VK_API_VERSION_PATCH(negotiated_api_version),
-			int(vs.active_bricks), int(vs.pool_capacity),
-			int(vs.logical_voxels / 1000000ull),
-			int(vs.vram_total_mb),
+			int(active_b), int(pool_cap),
+			int(log_vox / 1000000ull),
+			int(vram_mb),
 			int(min_luma), int(max_luma),
 			int(c[0]), int(c[1]), int(c[2]), int(c[3]),
 			shader_compile_ms));
@@ -575,8 +907,6 @@ void HFLuisaRenderer::_rt_run_self_test() {
 
 Dictionary HFLuisaRenderer::_build_perf_dict_locked() const {
 	HFGpuProfiler::AggregatedReport r = gpu_profiler.build_report();
-	HFSparseVoxelStats vs = sparse_pipeline.get_stats();
-
 	Dictionary d;
 	d["gpu_name"] = String::utf8(r.gpu_name.c_str());
 	d["width"] = static_cast<int>(output_width);
@@ -584,16 +914,46 @@ Dictionary HFLuisaRenderer::_build_perf_dict_locked() const {
 	d["render_mode"] = static_cast<int>(sparse_params.render_mode);
 	d["scene_mode"] = static_cast<int>(sparse_params.scene_mode);
 	d["frames_sampled"] = static_cast<int>(r.frames_sampled);
-	d["logical_voxels"] = static_cast<int64_t>(vs.logical_voxels);
-	d["logical_bricks"] = static_cast<int>(vs.logical_bricks);
-	d["pool_capacity"] = static_cast<int>(vs.pool_capacity);
-	d["active_bricks"] = static_cast<int>(vs.active_bricks);
-	d["dirty_bricks_last"] = static_cast<int>(vs.dirty_bricks_last);
-	d["visible_bricks_last"] = static_cast<int>(vs.visible_bricks_last);
-	d["vram_brick_pool_mb"] = static_cast<int>(vs.vram_brick_pool_mb);
-	d["vram_gbuffer_mb"] = static_cast<int>(vs.vram_gbuffer_mb);
-	d["vram_splat_mb"] = static_cast<int>(vs.vram_splat_mb);
-	d["vram_total_mb"] = static_cast<int>(vs.vram_total_mb);
+
+	if (spike2_active && voxel_field.is_ready()) {
+		hf::HFWorldFieldStats ws = voxel_field.get_stats();
+		uint32_t gb_mb = gbuffer_pipeline.get_vram_gbuffer_mb();
+		uint32_t pool_mb = ws.vram_sdf_atlas_mb + ws.vram_attr_atlas_mb + ws.vram_index_queues_mb;
+		double sparse_ratio = (ws.logical_bricks > 0u) ? (double(ws.active_bricks_total) / double(ws.logical_bricks)) : 0.0;
+
+		d["logical_voxels"] = static_cast<int64_t>(ws.logical_voxels);
+		d["logical_bricks"] = static_cast<int>(ws.logical_bricks);
+		d["pool_capacity"] = static_cast<int>(ws.pool_capacity);
+		d["active_bricks"] = static_cast<int>(ws.active_bricks_total);
+		d["active_bricks_c0"] = static_cast<int>(ws.active_bricks_cascade[0]);
+		d["active_bricks_c1"] = static_cast<int>(ws.active_bricks_cascade[1]);
+		d["active_bricks_c2"] = static_cast<int>(ws.active_bricks_cascade[2]);
+		d["free_bricks"] = static_cast<int>(ws.free_bricks);
+		d["sparse_ratio"] = sparse_ratio;
+		d["dirty_bricks_last"] = static_cast<int>(ws.dirty_bricks_last);
+		d["deferred_dirty_bricks"] = static_cast<int>(ws.deferred_dirty_bricks);
+		d["reclaimed_bricks_total"] = static_cast<int>(ws.reclaimed_bricks_total);
+		d["allocated_bricks_total"] = static_cast<int>(ws.allocated_bricks_total);
+		d["visible_bricks_last"] = static_cast<int>(ws.active_bricks_total);
+		d["vram_sdf_atlas_mb"] = static_cast<int>(ws.vram_sdf_atlas_mb);
+		d["vram_attr_atlas_mb"] = static_cast<int>(ws.vram_attr_atlas_mb);
+		d["vram_brick_pool_mb"] = static_cast<int>(pool_mb);
+		d["vram_gbuffer_mb"] = static_cast<int>(gb_mb);
+		d["vram_splat_mb"] = 0;
+		d["vram_total_mb"] = static_cast<int>(pool_mb + gb_mb);
+	} else {
+		HFSparseVoxelStats vs = sparse_pipeline.get_stats();
+		d["logical_voxels"] = static_cast<int64_t>(vs.logical_voxels);
+		d["logical_bricks"] = static_cast<int>(vs.logical_bricks);
+		d["pool_capacity"] = static_cast<int>(vs.pool_capacity);
+		d["active_bricks"] = static_cast<int>(vs.active_bricks);
+		d["dirty_bricks_last"] = static_cast<int>(vs.dirty_bricks_last);
+		d["visible_bricks_last"] = static_cast<int>(vs.visible_bricks_last);
+		d["vram_brick_pool_mb"] = static_cast<int>(vs.vram_brick_pool_mb);
+		d["vram_gbuffer_mb"] = static_cast<int>(vs.vram_gbuffer_mb);
+		d["vram_splat_mb"] = static_cast<int>(vs.vram_splat_mb);
+		d["vram_total_mb"] = static_cast<int>(vs.vram_total_mb);
+	}
 
 	d["frame_ms"] = stat_summary_to_dict(r.total_gpu_ms);
 	d["dirty_brick_rebuild_ms"] = stat_summary_to_dict(r.dirty_brick_rebuild_ms);
@@ -601,12 +961,15 @@ Dictionary HFLuisaRenderer::_build_perf_dict_locked() const {
 	d["primary_core_ms"] = stat_summary_to_dict(r.primary_core_ms);
 	d["primary_resolve_ms"] = stat_summary_to_dict(r.primary_resolve_ms);
 	d["primary_visibility_ms"] = stat_summary_to_dict(r.primary_visibility_ms);
+	d["base_shading_ms"] = stat_summary_to_dict(r.base_shading_ms);
+	d["debug_present_ms"] = stat_summary_to_dict(r.debug_present_ms);
 	d["shading_present_ms"] = stat_summary_to_dict(r.shading_present_ms);
 	d["latest_gpu_ms"] = r.latest.total_gpu_ms;
 	d["latest_dirty_ms"] = r.latest.dirty_brick_rebuild_ms;
 	d["latest_primary_ms"] = r.latest.primary_visibility_ms;
+	d["latest_base_shading_ms"] = r.latest.base_shading_ms;
+	d["latest_present_ms"] = r.latest.debug_present_ms;
 	d["latest_shading_ms"] = r.latest.shading_present_ms;
-	// RTX 5070Ti 1440p (3.69M px) -> RTX 3060 1080p (2.07M px, 0.56x px * ~2.4x GPU ratio ~= 1.35x).
 	d["rtx3060_1080p_est_ms"] = r.total_gpu_ms.p95 * 1.35;
 	return d;
 }
@@ -666,6 +1029,22 @@ void HFLuisaRenderer::render_frame(float p_time_sec) {
 	rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_render_frame).bind(p_time_sec));
 }
 
+void HFLuisaRenderer::step_frames(int p_count, float p_dt) {
+	if (!initialized) {
+		return;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (!rs) {
+		return;
+	}
+	if (rs->is_on_render_thread()) {
+		_rt_step_frames(p_count, p_dt);
+	} else {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_step_frames).bind(p_count, p_dt));
+		rs->sync();
+	}
+}
+
 void HFLuisaRenderer::shutdown() {
 	if (!initialized && !output_image && !luisa_device && !luisa_context) {
 		return;
@@ -688,6 +1067,8 @@ void HFLuisaRenderer::shutdown() {
 	}
 	gpu_profiler.destroy();
 	_destroy_output_rt();
+	gbuffer_pipeline.release();
+	voxel_field.release();
 	sparse_pipeline.release();
 	whitebox_pipeline.release();
 
@@ -706,6 +1087,7 @@ void HFLuisaRenderer::shutdown() {
 	}
 
 	initialized = false;
+	spike2_active = false;
 	negotiated_api_version = 0u;
 	frame_count.store(0u, std::memory_order_relaxed);
 	last_dispatch_us.store(0u, std::memory_order_relaxed);
@@ -720,6 +1102,10 @@ void HFLuisaRenderer::set_camera(float p_yaw, float p_pitch_deg, float p_dist) {
 	sparse_params.camera_yaw = p_yaw;
 	sparse_params.camera_pitch_deg = CLAMP(p_pitch_deg, 10.0f, 82.0f);
 	sparse_params.camera_dist = CLAMP(p_dist, 1.8f, 45.0f);
+
+	spike2_params.camera_yaw = p_yaw;
+	spike2_params.camera_pitch_deg = CLAMP(p_pitch_deg, 6.0f, 84.0f);
+	spike2_params.camera_dist = CLAMP(p_dist, 2.0f, 135.0f);
 }
 
 void HFLuisaRenderer::set_camera_target(float p_x, float p_y, float p_z) {
@@ -727,6 +1113,10 @@ void HFLuisaRenderer::set_camera_target(float p_x, float p_y, float p_z) {
 	sparse_params.camera_target_x = p_x;
 	sparse_params.camera_target_y = p_y;
 	sparse_params.camera_target_z = p_z;
+
+	spike2_params.camera_target_x = p_x;
+	spike2_params.camera_target_y = p_y;
+	spike2_params.camera_target_z = p_z;
 }
 
 void HFLuisaRenderer::set_whitebox_params(float p_wetness, float p_hat_tilt_deg, bool p_stop_motion_12fps, bool p_show_normals) {
@@ -749,7 +1139,7 @@ void HFLuisaRenderer::set_render_mode(int p_mode) {
 
 void HFLuisaRenderer::set_scene_mode(int p_scene_mode) {
 	MutexLock lock(params_mtx);
-	sparse_params.scene_mode = static_cast<uint32_t>(CLAMP(p_scene_mode, 0, 1));
+	sparse_params.scene_mode = static_cast<uint32_t>(CLAMP(p_scene_mode, 0, 2));
 }
 
 void HFLuisaRenderer::set_clay_params(float p_wetness, float p_dry_crack, float p_hat_tilt_deg, int p_hat_type, int p_faction_material, bool p_stop_motion_12fps) {
@@ -763,13 +1153,24 @@ void HFLuisaRenderer::set_clay_params(float p_wetness, float p_dry_crack, float 
 }
 
 void HFLuisaRenderer::set_debug_view(int p_view_mode) {
+	set_debug_view_mode(p_view_mode);
+}
+
+void HFLuisaRenderer::set_debug_view_mode(int p_view_mode) {
 	MutexLock lock(params_mtx);
 	sparse_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 4));
+	spike2_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 6));
 }
 
 void HFLuisaRenderer::set_stress_brushes_enabled(bool p_enabled) {
 	MutexLock lock(params_mtx);
 	sparse_params.stress_brushes_enabled = p_enabled ? 1u : 0u;
+	spike2_params.stress_brushes_enabled = p_enabled ? 1u : 0u;
+}
+
+void HFLuisaRenderer::set_dirty_brick_budget(int p_max_bricks_per_frame) {
+	MutexLock lock(params_mtx);
+	spike2_params.dirty_budget_per_frame = static_cast<uint32_t>(CLAMP(p_max_bricks_per_frame, 64, int(hf::kPoolCapacity)));
 }
 
 void HFLuisaRenderer::submit_clay_brush(const Vector3 &p_pos, float p_radius, int p_op_type, float p_smooth_k, float p_wetness, float p_dry_crack) {
@@ -783,6 +1184,48 @@ void HFLuisaRenderer::submit_clay_brush(const Vector3 &p_pos, float p_radius, in
 	b.wetness = CLAMP(p_wetness, 0.0f, 1.0f);
 	b.dry_crack = CLAMP(p_dry_crack, 0.0f, 1.0f);
 	sparse_pipeline.add_persistent_brush(b);
+}
+
+void HFLuisaRenderer::submit_voxel_brush(const Dictionary &p_brush_dict) {
+	hf::HFVoxelBrushPod b;
+	if (p_brush_dict.has("pos")) {
+		Vector3 p = p_brush_dict["pos"];
+		b.px = p.x;
+		b.py = p.y;
+		b.pz = p.z;
+	}
+	if (p_brush_dict.has("pos_b")) {
+		Vector3 pb = p_brush_dict["pos_b"];
+		b.bx = pb.x;
+		b.by = pb.y;
+		b.bz = pb.z;
+	} else {
+		b.bx = b.px;
+		b.by = b.py + 0.8f;
+		b.bz = b.pz;
+	}
+	if (p_brush_dict.has("radius")) {
+		b.radius = float(p_brush_dict["radius"]);
+	}
+	if (p_brush_dict.has("smooth_k")) {
+		b.smooth_k = float(p_brush_dict["smooth_k"]);
+	}
+	if (p_brush_dict.has("shape")) {
+		b.shape = parse_brush_shape(p_brush_dict["shape"]);
+	}
+	if (p_brush_dict.has("op")) {
+		b.op = parse_brush_op(p_brush_dict["op"]);
+	}
+	if (p_brush_dict.has("strength")) {
+		b.strength = float(p_brush_dict["strength"]);
+	}
+	if (p_brush_dict.has("mat_id")) {
+		b.mat_id = int32_t(p_brush_dict["mat_id"]);
+	}
+	if (p_brush_dict.has("paint_palette_idx")) {
+		b.paint_palette_idx = uint32_t(MAX(int(p_brush_dict["paint_palette_idx"]), 0));
+	}
+	voxel_field.submit_brush(b);
 }
 
 void HFLuisaRenderer::clear_clay_brushes() {
@@ -799,6 +1242,19 @@ void HFLuisaRenderer::clear_clay_brushes() {
 	}
 }
 
+void HFLuisaRenderer::clear_dynamic_voxels() {
+	if (!initialized) {
+		return;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_clear_dynamic_voxels));
+		rs->sync();
+	} else {
+		_rt_clear_dynamic_voxels();
+	}
+}
+
 void HFLuisaRenderer::rebuild_world() {
 	if (!initialized) {
 		return;
@@ -810,6 +1266,38 @@ void HFLuisaRenderer::rebuild_world() {
 	} else {
 		_rt_rebuild_world();
 	}
+}
+
+Dictionary HFLuisaRenderer::pick_world_pos(const Vector2 &p_screen_uv) {
+	if (!initialized) {
+		Dictionary d;
+		d["hit"] = false;
+		return d;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_pick_world_pos).bind(p_screen_uv.x, p_screen_uv.y));
+		rs->sync();
+	} else {
+		_rt_pick_world_pos(p_screen_uv.x, p_screen_uv.y);
+	}
+	MutexLock lock(params_mtx);
+	return pick_result_cache;
+}
+
+Dictionary HFLuisaRenderer::probe_seam_continuity() {
+	if (!initialized) {
+		return Dictionary();
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_probe_seam_continuity));
+		rs->sync();
+	} else {
+		_rt_probe_seam_continuity();
+	}
+	MutexLock lock(params_mtx);
+	return seam_result_cache;
 }
 
 void HFLuisaRenderer::reset_profiler() {
@@ -829,6 +1317,7 @@ Dictionary HFLuisaRenderer::get_stats() const {
 	Dictionary d;
 	d["initialized"] = initialized;
 	d["backend"] = "luisa-vk-xir";
+	d["pipeline"] = spike2_active ? "spike2-3cascade-gbuffer" : "spike1-dualpath";
 	d["gpu_name"] = String::utf8(gpu_profiler.get_gpu_name().c_str());
 	d["api_version"] = vformat("%d.%d.%d",
 			VK_API_VERSION_MAJOR(negotiated_api_version),
@@ -840,17 +1329,38 @@ Dictionary HFLuisaRenderer::get_stats() const {
 	d["shader_compile_ms"] = shader_compile_ms;
 	d["last_dispatch_us"] = static_cast<int64_t>(last_dispatch_us.load(std::memory_order_relaxed));
 
-	HFSparseVoxelStats vs = sparse_pipeline.get_stats();
-	d["logical_voxels"] = static_cast<int64_t>(vs.logical_voxels);
-	d["active_bricks"] = static_cast<int>(vs.active_bricks);
-	d["pool_capacity"] = static_cast<int>(vs.pool_capacity);
-	d["dirty_bricks_last"] = static_cast<int>(vs.dirty_bricks_last);
-	d["vram_total_mb"] = static_cast<int>(vs.vram_total_mb);
+	if (spike2_active && voxel_field.is_ready()) {
+		hf::HFWorldFieldStats ws = voxel_field.get_stats();
+		uint32_t gb_mb = gbuffer_pipeline.get_vram_gbuffer_mb();
+		d["logical_voxels"] = static_cast<int64_t>(ws.logical_voxels);
+		d["logical_bricks"] = static_cast<int>(ws.logical_bricks);
+		d["active_bricks"] = static_cast<int>(ws.active_bricks_total);
+		d["active_bricks_c0"] = static_cast<int>(ws.active_bricks_cascade[0]);
+		d["active_bricks_c1"] = static_cast<int>(ws.active_bricks_cascade[1]);
+		d["active_bricks_c2"] = static_cast<int>(ws.active_bricks_cascade[2]);
+		d["free_bricks"] = static_cast<int>(ws.free_bricks);
+		d["pool_capacity"] = static_cast<int>(ws.pool_capacity);
+		d["dirty_bricks_last"] = static_cast<int>(ws.dirty_bricks_last);
+		d["deferred_dirty_bricks"] = static_cast<int>(ws.deferred_dirty_bricks);
+		d["reclaimed_bricks_total"] = static_cast<int>(ws.reclaimed_bricks_total);
+		d["sparse_ratio"] = (ws.logical_bricks > 0u) ? (double(ws.active_bricks_total) / double(ws.logical_bricks)) : 0.0;
+		d["vram_total_mb"] = static_cast<int>(ws.vram_total_mb + gb_mb);
+	} else {
+		HFSparseVoxelStats vs = sparse_pipeline.get_stats();
+		d["logical_voxels"] = static_cast<int64_t>(vs.logical_voxels);
+		d["logical_bricks"] = static_cast<int>(vs.logical_bricks);
+		d["active_bricks"] = static_cast<int>(vs.active_bricks);
+		d["pool_capacity"] = static_cast<int>(vs.pool_capacity);
+		d["dirty_bricks_last"] = static_cast<int>(vs.dirty_bricks_last);
+		d["vram_total_mb"] = static_cast<int>(vs.vram_total_mb);
+	}
 
 	HFGpuProfiler::AggregatedReport r = gpu_profiler.build_report();
 	d["gpu_frame_ms"] = r.latest.total_gpu_ms;
 	d["gpu_dirty_ms"] = r.latest.dirty_brick_rebuild_ms;
 	d["gpu_primary_ms"] = r.latest.primary_visibility_ms;
+	d["gpu_base_shading_ms"] = r.latest.base_shading_ms;
+	d["gpu_present_ms"] = r.latest.debug_present_ms;
 	d["gpu_shading_ms"] = r.latest.shading_present_ms;
 	d["gpu_frame_avg_ms"] = r.total_gpu_ms.avg;
 	d["gpu_frame_p95_ms"] = r.total_gpu_ms.p95;
@@ -952,6 +1462,7 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("initialize", "width", "height"), &HFLuisaRenderer::initialize, DEFVAL(1280), DEFVAL(720));
 	ClassDB::bind_method(D_METHOD("resize", "width", "height"), &HFLuisaRenderer::resize);
 	ClassDB::bind_method(D_METHOD("render_frame", "time_sec"), &HFLuisaRenderer::render_frame);
+	ClassDB::bind_method(D_METHOD("step_frames", "count", "dt"), &HFLuisaRenderer::step_frames, DEFVAL(0.016f));
 	ClassDB::bind_method(D_METHOD("shutdown"), &HFLuisaRenderer::shutdown);
 	ClassDB::bind_method(D_METHOD("is_initialized"), &HFLuisaRenderer::is_initialized);
 	ClassDB::bind_method(D_METHOD("get_output_texture"), &HFLuisaRenderer::get_output_texture);
@@ -965,10 +1476,18 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_scene_mode", "scene_mode"), &HFLuisaRenderer::set_scene_mode);
 	ClassDB::bind_method(D_METHOD("set_clay_params", "wetness", "dry_crack", "hat_tilt_deg", "hat_type", "faction_material", "stop_motion_12fps"), &HFLuisaRenderer::set_clay_params);
 	ClassDB::bind_method(D_METHOD("set_debug_view", "view_mode"), &HFLuisaRenderer::set_debug_view);
+	ClassDB::bind_method(D_METHOD("set_debug_view_mode", "view_mode"), &HFLuisaRenderer::set_debug_view_mode);
 	ClassDB::bind_method(D_METHOD("set_stress_brushes_enabled", "enabled"), &HFLuisaRenderer::set_stress_brushes_enabled);
+	ClassDB::bind_method(D_METHOD("set_dirty_brick_budget", "max_bricks_per_frame"), &HFLuisaRenderer::set_dirty_brick_budget);
+
 	ClassDB::bind_method(D_METHOD("submit_clay_brush", "pos", "radius", "op_type", "smooth_k", "wetness", "dry_crack"), &HFLuisaRenderer::submit_clay_brush, DEFVAL(0), DEFVAL(0.14f), DEFVAL(0.85f), DEFVAL(0.0f));
 	ClassDB::bind_method(D_METHOD("clear_clay_brushes"), &HFLuisaRenderer::clear_clay_brushes);
 	ClassDB::bind_method(D_METHOD("rebuild_world"), &HFLuisaRenderer::rebuild_world);
+
+	ClassDB::bind_method(D_METHOD("submit_voxel_brush", "brush_dict"), &HFLuisaRenderer::submit_voxel_brush);
+	ClassDB::bind_method(D_METHOD("clear_dynamic_voxels"), &HFLuisaRenderer::clear_dynamic_voxels);
+	ClassDB::bind_method(D_METHOD("pick_world_pos", "screen_uv"), &HFLuisaRenderer::pick_world_pos);
+	ClassDB::bind_method(D_METHOD("probe_seam_continuity"), &HFLuisaRenderer::probe_seam_continuity);
 
 	ClassDB::bind_method(D_METHOD("reset_profiler"), &HFLuisaRenderer::reset_profiler);
 	ClassDB::bind_method(D_METHOD("get_stats"), &HFLuisaRenderer::get_stats);

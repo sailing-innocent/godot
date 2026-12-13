@@ -1,13 +1,14 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="HFLuisaRenderer" inherits="Object" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
 	<brief_description>
-		HatFactory single-VkDevice LuisaCompute Vulkan 1.4 Sparse Voxel SDF Renderer singleton (Spike 1 Gate 1A / 1B / 1C).
+		HatFactory single-VkDevice LuisaCompute Vulkan 1.4 Sparse Voxel SDF Renderer singleton (Spike 1 &amp; Spike 2).
 	</brief_description>
 	<description>
 		Shares Godot 4.8-rc's Vulkan 1.4 logical device and compute queue with LuisaCompute (Strict-XIR),
-		hosting a 150.99M-voxel global sparse brick SDF pool, dirty-brick incremental updater, dual visibility
-		paths (Hierarchical TopGrid DDA Raymarching vs. Kuhn 6-Tetrahedra Compute Splatting), pure-code DSL
-		Gate 1C clay assets with four-faction microsurface shading, and Vulkan Timestamp Query profiling.
+		hosting Spike 2's 3-Cascade Clipmap Sparse Voxel WorldBrickField (321.9M logical voxels, 98,304-slot
+		padded HALF1 SDF + 2x BYTE4 AttrA/AttrB pool, camera-priority dirty brick budgeting, automatic GPU
+		slot reclamation), Unified 7-target G-Buffer 4-Pass pipeline, Vulkan GPU Timestamp Profiler, and
+		Spike 1 Gate 1A/1B/1C compatibility paths.
 	</description>
 	<methods>
 		<method name="initialize">
@@ -26,6 +27,12 @@
 			<return type="void" />
 			<param index="0" name="time_sec" type="float" />
 			<description>Dispatches one asynchronous GPU frame onto the shared Vulkan queue with GPU timestamp profiling.</description>
+		</method>
+		<method name="step_frames">
+			<return type="void" />
+			<param index="0" name="count" type="int" />
+			<param index="1" name="dt" type="float" default="0.016" />
+			<description>Dispatches a deterministic number of frames, synchronizes, and refreshes GPU brick counters and timestamps.</description>
 		</method>
 		<method name="shutdown">
 			<return type="void" />
@@ -73,7 +80,7 @@
 		<method name="set_scene_mode">
 			<return type="void" />
 			<param index="0" name="scene_mode" type="int" />
-			<description>Selects scene: 0=hero_gate1c (1.5cm kiln diorama), 1=stress_150m (8cm 151M-voxel stress canyon).</description>
+			<description>Selects scene: 0=hero_gate1c, 1=stress_150m, 2=ts_02_sparse_voxel_sandbox (Spike 2 3-Cascade 322M-voxel WorldBrickField + Unified G-Buffer).</description>
 		</method>
 		<method name="set_clay_params">
 			<return type="void" />
@@ -88,12 +95,40 @@
 		<method name="set_debug_view">
 			<return type="void" />
 			<param index="0" name="view_mode" type="int" />
-			<description>Selects debug visualization: 0=Lit(AgX), 1=Normals, 2=Heatmap, 3=BrickGrid, 4=Curvature/AO.</description>
+			<description>Selects debug visualization mode (alias for set_debug_view_mode).</description>
+		</method>
+		<method name="set_debug_view_mode">
+			<return type="void" />
+			<param index="0" name="view_mode" type="int" />
+			<description>Selects Spike 2 debug overlay mode: 0=Lit, 1=Normals, 2=BrickHeatmap, 3=RayStepsHeatmap, 4=CascadeLOD, 5=EnvStateChannels, 6=CurvatureAO.</description>
 		</method>
 		<method name="set_stress_brushes_enabled">
 			<return type="void" />
 			<param index="0" name="enabled" type="bool" />
-			<description>Enables or disables the 12 orbiting dynamic clay brushes in the Gate 1B stress scene.</description>
+			<description>Enables or disables the 12 orbiting dynamic clay &amp; environment brushes.</description>
+		</method>
+		<method name="set_dirty_brick_budget">
+			<return type="void" />
+			<param index="0" name="max_bricks_per_frame" type="int" />
+			<description>Sets the per-frame dirty brick rebuild budget (default 2048); excess bricks are deferred by camera distance priority.</description>
+		</method>
+		<method name="submit_voxel_brush">
+			<return type="void" />
+			<param index="0" name="brush_dict" type="Dictionary" />
+			<description>Submits a Spike 2 sculpting or environment brush dictionary (pos, pos_b, radius, shape, op, smooth_k, strength, mat_id, paint_palette_idx).</description>
+		</method>
+		<method name="clear_dynamic_voxels">
+			<return type="void" />
+			<description>Clears all dynamic voxel sculpting edits and restores the clean 3-cascade static world baseline.</description>
+		</method>
+		<method name="pick_world_pos">
+			<return type="Dictionary" />
+			<param index="0" name="screen_uv" type="Vector2" />
+			<description>Performs a 1-pixel G-Buffer pick returning hit, depth, pos, normal, cascade, mat_id, entity_id, and part_id.</description>
+		</method>
+		<method name="probe_seam_continuity">
+			<return type="Dictionary" />
+			<description>Runs a GPU G-Buffer seam continuity diagnostic across Brick and Cascade 0-to-1 boundaries.</description>
 		</method>
 		<method name="submit_clay_brush">
 			<return type="void" />

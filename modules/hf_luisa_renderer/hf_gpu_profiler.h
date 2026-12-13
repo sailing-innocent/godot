@@ -20,7 +20,7 @@
 class HFGpuProfiler {
 public:
 	static constexpr uint32_t RING_SIZE = 4u;
-	static constexpr uint32_t QUERY_COUNT = 6u;
+	static constexpr uint32_t QUERY_COUNT = 7u;
 	static constexpr size_t MAX_HISTORY = 1024u;
 
 	enum TimestampMark : uint32_t {
@@ -29,7 +29,8 @@ public:
 		MARK_AFTER_PRIMARY_PREP = 2u,
 		MARK_AFTER_PRIMARY_CORE = 3u,
 		MARK_AFTER_PRIMARY_RESOLVE = 4u,
-		MARK_AFTER_SHADING_PRESENT = 5u,
+		MARK_AFTER_SHADING = 5u,
+		MARK_AFTER_PRESENT = 6u,
 	};
 
 	struct FrameMetadata {
@@ -37,7 +38,7 @@ public:
 		uint32_t width = 0u;
 		uint32_t height = 0u;
 		uint32_t render_mode = 0u; // 0=empty, 1=sparse_raymarch, 2=tetra_splat, 3=whitebox
-		uint32_t scene_mode = 0u;  // 0=hero_gate1c, 1=stress_150m
+		uint32_t scene_mode = 0u;  // 0=hero_gate1c, 1=stress_150m, 2=ts_02_sparse_voxel_sandbox
 		uint32_t active_bricks = 0u;
 		uint32_t dirty_bricks = 0u;
 		uint32_t visible_bricks = 0u;
@@ -51,7 +52,9 @@ public:
 		double primary_core_ms = 0.0;
 		double primary_resolve_ms = 0.0;
 		double primary_visibility_ms = 0.0;
-		double shading_present_ms = 0.0;
+		double base_shading_ms = 0.0;
+		double debug_present_ms = 0.0;
+		double shading_present_ms = 0.0; // base_shading + debug_present (Spike 1 compat)
 		double total_gpu_ms = 0.0;
 	};
 
@@ -81,8 +84,29 @@ public:
 		StatSummary primary_core_ms;
 		StatSummary primary_resolve_ms;
 		StatSummary primary_visibility_ms;
+		StatSummary base_shading_ms;
+		StatSummary debug_present_ms;
 		StatSummary shading_present_ms;
 		FrameSample latest;
+	};
+
+	struct ExportExtraInfo {
+		std::string spike_id = "spike-01";
+		std::string scene_id;
+		uint64_t logical_voxels = 0u;
+		uint32_t logical_bricks = 0u;
+		uint32_t pool_capacity = 0u;
+		uint32_t active_bricks = 0u;
+		uint32_t active_bricks_c0 = 0u;
+		uint32_t active_bricks_c1 = 0u;
+		uint32_t active_bricks_c2 = 0u;
+		uint32_t free_bricks = 0u;
+		uint32_t deferred_dirty_bricks = 0u;
+		uint32_t reclaimed_bricks_total = 0u;
+		uint32_t vram_brick_pool_mb = 0u;
+		uint32_t vram_gbuffer_mb = 0u;
+		uint32_t vram_splat_mb = 0u;
+		uint32_t vram_total_mb = 0u;
 	};
 
 private:
@@ -129,13 +153,8 @@ public:
 	bool is_valid() const noexcept { return valid; }
 	const std::string &get_gpu_name() const noexcept { return gpu_name; }
 
-	// Begin a new profiled frame: harvests any completed query pools,
-	// reserves the next ring slot, and records frame metadata.
 	uint32_t begin_frame(const FrameMetadata &p_meta);
 
-	// Create VKCustomCmd objects to insert into a luisa::compute::Stream batch.
-	// Optional dep_buffer_handle / dep_buffer_size declares a ComputeUAV resource dependency
-	// so LuisaCompute's command reorderer strictly anchors the timestamp between passes!
 	luisa::unique_ptr<luisa::compute::Command> cmd_reset_and_begin(
 			uint32_t p_slot,
 			uint64_t p_dep_buf_handle = 0u,
@@ -148,12 +167,11 @@ public:
 			size_t p_dep_buf_size = 0u,
 			uint64_t p_dep_tex_handle = 0u) const;
 
-	// Harvest all completed slots (pass p_wait=true only after stream->synchronize()).
 	void harvest_ready(bool p_wait = false);
 	void clear_history();
 
 	AggregatedReport build_report() const;
-	bool export_json(const std::string &p_path, uint32_t p_vram_brick_mb, uint32_t p_vram_gbuffer_mb, uint32_t p_vram_splat_mb, uint64_t p_logical_voxels) const;
+	bool export_json(const std::string &p_path, const ExportExtraInfo &p_extra) const;
 	bool export_csv(const std::string &p_path) const;
 };
 

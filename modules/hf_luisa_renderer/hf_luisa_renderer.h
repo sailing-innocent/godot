@@ -2,9 +2,12 @@
 
 #ifdef HF_LUISA_RENDERER_ENABLED
 
+#include "hf_gbuffer_pipeline.h"
 #include "hf_gpu_profiler.h"
 #include "hf_luisa_vulkan_config_ext.h"
+#include "hf_sparse_voxel_field.h"
 #include "hf_sparse_voxel_pipeline.h"
+#include "hf_voxel_types.h"
 #include "hf_whitebox_sdf_pipeline.h"
 
 #include <luisa/runtime/context.h>
@@ -12,6 +15,7 @@
 #include <luisa/runtime/image.h>
 #include <luisa/runtime/stream.h>
 
+#include "core/math/vector2.h"
 #include "core/math/vector3.h"
 #include "core/object/object.h"
 #include "core/os/mutex.h"
@@ -25,14 +29,12 @@
 class RenderingDevice;
 
 // HFLuisaRenderer is HatFactory's engine singleton owning the single-VkDevice
-// LuisaCompute Vulkan 1.4 companion, GPU Timestamp Profiler, and the unified
-// Global Sparse Voxel SDF Pipeline (Spike 1 Gate 1A / 1B / 1C).
+// LuisaCompute Vulkan 1.4 companion, GPU Timestamp Profiler, and both:
+//   - Spike 2 Primary Architecture: HFSparseVoxelField (3-Cascade WorldBrickField) + HFGBufferPipeline (4-Pass Unified G-Buffer)
+//   - Spike 1 Legacy Compatibility: HFSparseVoxelPipeline (Gate 1A/1B/1C) + HFWhiteboxSDFPipeline
 //
-// Zero-copy output flow:
-//   LuisaCompute Image<float> (VkImage, R8G8B8A8_UNORM)
-//     -> HFLuisaVulkanConfigExt::after_states() -> VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-//     -> RenderingDevice::texture_create_from_extension() / texture_create() -> RID
-//     -> Texture2DRD -> Godot 2D TextureRect + native Control HUD
+// Only the active pipeline (Spike 1 vs Spike 2) allocates its GPU brick pool at runtime,
+// keeping VRAM strictly minimal with zero double allocation.
 class HFLuisaRenderer : public Object {
 	GDCLASS(HFLuisaRenderer, Object)
 
@@ -48,6 +50,12 @@ class HFLuisaRenderer : public Object {
 	HFLuisaVulkanConfigExt::SharedOutputState shared_output_state;
 
 	HFGpuProfiler gpu_profiler;
+
+	// Spike 2 Primary 3-Cascade WorldBrickField + Unified 4-Pass G-Buffer Pipeline
+	HFSparseVoxelField voxel_field;
+	HFGBufferPipeline gbuffer_pipeline;
+
+	// Spike 1 Legacy Compatibility Pipelines (lazy-initialized only when scene_mode 0/1 is active)
 	HFSparseVoxelPipeline sparse_pipeline;
 	HFWhiteboxSDFPipeline whitebox_pipeline;
 
@@ -66,33 +74,42 @@ class HFLuisaRenderer : public Object {
 	mutable Mutex params_mtx;
 	HFWhiteboxParams whitebox_params;
 	HFSparseVoxelParams sparse_params;
+	hf::HFSpike2Params spike2_params;
 	Dictionary benchmark_result_cache;
+	Dictionary pick_result_cache;
+	Dictionary seam_result_cache;
 
 	bool initialized = false;
+	bool spike2_active = false;
 
 protected:
 	static void _bind_methods();
 
 private:
 	bool _ensure_device_rt();
+	bool _ensure_active_pipeline_rt(uint32_t p_scene_mode);
 	bool _create_or_resize_output_rt(uint32_t p_width, uint32_t p_height);
 	void _destroy_output_rt();
 	void _dispatch_frame_rt(float p_time_sec, bool p_synchronize);
 	Dictionary _build_perf_dict_locked() const;
 
-	// Callable targets invoked on Godot's render thread via RenderingServer::call_on_render_thread.
+	// Render-thread callbacks invoked via RenderingServer::call_on_render_thread.
 	void _rt_initialize(int p_width, int p_height);
 	void _rt_render_frame(float p_time_sec);
+	void _rt_step_frames(int p_count, float p_dt);
 	void _rt_resize(int p_width, int p_height);
 	void _rt_run_self_test();
 	void _rt_rebuild_world();
 	void _rt_clear_brushes();
+	void _rt_clear_dynamic_voxels();
 	void _rt_reset_profiler();
 	void _rt_harvest_profiler();
 	void _rt_export_json(const String &p_path);
 	void _rt_export_csv(const String &p_path);
 	void _rt_run_benchmark(int p_scene_mode, int p_render_mode, int p_width, int p_height, int p_warmup, int p_samples);
 	void _rt_save_screenshot(const String &p_path);
+	void _rt_pick_world_pos(float p_u, float p_v);
+	void _rt_probe_seam_continuity();
 
 public:
 	static HFLuisaRenderer *get_singleton() { return singleton; }
@@ -103,6 +120,7 @@ public:
 	bool initialize(int p_width = 1280, int p_height = 720);
 	bool resize(int p_width, int p_height);
 	void render_frame(float p_time_sec);
+	void step_frames(int p_count, float p_dt = 0.016f);
 	void shutdown();
 
 	bool is_initialized() const { return initialized; }
@@ -114,15 +132,25 @@ public:
 	void set_camera_target(float p_x, float p_y, float p_z);
 	void set_whitebox_params(float p_wetness, float p_hat_tilt_deg, bool p_stop_motion_12fps, bool p_show_normals);
 
-	// Spike 1 Gate 1B / 1C sparse voxel & pure-code DSL clay controls
+	// Scene & Render Path selection (scene_mode: 0=Hero1C, 1=Stress150M, 2=Spike2 3-Cascade TS-02)
 	void set_render_mode(int p_mode);
 	void set_scene_mode(int p_scene_mode);
 	void set_clay_params(float p_wetness, float p_dry_crack, float p_hat_tilt_deg, int p_hat_type, int p_faction_material, bool p_stop_motion_12fps);
 	void set_debug_view(int p_view_mode);
+	void set_debug_view_mode(int p_view_mode);
 	void set_stress_brushes_enabled(bool p_enabled);
+	void set_dirty_brick_budget(int p_max_bricks_per_frame);
+
+	// Spike 1 Legacy Sculpting API
 	void submit_clay_brush(const Vector3 &p_pos, float p_radius, int p_op_type = 0, float p_smooth_k = 0.14f, float p_wetness = 0.85f, float p_dry_crack = 0.0f);
 	void clear_clay_brushes();
 	void rebuild_world();
+
+	// Spike 2 WorldBrickField Sculpting, Picking & Continuity Diagnostics API
+	void submit_voxel_brush(const Dictionary &p_brush_dict);
+	void clear_dynamic_voxels();
+	Dictionary pick_world_pos(const Vector2 &p_screen_uv);
+	Dictionary probe_seam_continuity();
 
 	// GPU Timestamp Profiler & Benchmark API
 	void reset_profiler();

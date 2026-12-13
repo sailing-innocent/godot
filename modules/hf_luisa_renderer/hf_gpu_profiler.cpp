@@ -53,8 +53,6 @@ public:
 		}
 	}
 
-	// Route allocation through Luisa's exported allocator because luisa-runtime /
-	// luisa-backend-vk takes ownership via luisa::unique_ptr<Command>.
 	static void *operator new(size_t p_size) {
 		return luisa::detail::allocator_allocate(p_size, alignof(HFTimestampCmd));
 	}
@@ -119,6 +117,8 @@ static const char *scene_mode_name(uint32_t p_mode) {
 			return "hero_gate1c";
 		case 1u:
 			return "stress_150m";
+		case 2u:
+			return "ts_02_sparse_voxel_sandbox";
 		default:
 			return "unknown";
 	}
@@ -256,7 +256,6 @@ bool HFGpuProfiler::_harvest_slot(uint32_t p_slot, bool p_wait) {
 		return false;
 	}
 
-	// Each query returns [timestamp_u64, availability_u64].
 	std::array<uint64_t, QUERY_COUNT * 2u> raw = {};
 	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
 	if (p_wait) {
@@ -296,8 +295,10 @@ bool HFGpuProfiler::_harvest_slot(uint32_t p_slot, bool p_wait) {
 	sample.primary_core_ms = delta_ms(MARK_AFTER_PRIMARY_PREP, MARK_AFTER_PRIMARY_CORE);
 	sample.primary_resolve_ms = delta_ms(MARK_AFTER_PRIMARY_CORE, MARK_AFTER_PRIMARY_RESOLVE);
 	sample.primary_visibility_ms = delta_ms(MARK_AFTER_DIRTY, MARK_AFTER_PRIMARY_RESOLVE);
-	sample.shading_present_ms = delta_ms(MARK_AFTER_PRIMARY_RESOLVE, MARK_AFTER_SHADING_PRESENT);
-	sample.total_gpu_ms = delta_ms(MARK_FRAME_BEGIN, MARK_AFTER_SHADING_PRESENT);
+	sample.base_shading_ms = delta_ms(MARK_AFTER_PRIMARY_RESOLVE, MARK_AFTER_SHADING);
+	sample.debug_present_ms = delta_ms(MARK_AFTER_SHADING, MARK_AFTER_PRESENT);
+	sample.shading_present_ms = delta_ms(MARK_AFTER_PRIMARY_RESOLVE, MARK_AFTER_PRESENT);
+	sample.total_gpu_ms = delta_ms(MARK_FRAME_BEGIN, MARK_AFTER_PRESENT);
 
 	latest_sample = sample;
 	has_latest = true;
@@ -314,7 +315,6 @@ uint32_t HFGpuProfiler::begin_frame(const FrameMetadata &p_meta) {
 	if (!valid) {
 		return 0u;
 	}
-	// Non-blocking harvest of any completed older slots first.
 	for (uint32_t i = 0u; i < RING_SIZE; ++i) {
 		_harvest_slot(i, false);
 	}
@@ -322,7 +322,6 @@ uint32_t HFGpuProfiler::begin_frame(const FrameMetadata &p_meta) {
 	uint32_t slot = write_cursor % RING_SIZE;
 	write_cursor = (write_cursor + 1u) % RING_SIZE;
 
-	// If this ring slot is still unharvested, do a final non-blocking check before reuse.
 	if (slots[slot].submitted && !slots[slot].harvested) {
 		_harvest_slot(slot, false);
 	}
@@ -436,13 +435,15 @@ HFGpuProfiler::AggregatedReport HFGpuProfiler::build_report() const {
 	r.visible_bricks = ref.meta.visible_bricks;
 	r.vram_total_mb = ref.meta.vram_total_mb;
 
-	std::vector<double> v_total, v_dirty, v_prep, v_core, v_resolve, v_primary, v_shading;
+	std::vector<double> v_total, v_dirty, v_prep, v_core, v_resolve, v_primary, v_base_shade, v_present, v_shading;
 	v_total.reserve(history.size());
 	v_dirty.reserve(history.size());
 	v_prep.reserve(history.size());
 	v_core.reserve(history.size());
 	v_resolve.reserve(history.size());
 	v_primary.reserve(history.size());
+	v_base_shade.reserve(history.size());
+	v_present.reserve(history.size());
 	v_shading.reserve(history.size());
 	for (const FrameSample &f : history) {
 		v_total.push_back(f.total_gpu_ms);
@@ -451,6 +452,8 @@ HFGpuProfiler::AggregatedReport HFGpuProfiler::build_report() const {
 		v_core.push_back(f.primary_core_ms);
 		v_resolve.push_back(f.primary_resolve_ms);
 		v_primary.push_back(f.primary_visibility_ms);
+		v_base_shade.push_back(f.base_shading_ms);
+		v_present.push_back(f.debug_present_ms);
 		v_shading.push_back(f.shading_present_ms);
 	}
 	r.total_gpu_ms = _compute_summary(v_total);
@@ -459,31 +462,39 @@ HFGpuProfiler::AggregatedReport HFGpuProfiler::build_report() const {
 	r.primary_core_ms = _compute_summary(v_core);
 	r.primary_resolve_ms = _compute_summary(v_resolve);
 	r.primary_visibility_ms = _compute_summary(v_primary);
+	r.base_shading_ms = _compute_summary(v_base_shade);
+	r.debug_present_ms = _compute_summary(v_present);
 	r.shading_present_ms = _compute_summary(v_shading);
 	return r;
 }
 
-bool HFGpuProfiler::export_json(
-		const std::string &p_path,
-		uint32_t p_vram_brick_mb,
-		uint32_t p_vram_gbuffer_mb,
-		uint32_t p_vram_splat_mb,
-		uint64_t p_logical_voxels) const {
+bool HFGpuProfiler::export_json(const std::string &p_path, const ExportExtraInfo &p_extra) const {
 	std::ofstream ofs(p_path, std::ios::out | std::ios::trunc);
 	if (!ofs.is_open()) {
 		return false;
 	}
 	AggregatedReport r = build_report();
+	const std::string scene_str = p_extra.scene_id.empty() ? std::string(scene_mode_name(r.scene_mode)) : p_extra.scene_id;
+	const uint32_t act_b = (p_extra.active_bricks > 0u) ? p_extra.active_bricks : r.active_bricks;
+	const double sparse_ratio = (p_extra.logical_bricks > 0u) ? (double(act_b) / double(p_extra.logical_bricks)) : 0.0;
+
 	ofs << std::fixed << std::setprecision(4);
 	ofs << "{\n";
-	ofs << "  \"spike_id\": \"spike-01\",\n";
-	ofs << "  \"scene_id\": \"" << scene_mode_name(r.scene_mode) << "\",\n";
+	ofs << "  \"spike_id\": \"" << json_escape(p_extra.spike_id) << "\",\n";
+	ofs << "  \"scene_id\": \"" << json_escape(scene_str) << "\",\n";
 	ofs << "  \"render_mode\": \"" << render_mode_name(r.render_mode) << "\",\n";
 	ofs << "  \"gpu_name\": \"" << json_escape(r.gpu_name) << "\",\n";
 	ofs << "  \"resolution\": [" << r.width << ", " << r.height << "],\n";
-	ofs << "  \"logical_voxels\": " << p_logical_voxels << ",\n";
-	ofs << "  \"active_bricks\": " << r.active_bricks << ",\n";
+	ofs << "  \"logical_voxels\": " << p_extra.logical_voxels << ",\n";
+	ofs << "  \"logical_bricks\": " << p_extra.logical_bricks << ",\n";
+	ofs << "  \"pool_capacity\": " << p_extra.pool_capacity << ",\n";
+	ofs << "  \"active_bricks\": " << act_b << ",\n";
+	ofs << "  \"active_bricks_cascade\": [" << p_extra.active_bricks_c0 << ", " << p_extra.active_bricks_c1 << ", " << p_extra.active_bricks_c2 << "],\n";
+	ofs << "  \"free_bricks\": " << p_extra.free_bricks << ",\n";
+	ofs << "  \"sparse_allocation_ratio\": " << sparse_ratio << ",\n";
 	ofs << "  \"dirty_bricks\": " << r.dirty_bricks << ",\n";
+	ofs << "  \"deferred_dirty_bricks\": " << p_extra.deferred_dirty_bricks << ",\n";
+	ofs << "  \"reclaimed_bricks_total\": " << p_extra.reclaimed_bricks_total << ",\n";
 	ofs << "  \"visible_bricks\": " << r.visible_bricks << ",\n";
 	ofs << "  \"frames_sampled\": " << r.frames_sampled << ",\n";
 	ofs << "  \"frame_ms\": { \"avg\": " << r.total_gpu_ms.avg
@@ -500,14 +511,18 @@ bool HFGpuProfiler::export_json(
 	ofs << "    \"primary_resolve\": " << r.primary_resolve_ms.avg << ",\n";
 	ofs << "    \"primary_visibility\": " << r.primary_visibility_ms.avg << ",\n";
 	ofs << "    \"primary_visibility_p99\": " << r.primary_visibility_ms.p99 << ",\n";
+	ofs << "    \"base_shading_shadow\": " << r.base_shading_ms.avg << ",\n";
+	ofs << "    \"base_shading_shadow_p99\": " << r.base_shading_ms.p99 << ",\n";
+	ofs << "    \"debug_overlay_present\": " << r.debug_present_ms.avg << ",\n";
+	ofs << "    \"debug_overlay_present_p99\": " << r.debug_present_ms.p99 << ",\n";
 	ofs << "    \"shading_ao_shadow_agx\": " << r.shading_present_ms.avg << ",\n";
 	ofs << "    \"shading_ao_shadow_agx_p99\": " << r.shading_present_ms.p99 << "\n";
 	ofs << "  },\n";
 	ofs << "  \"vram_mb\": {\n";
-	ofs << "    \"brick_pool\": " << p_vram_brick_mb << ",\n";
-	ofs << "    \"gbuffer_rt\": " << p_vram_gbuffer_mb << ",\n";
-	ofs << "    \"splat_buffers\": " << p_vram_splat_mb << ",\n";
-	ofs << "    \"total_delta\": " << r.vram_total_mb << "\n";
+	ofs << "    \"brick_pool\": " << p_extra.vram_brick_pool_mb << ",\n";
+	ofs << "    \"gbuffer_rt\": " << p_extra.vram_gbuffer_mb << ",\n";
+	ofs << "    \"splat_buffers\": " << p_extra.vram_splat_mb << ",\n";
+	ofs << "    \"total_delta\": " << (p_extra.vram_total_mb > 0u ? p_extra.vram_total_mb : r.vram_total_mb) << "\n";
 	ofs << "  },\n";
 	ofs << "  \"rtx3060_1080p_est_ms\": " << (r.total_gpu_ms.p95 * 1.35) << ",\n";
 	ofs << "  \"validation_errors\": 0\n";
@@ -521,7 +536,7 @@ bool HFGpuProfiler::export_csv(const std::string &p_path) const {
 	if (!ofs.is_open()) {
 		return false;
 	}
-	ofs << "frame_index,scene_mode,render_mode,width,height,dirty_brick_rebuild_ms,primary_prep_ms,primary_core_ms,primary_resolve_ms,primary_visibility_ms,shading_present_ms,total_gpu_ms,active_bricks,dirty_bricks,visible_bricks,vram_total_mb\n";
+	ofs << "frame_index,scene_mode,render_mode,width,height,dirty_brick_rebuild_ms,primary_prep_ms,primary_core_ms,primary_resolve_ms,primary_visibility_ms,base_shading_ms,debug_present_ms,shading_present_ms,total_gpu_ms,active_bricks,dirty_bricks,visible_bricks,vram_total_mb\n";
 	ofs << std::fixed << std::setprecision(4);
 	for (const FrameSample &f : history) {
 		ofs << f.meta.frame_index << ","
@@ -534,6 +549,8 @@ bool HFGpuProfiler::export_csv(const std::string &p_path) const {
 			<< f.primary_core_ms << ","
 			<< f.primary_resolve_ms << ","
 			<< f.primary_visibility_ms << ","
+			<< f.base_shading_ms << ","
+			<< f.debug_present_ms << ","
 			<< f.shading_present_ms << ","
 			<< f.total_gpu_ms << ","
 			<< f.meta.active_bricks << ","

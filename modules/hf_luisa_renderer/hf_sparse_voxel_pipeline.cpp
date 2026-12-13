@@ -2500,6 +2500,7 @@ void HFSparseVoxelPipeline::dispatch_frame(
 		emit_mark(cmd_list, 4u, 0u, 0u, h_out);
 		cmd_list << (*impl->sh_empty_gate1a)(p_output, u).dispatch(p_width, p_height);
 		emit_mark(cmd_list, 5u, 0u, 0u, h_out);
+		emit_mark(cmd_list, 6u, 0u, 0u, h_out);
 		if (p_synchronize) {
 			p_stream << cmd_list.commit() << synchronize();
 		} else {
@@ -2612,7 +2613,8 @@ void HFSparseVoxelPipeline::dispatch_frame(
 			p_output,
 			u)
 			.dispatch(p_width, p_height);
-	emit_mark(cmd_list, 5u, 0u, 0u, h_out); // AFTER_SHADING_PRESENT (anchored strictly after Present!)
+	emit_mark(cmd_list, 5u, 0u, 0u, h_out); // AFTER_SHADING
+	emit_mark(cmd_list, 6u, 0u, 0u, h_out); // AFTER_PRESENT (Spike 1 fused pass)
 
 	if (p_synchronize) {
 		p_stream << cmd_list.commit() << synchronize();
