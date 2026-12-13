@@ -4,6 +4,7 @@
 
 #include "core/config/engine.h"
 #include "core/error/error_macros.h"
+#include "core/io/image.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
@@ -21,8 +22,40 @@
 
 #include <array>
 #include <cmath>
+#include <cstring>
 
 using namespace luisa::compute;
+
+namespace {
+
+static Command *hf_profiler_begin_cb(void *p_user, uint32_t p_slot, uint64_t p_dep_buf, size_t p_dep_buf_size, uint64_t p_dep_tex) {
+	HFGpuProfiler *prof = static_cast<HFGpuProfiler *>(p_user);
+	if (!prof || !prof->is_valid()) {
+		return nullptr;
+	}
+	return prof->cmd_reset_and_begin(p_slot, p_dep_buf, p_dep_buf_size, p_dep_tex).release();
+}
+
+static Command *hf_profiler_mark_cb(void *p_user, uint32_t p_slot, uint32_t p_mark, uint64_t p_dep_buf, size_t p_dep_buf_size, uint64_t p_dep_tex) {
+	HFGpuProfiler *prof = static_cast<HFGpuProfiler *>(p_user);
+	if (!prof || !prof->is_valid()) {
+		return nullptr;
+	}
+	return prof->cmd_write_mark(p_slot, static_cast<HFGpuProfiler::TimestampMark>(p_mark), p_dep_buf, p_dep_buf_size, p_dep_tex).release();
+}
+
+static Dictionary stat_summary_to_dict(const HFGpuProfiler::StatSummary &s) {
+	Dictionary d;
+	d["avg"] = s.avg;
+	d["min"] = s.min_val;
+	d["p50"] = s.p50;
+	d["p95"] = s.p95;
+	d["p99"] = s.p99;
+	d["max"] = s.max_val;
+	return d;
+}
+
+} // namespace
 
 HFLuisaRenderer *HFLuisaRenderer::singleton = nullptr;
 
@@ -83,10 +116,6 @@ bool HFLuisaRenderer::_ensure_device_rt() {
 	handles.copy_queue_family_index = queue_family;
 	handles.synchronization2 = true;
 	handles.timeline_semaphore = true;
-	// Godot's RenderingDeviceDriverVulkan::_check_device_features() enables both
-	// bits via VK_DEVICEFEATURE_ENABLE_IF whenever physically supported, and
-	// LuisaCompute's plan_storage_image_format_features() ANDs these attestations
-	// against VkPhysicalDeviceFeatures.
 	handles.shader_storage_image_read_without_format = true;
 	handles.shader_storage_image_write_without_format = true;
 
@@ -101,14 +130,23 @@ bool HFLuisaRenderer::_ensure_device_rt() {
 	luisa_device = new Device(luisa_context->create_device("vk", &config));
 	luisa_stream = new Stream(luisa_device->create_stream(StreamTag::COMPUTE));
 
-	bool compiled = whitebox_pipeline.compile(*luisa_device, &shader_compile_ms);
-	ERR_FAIL_COND_V_MSG(!compiled, false, "HFLuisaRenderer: failed to compile whitebox SDF Strict-XIR shader.");
+	gpu_profiler.initialize(vk_physical_device, vk_device, queue_family);
 
+	double sparse_compile_ms = 0.0;
+	bool sparse_ok = sparse_pipeline.initialize(*luisa_device, *luisa_stream, &sparse_compile_ms);
+	ERR_FAIL_COND_V_MSG(!sparse_ok, false, "HFLuisaRenderer: failed to initialize HFSparseVoxelPipeline (Strict-XIR).");
+
+	double wb_compile_ms = 0.0;
+	bool wb_ok = whitebox_pipeline.compile(*luisa_device, &wb_compile_ms);
+	ERR_FAIL_COND_V_MSG(!wb_ok, false, "HFLuisaRenderer: failed to compile whitebox SDF Strict-XIR fallback.");
+
+	shader_compile_ms = sparse_compile_ms + wb_compile_ms;
 	initialized = true;
-	print_line(vformat("HFLuisaRenderer: initialized single-VkDevice LuisaCompute Vulkan %d.%d.%d (Strict-XIR whitebox SDF compiled in %.1f ms).",
+	print_line(vformat("HFLuisaRenderer: initialized single-VkDevice LuisaCompute Vulkan %d.%d.%d (GPU=%s, 151M Sparse Voxel + Dual Path Strict-XIR compiled in %.1f ms).",
 			VK_API_VERSION_MAJOR(negotiated_api_version),
 			VK_API_VERSION_MINOR(negotiated_api_version),
 			VK_API_VERSION_PATCH(negotiated_api_version),
+			String::utf8(gpu_profiler.get_gpu_name().c_str()),
 			shader_compile_ms));
 	return true;
 #endif
@@ -118,10 +156,10 @@ void HFLuisaRenderer::_destroy_output_rt() {
 	if (luisa_stream) {
 		luisa_stream->synchronize();
 	}
+	shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
 	shared_output_state.output_texture_handle.store(0u, std::memory_order_release);
 	shared_output_state.output_initialized_for_godot.store(false, std::memory_order_release);
 
-	// Destroy LC's non-owning external Texture wrapper BEFORE Godot frees the underlying VkImage.
 	if (output_image) {
 		delete output_image;
 		output_image = nullptr;
@@ -148,8 +186,6 @@ bool HFLuisaRenderer::_create_or_resize_output_rt(uint32_t p_width, uint32_t p_h
 		return true;
 	}
 
-	// Keep old RD RID and LC wrapper alive until Texture2DRD swaps onto the new RID
-	// so Godot's canvas sampler never observes a freed descriptor during resize.
 	if (luisa_stream) {
 		luisa_stream->synchronize();
 	}
@@ -159,9 +195,6 @@ bool HFLuisaRenderer::_create_or_resize_output_rt(uint32_t p_width, uint32_t p_h
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	ERR_FAIL_NULL_V(rd, false);
 
-	// Allocate the shared 2D RGBA8 VkImage through Godot's RenderingDevice so it carries
-	// full Vulkan mutable-format metadata (UNORM + SRGB shareable views for Texture2DRD)
-	// and complete VkImageUsageFlags (SAMPLED | STORAGE | TRANSFER_SRC | TRANSFER_DST).
 	RenderingDevice::TextureFormat tf;
 	tf.texture_type = RenderingDevice::TEXTURE_TYPE_2D;
 	tf.format = RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM;
@@ -197,7 +230,6 @@ bool HFLuisaRenderer::_create_or_resize_output_rt(uint32_t p_width, uint32_t p_h
 		ERR_FAIL_V_MSG(false, "HFLuisaRenderer: LuisaCompute NativeResourceExt unavailable.");
 	}
 
-	// Import Godot's VkImage as a zero-copy non-owning LC Image<float> (VK_FORMAT_R8G8B8A8_UNORM).
 	luisa::compute::Image<float> *new_image = new luisa::compute::Image<float>(
 			native_ext->create_native_image<float>(
 					reinterpret_cast<void *>(native_vk_image),
@@ -212,32 +244,29 @@ bool HFLuisaRenderer::_create_or_resize_output_rt(uint32_t p_width, uint32_t p_h
 		ERR_FAIL_V_MSG(false, "HFLuisaRenderer: NativeResourceExt::create_native_image() failed.");
 	}
 
+	if (!sparse_pipeline.ensure_screen_targets(*luisa_device, p_width, p_height)) {
+		delete new_image;
+		rd->free_rid(new_rd_rid);
+		ERR_FAIL_V_MSG(false, "HFLuisaRenderer: failed to allocate sparse pipeline screen G-Buffer targets.");
+	}
+
 	output_image = new_image;
 	output_rd_rid = new_rd_rid;
 	output_width = p_width;
 	output_height = p_height;
 
-	// Publish handle to HFLuisaVulkanConfigExt before first dispatch so after_states()
-	// transitions it cleanly to VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL for Godot.
 	shared_output_state.output_initialized_for_godot.store(false, std::memory_order_release);
 	shared_output_state.output_texture_handle.store(output_image->handle(), std::memory_order_release);
 
-	// Dispatch initial whitebox frame synchronously so the image has valid pixels and
-	// sits in SHADER_READ_ONLY_OPTIMAL before Godot binds/samples Texture2DRD.
-	HFWhiteboxParams snap;
-	{
-		MutexLock lock(params_mtx);
-		snap = params;
-	}
-	whitebox_pipeline.dispatch(*luisa_stream, *output_image, output_width, output_height, snap, true);
+	// Dispatch an initial synchronous frame so the output image has valid pixels and
+	// sits in SHADER_READ_ONLY_OPTIMAL before Godot binds Texture2DRD.
+	_dispatch_frame_rt(0.0f, true);
 
 	if (!output_texture.is_valid()) {
 		output_texture.instantiate();
 	}
 	output_texture->_set_texture_rd_rid(output_rd_rid);
 
-	// Now that Texture2DRD points to the new RID, release LC's non-owning wrapper first,
-	// then let Godot free the previous VkImage.
 	if (old_image) {
 		delete old_image;
 	}
@@ -251,14 +280,65 @@ void HFLuisaRenderer::_dispatch_frame_rt(float p_time_sec, bool p_synchronize) {
 	if (!initialized || !luisa_stream || !output_image || output_width == 0u || output_height == 0u) {
 		return;
 	}
-	HFWhiteboxParams snap;
+	HFSparseVoxelParams s_snap;
+	HFWhiteboxParams w_snap;
 	{
 		MutexLock lock(params_mtx);
-		params.time_sec = p_time_sec;
-		snap = params;
+		sparse_params.time_sec = p_time_sec;
+		whitebox_params.time_sec = p_time_sec;
+		s_snap = sparse_params;
+		w_snap = whitebox_params;
 	}
+
+	const uint64_t f_idx = frame_count.load(std::memory_order_relaxed);
 	uint64_t t0 = Time::get_singleton()->get_ticks_usec();
-	whitebox_pipeline.dispatch(*luisa_stream, *output_image, output_width, output_height, snap, p_synchronize);
+
+	if (s_snap.render_mode == HF_RENDER_WHITEBOX_FALLBACK) {
+		shared_output_state.output_write_pass_active.store(true, std::memory_order_release);
+		whitebox_pipeline.dispatch(*luisa_stream, *output_image, output_width, output_height, w_snap, p_synchronize);
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+	} else {
+		// Ensure static world rebuilds BEFORE enabling output_write_pass_active so non-output
+		// world-init submits never prematurely flip output_initialized_for_godot!
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+		sparse_pipeline.ensure_world_ready(*luisa_stream, s_snap);
+
+		HFPassMarkerHooks markers = {};
+		const HFPassMarkerHooks *marker_ptr = nullptr;
+		if (gpu_profiler.is_valid()) {
+			HFSparseVoxelStats vstats = sparse_pipeline.get_stats();
+			HFGpuProfiler::FrameMetadata meta;
+			meta.frame_index = f_idx;
+			meta.width = output_width;
+			meta.height = output_height;
+			meta.render_mode = s_snap.render_mode;
+			meta.scene_mode = s_snap.scene_mode;
+			meta.active_bricks = vstats.active_bricks;
+			meta.dirty_bricks = vstats.dirty_bricks_last;
+			meta.visible_bricks = vstats.visible_bricks_last;
+			meta.vram_total_mb = vstats.vram_total_mb;
+			markers.user = &gpu_profiler;
+			markers.slot = gpu_profiler.begin_frame(meta);
+			markers.begin_cmd = &hf_profiler_begin_cb;
+			markers.mark_cmd = &hf_profiler_mark_cb;
+			marker_ptr = &markers;
+		}
+		shared_output_state.output_write_pass_active.store(true, std::memory_order_release);
+		sparse_pipeline.dispatch_frame(
+				*luisa_stream,
+				*output_image,
+				output_width,
+				output_height,
+				s_snap,
+				f_idx,
+				marker_ptr,
+				p_synchronize);
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+		if (p_synchronize && gpu_profiler.is_valid()) {
+			gpu_profiler.harvest_ready(true);
+		}
+	}
+
 	uint64_t t1 = Time::get_singleton()->get_ticks_usec();
 	last_dispatch_us.store(t1 - t0, std::memory_order_relaxed);
 	frame_count.fetch_add(1u, std::memory_order_relaxed);
@@ -289,6 +369,159 @@ void HFLuisaRenderer::_rt_resize(int p_width, int p_height) {
 	last_op_ok.store(ok, std::memory_order_release);
 }
 
+void HFLuisaRenderer::_rt_rebuild_world() {
+	if (!initialized || !luisa_stream) {
+		return;
+	}
+	HFSparseVoxelParams snap;
+	{
+		MutexLock lock(params_mtx);
+		snap = sparse_params;
+	}
+	sparse_pipeline.rebuild_world(*luisa_stream, snap.scene_mode, snap);
+}
+
+void HFLuisaRenderer::_rt_clear_brushes() {
+	if (!initialized || !luisa_stream) {
+		return;
+	}
+	sparse_pipeline.clear_persistent_brushes();
+	HFSparseVoxelParams snap;
+	{
+		MutexLock lock(params_mtx);
+		snap = sparse_params;
+	}
+	sparse_pipeline.rebuild_world(*luisa_stream, snap.scene_mode, snap);
+}
+
+void HFLuisaRenderer::_rt_reset_profiler() {
+	if (luisa_stream) {
+		luisa_stream->synchronize();
+	}
+	gpu_profiler.harvest_ready(true);
+	gpu_profiler.clear_history();
+}
+
+void HFLuisaRenderer::_rt_harvest_profiler() {
+	if (luisa_stream) {
+		luisa_stream->synchronize();
+		sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+	}
+	gpu_profiler.harvest_ready(true);
+}
+
+void HFLuisaRenderer::_rt_export_json(const String &p_path) {
+	if (luisa_stream) {
+		luisa_stream->synchronize();
+		sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+	}
+	gpu_profiler.harvest_ready(true);
+	HFSparseVoxelStats vs = sparse_pipeline.get_stats();
+	CharString utf8 = p_path.utf8();
+	bool ok = gpu_profiler.export_json(
+			std::string(utf8.get_data()),
+			vs.vram_brick_pool_mb,
+			vs.vram_gbuffer_mb,
+			vs.vram_splat_mb,
+			vs.logical_voxels);
+	last_op_ok.store(ok, std::memory_order_release);
+}
+
+void HFLuisaRenderer::_rt_export_csv(const String &p_path) {
+	if (luisa_stream) {
+		luisa_stream->synchronize();
+	}
+	gpu_profiler.harvest_ready(true);
+	CharString utf8 = p_path.utf8();
+	bool ok = gpu_profiler.export_csv(std::string(utf8.get_data()));
+	last_op_ok.store(ok, std::memory_order_release);
+}
+
+void HFLuisaRenderer::_rt_run_benchmark(int p_scene_mode, int p_render_mode, int p_width, int p_height, int p_warmup, int p_samples) {
+	last_op_ok.store(false, std::memory_order_release);
+	if (!initialized || !luisa_stream) {
+		return;
+	}
+	uint32_t w = static_cast<uint32_t>(MAX(p_width, 64));
+	uint32_t h = static_cast<uint32_t>(MAX(p_height, 64));
+	if (!_create_or_resize_output_rt(w, h)) {
+		return;
+	}
+	{
+		MutexLock lock(params_mtx);
+		sparse_params.scene_mode = static_cast<uint32_t>(CLAMP(p_scene_mode, 0, 1));
+		sparse_params.render_mode = static_cast<uint32_t>(CLAMP(p_render_mode, 0, 3));
+		if (sparse_params.scene_mode == HF_SCENE_STRESS_150M) {
+			sparse_params.camera_dist = 18.5f;
+			sparse_params.camera_pitch_deg = 42.0f;
+			sparse_params.camera_target_x = 0.0f;
+			sparse_params.camera_target_y = 1.6f;
+			sparse_params.camera_target_z = 0.0f;
+		} else {
+			sparse_params.camera_dist = 4.8f;
+			sparse_params.camera_pitch_deg = 55.0f;
+			sparse_params.camera_target_x = 0.0f;
+			sparse_params.camera_target_y = 0.75f;
+			sparse_params.camera_target_z = 0.0f;
+		}
+	}
+
+	HFSparseVoxelParams snap;
+	{
+		MutexLock lock(params_mtx);
+		snap = sparse_params;
+	}
+	sparse_pipeline.rebuild_world(*luisa_stream, snap.scene_mode, snap);
+	gpu_profiler.harvest_ready(true);
+	gpu_profiler.clear_history();
+
+	const int warmup = MAX(p_warmup, 4);
+	const int samples = MAX(p_samples, 16);
+	float t = 0.0f;
+	for (int i = 0; i < warmup; ++i) {
+		t += 0.016f;
+		_dispatch_frame_rt(t, false);
+	}
+	luisa_stream->synchronize();
+	gpu_profiler.harvest_ready(true);
+	gpu_profiler.clear_history();
+
+	// Run steady-state asynchronous frames (zero CPU readbacks during sampling!).
+	for (int i = 0; i < samples; ++i) {
+		t += 0.016f;
+		_dispatch_frame_rt(t, false);
+	}
+	luisa_stream->synchronize();
+	sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+	gpu_profiler.harvest_ready(true);
+
+	{
+		MutexLock lock(params_mtx);
+		benchmark_result_cache = _build_perf_dict_locked();
+	}
+	last_op_ok.store(true, std::memory_order_release);
+}
+
+void HFLuisaRenderer::_rt_save_screenshot(const String &p_path) {
+	last_op_ok.store(false, std::memory_order_release);
+	if (!initialized || !luisa_stream || !output_image || output_width == 0u || output_height == 0u) {
+		return;
+	}
+	luisa_stream->synchronize();
+	const size_t byte_count = size_t(output_width) * size_t(output_height) * 4u;
+	Vector<uint8_t> buf;
+	buf.resize(static_cast<int64_t>(byte_count));
+	shared_output_state.output_write_pass_active.store(true, std::memory_order_release);
+	*luisa_stream << output_image->copy_to(buf.ptrw()) << synchronize();
+	shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+
+	Ref<::Image> img = ::Image::create_from_data(int(output_width), int(output_height), false, ::Image::FORMAT_RGBA8, buf);
+	if (img.is_valid()) {
+		Error err = img->save_png(p_path);
+		last_op_ok.store(err == OK, std::memory_order_release);
+	}
+}
+
 void HFLuisaRenderer::_rt_run_self_test() {
 	last_op_ok.store(false, std::memory_order_release);
 	_dispatch_frame_rt(0.5f, true);
@@ -296,8 +529,12 @@ void HFLuisaRenderer::_rt_run_self_test() {
 		ERR_PRINT("HFLuisaRenderer self-test: output image or RD RID invalid.");
 		return;
 	}
+	sparse_pipeline.refresh_gpu_counters(*luisa_stream);
+
 	luisa::vector<std::array<uint8_t, 4u>> host_pixels(static_cast<size_t>(output_width) * static_cast<size_t>(output_height));
+	shared_output_state.output_write_pass_active.store(true, std::memory_order_release);
 	*luisa_stream << output_image->copy_to(luisa::span{ host_pixels }) << synchronize();
+	shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
 
 	uint8_t min_luma = 255u;
 	uint8_t max_luma = 0u;
@@ -319,17 +556,59 @@ void HFLuisaRenderer::_rt_run_self_test() {
 		return;
 	}
 
+	HFSparseVoxelStats vs = sparse_pipeline.get_stats();
 	const size_t center_idx = (size_t(output_height) / 2u) * size_t(output_width) + (size_t(output_width) / 2u);
 	const auto &c = host_pixels[center_idx];
-	print_line(vformat("HFLuisaRenderer self-test PASS: %dx%d Vulkan %d.%d.%d, luma=[%d..%d], centerRGBA=(%d,%d,%d,%d), compile=%.1fms.",
+	print_line(vformat("HFLuisaRenderer self-test PASS: %dx%d Vulkan %d.%d.%d, active_bricks=%d/%d (logical=%dM voxels, vram=%dMB), luma=[%d..%d], centerRGBA=(%d,%d,%d,%d), compile=%.1fms.",
 			int(output_width), int(output_height),
 			VK_API_VERSION_MAJOR(negotiated_api_version),
 			VK_API_VERSION_MINOR(negotiated_api_version),
 			VK_API_VERSION_PATCH(negotiated_api_version),
+			int(vs.active_bricks), int(vs.pool_capacity),
+			int(vs.logical_voxels / 1000000ull),
+			int(vs.vram_total_mb),
 			int(min_luma), int(max_luma),
 			int(c[0]), int(c[1]), int(c[2]), int(c[3]),
 			shader_compile_ms));
 	last_op_ok.store(true, std::memory_order_release);
+}
+
+Dictionary HFLuisaRenderer::_build_perf_dict_locked() const {
+	HFGpuProfiler::AggregatedReport r = gpu_profiler.build_report();
+	HFSparseVoxelStats vs = sparse_pipeline.get_stats();
+
+	Dictionary d;
+	d["gpu_name"] = String::utf8(r.gpu_name.c_str());
+	d["width"] = static_cast<int>(output_width);
+	d["height"] = static_cast<int>(output_height);
+	d["render_mode"] = static_cast<int>(sparse_params.render_mode);
+	d["scene_mode"] = static_cast<int>(sparse_params.scene_mode);
+	d["frames_sampled"] = static_cast<int>(r.frames_sampled);
+	d["logical_voxels"] = static_cast<int64_t>(vs.logical_voxels);
+	d["logical_bricks"] = static_cast<int>(vs.logical_bricks);
+	d["pool_capacity"] = static_cast<int>(vs.pool_capacity);
+	d["active_bricks"] = static_cast<int>(vs.active_bricks);
+	d["dirty_bricks_last"] = static_cast<int>(vs.dirty_bricks_last);
+	d["visible_bricks_last"] = static_cast<int>(vs.visible_bricks_last);
+	d["vram_brick_pool_mb"] = static_cast<int>(vs.vram_brick_pool_mb);
+	d["vram_gbuffer_mb"] = static_cast<int>(vs.vram_gbuffer_mb);
+	d["vram_splat_mb"] = static_cast<int>(vs.vram_splat_mb);
+	d["vram_total_mb"] = static_cast<int>(vs.vram_total_mb);
+
+	d["frame_ms"] = stat_summary_to_dict(r.total_gpu_ms);
+	d["dirty_brick_rebuild_ms"] = stat_summary_to_dict(r.dirty_brick_rebuild_ms);
+	d["primary_prep_ms"] = stat_summary_to_dict(r.primary_prep_ms);
+	d["primary_core_ms"] = stat_summary_to_dict(r.primary_core_ms);
+	d["primary_resolve_ms"] = stat_summary_to_dict(r.primary_resolve_ms);
+	d["primary_visibility_ms"] = stat_summary_to_dict(r.primary_visibility_ms);
+	d["shading_present_ms"] = stat_summary_to_dict(r.shading_present_ms);
+	d["latest_gpu_ms"] = r.latest.total_gpu_ms;
+	d["latest_dirty_ms"] = r.latest.dirty_brick_rebuild_ms;
+	d["latest_primary_ms"] = r.latest.primary_visibility_ms;
+	d["latest_shading_ms"] = r.latest.shading_present_ms;
+	// RTX 5070Ti 1440p (3.69M px) -> RTX 3060 1080p (2.07M px, 0.56x px * ~2.4x GPU ratio ~= 1.35x).
+	d["rtx3060_1080p_est_ms"] = r.total_gpu_ms.p95 * 1.35;
+	return d;
 }
 
 bool HFLuisaRenderer::initialize(int p_width, int p_height) {
@@ -380,7 +659,6 @@ void HFLuisaRenderer::render_frame(float p_time_sec) {
 		_dispatch_frame_rt(p_time_sec, false);
 		return;
 	}
-	// Coalesce if a render-thread dispatch is already queued.
 	bool expected = false;
 	if (!render_pending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
 		return;
@@ -394,7 +672,6 @@ void HFLuisaRenderer::shutdown() {
 	}
 	RenderingServer *rs = RenderingServer::get_singleton();
 	if (rs && !rs->is_on_render_thread()) {
-		// Ensure all queued render-thread dispatches have completed before tearing down LC resources.
 		rs->sync();
 	}
 	render_pending.store(false, std::memory_order_release);
@@ -406,7 +683,12 @@ void HFLuisaRenderer::shutdown() {
 		}
 	}
 
+	if (luisa_stream) {
+		luisa_stream->synchronize();
+	}
+	gpu_profiler.destroy();
 	_destroy_output_rt();
+	sparse_pipeline.release();
 	whitebox_pipeline.release();
 
 	if (luisa_stream) {
@@ -431,23 +713,123 @@ void HFLuisaRenderer::shutdown() {
 
 void HFLuisaRenderer::set_camera(float p_yaw, float p_pitch_deg, float p_dist) {
 	MutexLock lock(params_mtx);
-	params.camera_yaw = p_yaw;
-	params.camera_pitch_deg = CLAMP(p_pitch_deg, 10.0f, 82.0f);
-	params.camera_dist = CLAMP(p_dist, 1.8f, 14.0f);
+	whitebox_params.camera_yaw = p_yaw;
+	whitebox_params.camera_pitch_deg = CLAMP(p_pitch_deg, 10.0f, 82.0f);
+	whitebox_params.camera_dist = CLAMP(p_dist, 1.8f, 14.0f);
+
+	sparse_params.camera_yaw = p_yaw;
+	sparse_params.camera_pitch_deg = CLAMP(p_pitch_deg, 10.0f, 82.0f);
+	sparse_params.camera_dist = CLAMP(p_dist, 1.8f, 45.0f);
+}
+
+void HFLuisaRenderer::set_camera_target(float p_x, float p_y, float p_z) {
+	MutexLock lock(params_mtx);
+	sparse_params.camera_target_x = p_x;
+	sparse_params.camera_target_y = p_y;
+	sparse_params.camera_target_z = p_z;
 }
 
 void HFLuisaRenderer::set_whitebox_params(float p_wetness, float p_hat_tilt_deg, bool p_stop_motion_12fps, bool p_show_normals) {
 	MutexLock lock(params_mtx);
-	params.wetness = CLAMP(p_wetness, 0.0f, 1.0f);
-	params.hat_tilt_deg = CLAMP(p_hat_tilt_deg, -45.0f, 45.0f);
-	params.stop_motion_12fps = p_stop_motion_12fps ? 1.0f : 0.0f;
-	params.show_normals = p_show_normals ? 1.0f : 0.0f;
+	whitebox_params.wetness = CLAMP(p_wetness, 0.0f, 1.0f);
+	whitebox_params.hat_tilt_deg = CLAMP(p_hat_tilt_deg, -45.0f, 45.0f);
+	whitebox_params.stop_motion_12fps = p_stop_motion_12fps ? 1.0f : 0.0f;
+	whitebox_params.show_normals = p_show_normals ? 1.0f : 0.0f;
+
+	sparse_params.wetness = CLAMP(p_wetness, 0.0f, 1.0f);
+	sparse_params.hat_tilt_deg = CLAMP(p_hat_tilt_deg, -45.0f, 45.0f);
+	sparse_params.stop_motion_12fps = p_stop_motion_12fps ? 1u : 0u;
+	sparse_params.debug_view = p_show_normals ? HF_DEBUG_NORMALS : HF_DEBUG_LIT_AGX;
+}
+
+void HFLuisaRenderer::set_render_mode(int p_mode) {
+	MutexLock lock(params_mtx);
+	sparse_params.render_mode = static_cast<uint32_t>(CLAMP(p_mode, 0, 3));
+}
+
+void HFLuisaRenderer::set_scene_mode(int p_scene_mode) {
+	MutexLock lock(params_mtx);
+	sparse_params.scene_mode = static_cast<uint32_t>(CLAMP(p_scene_mode, 0, 1));
+}
+
+void HFLuisaRenderer::set_clay_params(float p_wetness, float p_dry_crack, float p_hat_tilt_deg, int p_hat_type, int p_faction_material, bool p_stop_motion_12fps) {
+	MutexLock lock(params_mtx);
+	sparse_params.wetness = CLAMP(p_wetness, 0.0f, 1.0f);
+	sparse_params.dry_crack = CLAMP(p_dry_crack, 0.0f, 1.0f);
+	sparse_params.hat_tilt_deg = CLAMP(p_hat_tilt_deg, -45.0f, 45.0f);
+	sparse_params.hat_type = static_cast<uint32_t>(CLAMP(p_hat_type, 0, 1));
+	sparse_params.faction_material = static_cast<uint32_t>(CLAMP(p_faction_material, 0, 3));
+	sparse_params.stop_motion_12fps = p_stop_motion_12fps ? 1u : 0u;
+}
+
+void HFLuisaRenderer::set_debug_view(int p_view_mode) {
+	MutexLock lock(params_mtx);
+	sparse_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 4));
+}
+
+void HFLuisaRenderer::set_stress_brushes_enabled(bool p_enabled) {
+	MutexLock lock(params_mtx);
+	sparse_params.stress_brushes_enabled = p_enabled ? 1u : 0u;
+}
+
+void HFLuisaRenderer::submit_clay_brush(const Vector3 &p_pos, float p_radius, int p_op_type, float p_smooth_k, float p_wetness, float p_dry_crack) {
+	HFBrushPod b;
+	b.px = p_pos.x;
+	b.py = p_pos.y;
+	b.pz = p_pos.z;
+	b.radius = CLAMP(p_radius, 0.05f, 4.0f);
+	b.op_type = static_cast<uint32_t>(CLAMP(p_op_type, 0, 2));
+	b.smooth_k = CLAMP(p_smooth_k, 0.02f, 1.5f);
+	b.wetness = CLAMP(p_wetness, 0.0f, 1.0f);
+	b.dry_crack = CLAMP(p_dry_crack, 0.0f, 1.0f);
+	sparse_pipeline.add_persistent_brush(b);
+}
+
+void HFLuisaRenderer::clear_clay_brushes() {
+	if (!initialized) {
+		sparse_pipeline.clear_persistent_brushes();
+		return;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_clear_brushes));
+		rs->sync();
+	} else {
+		_rt_clear_brushes();
+	}
+}
+
+void HFLuisaRenderer::rebuild_world() {
+	if (!initialized) {
+		return;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_rebuild_world));
+		rs->sync();
+	} else {
+		_rt_rebuild_world();
+	}
+}
+
+void HFLuisaRenderer::reset_profiler() {
+	if (!initialized) {
+		return;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_reset_profiler));
+		rs->sync();
+	} else {
+		_rt_reset_profiler();
+	}
 }
 
 Dictionary HFLuisaRenderer::get_stats() const {
 	Dictionary d;
 	d["initialized"] = initialized;
 	d["backend"] = "luisa-vk-xir";
+	d["gpu_name"] = String::utf8(gpu_profiler.get_gpu_name().c_str());
 	d["api_version"] = vformat("%d.%d.%d",
 			VK_API_VERSION_MAJOR(negotiated_api_version),
 			VK_API_VERSION_MINOR(negotiated_api_version),
@@ -457,7 +839,94 @@ Dictionary HFLuisaRenderer::get_stats() const {
 	d["frame_count"] = static_cast<int64_t>(frame_count.load(std::memory_order_relaxed));
 	d["shader_compile_ms"] = shader_compile_ms;
 	d["last_dispatch_us"] = static_cast<int64_t>(last_dispatch_us.load(std::memory_order_relaxed));
+
+	HFSparseVoxelStats vs = sparse_pipeline.get_stats();
+	d["logical_voxels"] = static_cast<int64_t>(vs.logical_voxels);
+	d["active_bricks"] = static_cast<int>(vs.active_bricks);
+	d["pool_capacity"] = static_cast<int>(vs.pool_capacity);
+	d["dirty_bricks_last"] = static_cast<int>(vs.dirty_bricks_last);
+	d["vram_total_mb"] = static_cast<int>(vs.vram_total_mb);
+
+	HFGpuProfiler::AggregatedReport r = gpu_profiler.build_report();
+	d["gpu_frame_ms"] = r.latest.total_gpu_ms;
+	d["gpu_dirty_ms"] = r.latest.dirty_brick_rebuild_ms;
+	d["gpu_primary_ms"] = r.latest.primary_visibility_ms;
+	d["gpu_shading_ms"] = r.latest.shading_present_ms;
+	d["gpu_frame_avg_ms"] = r.total_gpu_ms.avg;
+	d["gpu_frame_p95_ms"] = r.total_gpu_ms.p95;
+	d["gpu_frame_p99_ms"] = r.total_gpu_ms.p99;
 	return d;
+}
+
+Dictionary HFLuisaRenderer::get_perf_report() {
+	if (initialized) {
+		RenderingServer *rs = RenderingServer::get_singleton();
+		if (rs && !rs->is_on_render_thread()) {
+			rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_harvest_profiler));
+			rs->sync();
+		} else {
+			_rt_harvest_profiler();
+		}
+	}
+	MutexLock lock(params_mtx);
+	return _build_perf_dict_locked();
+}
+
+bool HFLuisaRenderer::export_perf_json(const String &p_path) {
+	ERR_FAIL_COND_V(!initialized, false);
+	RenderingServer *rs = RenderingServer::get_singleton();
+	ERR_FAIL_NULL_V(rs, false);
+	last_op_ok.store(false, std::memory_order_release);
+	if (rs->is_on_render_thread()) {
+		_rt_export_json(p_path);
+	} else {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_export_json).bind(p_path));
+		rs->sync();
+	}
+	return last_op_ok.load(std::memory_order_acquire);
+}
+
+bool HFLuisaRenderer::export_perf_csv(const String &p_path) {
+	ERR_FAIL_COND_V(!initialized, false);
+	RenderingServer *rs = RenderingServer::get_singleton();
+	ERR_FAIL_NULL_V(rs, false);
+	last_op_ok.store(false, std::memory_order_release);
+	if (rs->is_on_render_thread()) {
+		_rt_export_csv(p_path);
+	} else {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_export_csv).bind(p_path));
+		rs->sync();
+	}
+	return last_op_ok.load(std::memory_order_acquire);
+}
+
+Dictionary HFLuisaRenderer::run_benchmark(int p_scene_mode, int p_render_mode, int p_width, int p_height, int p_warmup, int p_samples) {
+	ERR_FAIL_COND_V(!initialized, Dictionary());
+	RenderingServer *rs = RenderingServer::get_singleton();
+	ERR_FAIL_NULL_V(rs, Dictionary());
+	last_op_ok.store(false, std::memory_order_release);
+	if (rs->is_on_render_thread()) {
+		_rt_run_benchmark(p_scene_mode, p_render_mode, p_width, p_height, p_warmup, p_samples);
+	} else {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_run_benchmark).bind(p_scene_mode, p_render_mode, p_width, p_height, p_warmup, p_samples));
+		rs->sync();
+	}
+	MutexLock lock(params_mtx);
+	return benchmark_result_cache;
+}
+
+bool HFLuisaRenderer::save_screenshot_png(const String &p_path) {
+	ERR_FAIL_COND_V(!initialized, false);
+	RenderingServer *rs = RenderingServer::get_singleton();
+	ERR_FAIL_NULL_V(rs, false);
+	last_op_ok.store(false, std::memory_order_release);
+	if (rs->is_on_render_thread()) {
+		_rt_save_screenshot(p_path);
+	} else {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_save_screenshot).bind(p_path));
+		rs->sync();
+	}
+	return last_op_ok.load(std::memory_order_acquire);
 }
 
 bool HFLuisaRenderer::run_self_test(int p_width, int p_height) {
@@ -487,9 +956,27 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_initialized"), &HFLuisaRenderer::is_initialized);
 	ClassDB::bind_method(D_METHOD("get_output_texture"), &HFLuisaRenderer::get_output_texture);
 	ClassDB::bind_method(D_METHOD("get_output_rd_rid"), &HFLuisaRenderer::get_output_rd_rid);
+
 	ClassDB::bind_method(D_METHOD("set_camera", "yaw", "pitch_deg", "dist"), &HFLuisaRenderer::set_camera);
+	ClassDB::bind_method(D_METHOD("set_camera_target", "x", "y", "z"), &HFLuisaRenderer::set_camera_target);
 	ClassDB::bind_method(D_METHOD("set_whitebox_params", "wetness", "hat_tilt_deg", "stop_motion_12fps", "show_normals"), &HFLuisaRenderer::set_whitebox_params);
+
+	ClassDB::bind_method(D_METHOD("set_render_mode", "mode"), &HFLuisaRenderer::set_render_mode);
+	ClassDB::bind_method(D_METHOD("set_scene_mode", "scene_mode"), &HFLuisaRenderer::set_scene_mode);
+	ClassDB::bind_method(D_METHOD("set_clay_params", "wetness", "dry_crack", "hat_tilt_deg", "hat_type", "faction_material", "stop_motion_12fps"), &HFLuisaRenderer::set_clay_params);
+	ClassDB::bind_method(D_METHOD("set_debug_view", "view_mode"), &HFLuisaRenderer::set_debug_view);
+	ClassDB::bind_method(D_METHOD("set_stress_brushes_enabled", "enabled"), &HFLuisaRenderer::set_stress_brushes_enabled);
+	ClassDB::bind_method(D_METHOD("submit_clay_brush", "pos", "radius", "op_type", "smooth_k", "wetness", "dry_crack"), &HFLuisaRenderer::submit_clay_brush, DEFVAL(0), DEFVAL(0.14f), DEFVAL(0.85f), DEFVAL(0.0f));
+	ClassDB::bind_method(D_METHOD("clear_clay_brushes"), &HFLuisaRenderer::clear_clay_brushes);
+	ClassDB::bind_method(D_METHOD("rebuild_world"), &HFLuisaRenderer::rebuild_world);
+
+	ClassDB::bind_method(D_METHOD("reset_profiler"), &HFLuisaRenderer::reset_profiler);
 	ClassDB::bind_method(D_METHOD("get_stats"), &HFLuisaRenderer::get_stats);
+	ClassDB::bind_method(D_METHOD("get_perf_report"), &HFLuisaRenderer::get_perf_report);
+	ClassDB::bind_method(D_METHOD("export_perf_json", "path"), &HFLuisaRenderer::export_perf_json);
+	ClassDB::bind_method(D_METHOD("export_perf_csv", "path"), &HFLuisaRenderer::export_perf_csv);
+	ClassDB::bind_method(D_METHOD("run_benchmark", "scene_mode", "render_mode", "width", "height", "warmup", "samples"), &HFLuisaRenderer::run_benchmark, DEFVAL(16), DEFVAL(90));
+	ClassDB::bind_method(D_METHOD("save_screenshot_png", "path"), &HFLuisaRenderer::save_screenshot_png);
 	ClassDB::bind_method(D_METHOD("run_self_test", "width", "height"), &HFLuisaRenderer::run_self_test, DEFVAL(256), DEFVAL(256));
 }
 

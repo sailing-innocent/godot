@@ -95,7 +95,7 @@ void HFLuisaVulkanConfigExt::readback_vulkan_device(
 luisa::span<VKCustomCmd::ResourceUsage const> HFLuisaVulkanConfigExt::before_states(uint64_t p_stream_handle) noexcept {
 	(void)p_stream_handle;
 	before_scratch.clear();
-	if (!shared_output) {
+	if (!shared_output || !shared_output->output_write_pass_active.load(std::memory_order_acquire)) {
 		return {};
 	}
 	uint64_t tex_handle = shared_output->output_texture_handle.load(std::memory_order_acquire);
@@ -113,7 +113,7 @@ luisa::span<VKCustomCmd::ResourceUsage const> HFLuisaVulkanConfigExt::before_sta
 luisa::span<VKCustomCmd::ResourceUsage const> HFLuisaVulkanConfigExt::after_states(uint64_t p_stream_handle) noexcept {
 	(void)p_stream_handle;
 	after_scratch.clear();
-	if (!shared_output) {
+	if (!shared_output || !shared_output->output_write_pass_active.load(std::memory_order_acquire)) {
 		return {};
 	}
 	uint64_t tex_handle = shared_output->output_texture_handle.load(std::memory_order_acquire);

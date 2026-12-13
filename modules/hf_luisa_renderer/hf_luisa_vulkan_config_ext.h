@@ -41,6 +41,7 @@ public:
 	struct SharedOutputState {
 		std::atomic<uint64_t> output_texture_handle{ 0u };
 		std::atomic<bool> output_initialized_for_godot{ false };
+		std::atomic<bool> output_write_pass_active{ false };
 	};
 
 private:
