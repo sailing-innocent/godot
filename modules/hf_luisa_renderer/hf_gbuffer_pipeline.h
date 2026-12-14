@@ -1,5 +1,8 @@
 #pragma once
 
+#include "hf_lighting_atmosphere.h"
+#include "hf_lookdev_types.h"
+#include "hf_post_process.h"
 #include "hf_scene_manager.h"
 #include "hf_sdf_ir.h"
 #include "hf_sparse_voxel_field.h"
@@ -7,6 +10,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace luisa::compute {
 class Device;
@@ -15,21 +19,16 @@ template <typename T>
 class Image;
 } // namespace luisa::compute
 
-// Render Spike 2 & 3 Unified G-Buffer & 4-Pass Strict-XIR Pipeline (HFGBufferPipeline).
+// Render Spike 2, 3 & 4 Unified G-Buffer & Multi-Pass Strict-XIR Pipeline (HFGBufferPipeline).
 //
-// Pass Architecture (Spike 2 Section II.3 + Spike 3 Section II.3):
-//   Pass 0 · DirtyBrickUpdate      (delegated to HFSparseVoxelField)
-//   Pass 0.5 · TileInstanceCull    (delegated to HFSceneManager -> 16x16 screen tile lists, timed in primary_prep_ms)
-//   Pass 1 · SparseVoxelVisibility (3-Cascade WorldBrickField + 16x16 Tiled Dynamic SDF/LocalBrick -> Unified G-Buffer)
-//   Pass 2 · BaseShadingAndShadow  (Multi-cascade + Tiled Dynamic Soft Shadow + 5-step Cone AO + 12-Mat Shading -> lit_hdr)
-//   Pass 3 · DebugOverlayAndPresent(Lit/Normals/BrickHeatmap/RaySteps/CascadeLOD/EnvChannels/CurvAO/Silhouette/EntityID/Sil64)
-//
-// Unified G-Buffer Contract (locked for Spikes 2..7):
-//   GBuf0 : Depth (R32F) + Entity/PartID (R32U)
-//   GBuf1 : Normal & Curvature (RGBA16F)
-//   GBuf2 : LocalPos & Steps (RGBA16F) + MatID/Porosity/Cascade/Palette (R32U)
-//   GBuf3A: EnvMoistureThermal (RGBA8_UNORM: wetness, thermal, snow_frost, dry_crack_scorch)
-//   GBuf3B: CoatingShelter     (RGBA8_UNORM: paint_cover, shell_integrity, shelter_factor, emissive_accent)
+// Pass Architecture (Spike 2..4 Contract):
+//   Pass 0   · DirtyBrickUpdate           (HFSparseVoxelField)
+//   Pass 0.5 · TileInstanceAndLightCull   (HFSceneManager 16x16 Instance Cull + HFLightingAtmosphere 16x16 Light Cull)
+//   Pass 1   · SparseVoxelVisibility      (3-Cascade WorldBrickField + Tiled Dynamic SDF/LocalBrick -> Unified 7-Target G-Buffer)
+//   Pass 2A  · HalfResShadowAndConeAO     (HFLightingAtmosphere W/2 x H/2 Soft Shadow + 2-Scale 5-Step Cone AO)
+//   Pass 2B  · DeferredMaterialAndLighting(HFLightingAtmosphere 3x3 Bilateral Upsample + 9-Mat PBR + Env Modifier + 64 Local Lights -> lit_hdr)
+//   Pass 2C  · TransparentAndAtmosphere   (HFLightingAtmosphere Qtr-Res God-Rays/Steam + Water/Glass Refraction + 24h Sky/Starsea/Fog/Rain/Snow -> lit_hdr_atmo)
+//   Pass 3   · PostProcessAndPresent      (HFPostProcess 5-Level Bloom + Tilt-Shift DoF + AgX Soft-Shoulder + Act Grading + Debug Views 0..12 -> output)
 //
 // Deliberately includes ZERO Godot headers.
 class HFGBufferPipeline {
@@ -48,8 +47,7 @@ public:
 	void release() noexcept;
 	bool is_ready() const noexcept;
 
-	// Dispatch all passes (Pass 0 -> TileCull -> Pass 1 -> Pass 2 -> Pass 3) into a single async CommandList,
-	// inserting Vulkan GPU Timestamp markers between every pass when p_markers is non-null.
+	// Dispatch all passes into a single async CommandList with Vulkan GPU Timestamp markers.
 	void dispatch_frame(
 			luisa::compute::Stream &p_stream,
 			HFSparseVoxelField &p_field,
@@ -62,24 +60,50 @@ public:
 			const HFS2MarkerHooks *p_markers = nullptr,
 			bool p_synchronize = false);
 
-	// 1-pixel G-Buffer readback for interactive mouse sculpting & picking (only call on click/drag).
+	// ---- Spike 4 Materials, Lights, Env Volumes, Atmosphere & Post Configuration ----
+	void set_material_desc(uint32_t p_mat_id, const hf::HFMaterialDescPod &p_desc);
+	void reset_materials();
+	void set_lights(const std::vector<hf::HFLightDescPod> &p_lights);
+	void set_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &p_volumes);
+	void set_global_env_state(const hf::HFGlobalEnvStatePod &p_env);
+	void set_atmosphere_preset(uint32_t p_preset_id, float p_blend_sec = 0.0f);
+	void set_atmosphere_params(const hf::HFAtmosphereParamsPod &p_atmo);
+	void set_post_params(const hf::HFPostParamsPod &p_params, bool p_override_preset = true);
+	void clear_post_override();
+	void set_lookdev_overrides(const hf::HFLookDevOverridePod &p_ld);
+
+	// ---- Diagnostics (Spike 2 Pick/Seam, Spike 3 Silhouette, Spike 4 Histogram/Surface Probe) ----
 	hf::HFPickResult pick_screen_uv(
 			luisa::compute::Stream &p_stream,
 			float p_u,
 			float p_v,
 			const hf::HFSpike2Params &p_params);
 
-	// Automated GPU G-Buffer seam continuity probe across Brick & Cascade 0->1 boundaries.
 	hf::HFSeamContinuityReport probe_seam_continuity(
 			luisa::compute::Stream &p_stream,
 			const hf::HFSpike2Params &p_params);
 
-	// Spike 3 ART-BENCH-02 GPU Silhouette Analyzer:
-	// Counts exact body/hat pixels from current gbuf0_entity and rasterizes normalized 64x64 mask.
 	hf::HFSilhouetteAnalysisResult analyze_silhouette_metrics(
 			luisa::compute::Stream &p_stream,
 			uint32_t p_body_entity_id,
 			uint32_t p_hat_entity_id);
+
+	hf::HFHistogramReportPod analyze_image_histogram(
+			luisa::compute::Stream &p_stream,
+			luisa::compute::Image<float> &p_output,
+			float p_u0,
+			float p_v0,
+			float p_u1,
+			float p_v1,
+			uint32_t p_target_entity_id = 0u);
+
+	hf::HFSurfaceSamplePod sample_surface_state(
+			luisa::compute::Stream &p_stream,
+			HFSceneManager &p_scene,
+			luisa::compute::Image<float> &p_output,
+			float p_u,
+			float p_v,
+			const hf::HFSpike2Params &p_params);
 
 	uint32_t get_vram_gbuffer_mb() const noexcept;
 	double get_compile_ms() const noexcept;

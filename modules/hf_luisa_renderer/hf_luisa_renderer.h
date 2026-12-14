@@ -4,6 +4,7 @@
 
 #include "hf_gbuffer_pipeline.h"
 #include "hf_gpu_profiler.h"
+#include "hf_lookdev_types.h"
 #include "hf_luisa_vulkan_config_ext.h"
 #include "hf_scene_manager.h"
 #include "hf_sdf_ir.h"
@@ -17,6 +18,7 @@
 #include <luisa/runtime/image.h>
 #include <luisa/runtime/stream.h>
 
+#include "core/math/rect2.h"
 #include "core/math/vector2.h"
 #include "core/math/vector3.h"
 #include "core/object/object.h"
@@ -83,6 +85,8 @@ class HFLuisaRenderer : public Object {
 	Dictionary seam_result_cache;
 	Dictionary stamp_result_cache;
 	Dictionary silhouette_result_cache;
+	Dictionary histogram_result_cache;
+	Dictionary surface_sample_cache;
 	hf::HFWorldStampPod pending_stamp_pod;
 
 	bool initialized = false;
@@ -118,6 +122,8 @@ private:
 	void _rt_probe_seam_continuity();
 	void _rt_stamp_blueprint_to_world();
 	void _rt_analyze_silhouette_metrics(int p_body_entity_id, int p_hat_entity_id);
+	void _rt_analyze_image_histogram(const Rect2 &p_roi_uv, int p_target_entity_id);
+	void _rt_sample_surface_state(float p_u, float p_v);
 
 public:
 	static HFLuisaRenderer *get_singleton() { return singleton; }
@@ -172,6 +178,21 @@ public:
 	Dictionary stamp_blueprint_to_world(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg = Vector3(), float p_scale = 1.0f, const String &p_combine_op = String("smin"), float p_smooth_k = 0.14f, int p_mat_override = -1, bool p_revert_only = false);
 	Dictionary analyze_silhouette_metrics(int p_body_entity_id = 0, int p_hat_entity_id = 0);
 	Dictionary get_scene_stats() const;
+
+	// Spike 4 Materials, Lights, Env Volumes, 6-Preset Atmosphere, Post-Process & Look-Dev Diagnostics API
+	void set_material_desc(int p_mat_id, const Dictionary &p_desc);
+	void reset_materials();
+	void set_lights(const Array &p_lights);
+	void set_env_volumes(const Array &p_volumes);
+	void set_global_env_state(const Dictionary &p_env_dict);
+	void set_atmosphere_preset(const String &p_preset_name, float p_blend_sec = 0.0f);
+	void set_atmosphere_params(const Dictionary &p_atmo_dict);
+	void set_post_params(const Dictionary &p_post_dict);
+	void clear_post_override();
+	void set_lookdev_overrides(const Dictionary &p_ld_dict);
+	bool capture_screenshot_png(const String &p_path);
+	Dictionary analyze_image_histogram(const Rect2 &p_roi_uv = Rect2(0.0f, 0.0f, 1.0f, 1.0f), int p_target_entity_id = 0);
+	Dictionary sample_surface_state(const Vector2 &p_screen_uv);
 
 	// GPU Timestamp Profiler & Benchmark API
 	void reset_profiler();

@@ -121,7 +121,12 @@ struct HFGBufferPipeline::Impl {
 	Image<uint> gbuf2_mat_id;           // INT1   (R32U)       : mat_id | porosity | cascade | palette | flags
 	Image<float> gbuf3a_env_moist;      // BYTE4  (RGBA8_UNORM): wetness, thermal, snow_frost, dry_crack_scorch
 	Image<float> gbuf3b_coat_shelter;   // BYTE4  (RGBA8_UNORM): paint_cover, shell_integrity, shelter_factor, emissive_accent
-	Image<float> lit_hdr;               // HALF4  (RGBA16F)    : Pass 2 linear HDR lighting + AO in alpha
+	Image<float> lit_hdr;               // HALF4  (RGBA16F)    : Pass 2B opaque PBR HDR lighting + AO in alpha
+	Image<float> lit_hdr_atmo;          // HALF4  (RGBA16F)    : Pass 2C transparent glass/water + atmosphere HDR
+
+	// Spike 4 Modular Lighting/Atmosphere & Post-Process Sub-Pipelines
+	HFLightingAtmosphere lighting_atmo;
+	HFPostProcess post_process;
 
 	Buffer<uint> pick_out_buf;          // 16 uints for 1-pixel screen pick
 	Buffer<uint> seam_stats_buf;        // 64 uints for G-Buffer continuity probe
@@ -143,21 +148,6 @@ struct HFGBufferPipeline::Impl {
 			HFSpike2Uniforms>>
 			sh_visibility;
 
-	// Pass 2 · BaseShadingAndShadow (Multi-Cascade + Tiled Dynamic Soft Shadow + 5-Step Cone AO + 12-Mat Shading -> lit_hdr)
-	std::optional<Shader2D<
-			Volume<float>, Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>,
-			Buffer<HFGpuSdfOp>, Buffer<HFGpuBlueprintDesc>, Buffer<HFGpuDynamicInstance>,
-			Buffer<uint>, Buffer<uint>, Volume<float>, Volume<float>,
-			Image<float>, Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>,
-			Image<float>, HFSpike2Uniforms>>
-			sh_base_shading;
-
-	// Pass 3 · DebugOverlayAndPresent (Lit/Normals/BrickHeatmap/RaySteps/CascadeLOD/EnvChannels/CurvAO/Silhouette/EntityID/Sil64)
-	std::optional<Shader2D<
-			Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>,
-			Image<float>, HFSpike2Uniforms>>
-			sh_debug_present;
-
 	// Diagnostic helpers: 1-pixel pick, G-Buffer seam continuity probe, and ART-BENCH-02 GPU silhouette analyzer
 	std::optional<Shader1D<
 			Image<float>, Image<uint>, Image<float>, Image<uint>, Buffer<uint>,
@@ -176,9 +166,10 @@ struct HFGBufferPipeline::Impl {
 
 	uint32_t vram_gbuffer_mb() const noexcept {
 		const uint64_t px = uint64_t(screen_w) * uint64_t(screen_h);
-		// gbuf0(4+4) + gbuf1(8) + gbuf2(8+4) + gbuf3a(4) + gbuf3b(4) + lit_hdr(8) = 44 B/px
-		const uint64_t bytes = px * 44ull;
-		return static_cast<uint32_t>((bytes + (1024ull * 1024ull - 1ull)) / (1024ull * 1024ull));
+		// gbuf0(4+4) + gbuf1(8) + gbuf2(8+4) + gbuf3a(4) + gbuf3b(4) + lit_hdr(8) + lit_hdr_atmo(8) = 52 B/px
+		const uint64_t bytes = px * 52ull;
+		const uint32_t gb_mb = static_cast<uint32_t>((bytes + (1024ull * 1024ull - 1ull)) / (1024ull * 1024ull));
+		return gb_mb + lighting_atmo.get_vram_mb() + post_process.get_vram_mb();
 	}
 };
 
@@ -231,12 +222,6 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 
 	Callable cascade_top_offset = [](UInt c) noexcept {
 		return ite(c == 0u, kC0TopOffset, ite(c == 1u, kC1TopOffset, kC2TopOffset));
-	};
-
-	Callable hash33 = [](Float3 p) noexcept {
-		Float3 q = fract(p * make_float3(0.1031f, 0.1030f, 0.0973f));
-		q += dot(q, q.yxz() + 33.33f);
-		return fract((q.xxy() + q.yxx()) * q.zyx());
 	};
 
 	// Exact trilinear SDF sample inside a known allocated brick slot (uses 1-voxel halo border!).
@@ -713,7 +698,8 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 
 			Bool is_dense = (mat_id == uint(HF_AMAT_PORCELAIN)) | (mat_id == uint(HF_AMAT_IRON_BRASS)) |
 					(mat_id == uint(HF_AMAT_GLOSS_LACQUER)) | (mat_id == uint(HF_AMAT_BOTANICAL_GLAZE)) |
-					(mat_id == uint(HF_AMAT_PRIMER_WHITE)) | (mat_id == uint(HF_AMAT_EMISSIVE_LAMP));
+					(mat_id == uint(HF_AMAT_PRIMER_WHITE)) | (mat_id == uint(HF_AMAT_EMISSIVE_LAMP)) |
+					(mat_id == uint(HF_AMAT_GLASS_CONDUIT)) | (mat_id == uint(HF_AMAT_TAR_BLACK));
 			UInt porous = ite(is_dense, 0u, 1u);
 			UInt flags = 8u; // bit 3 = dynamic entity (tells Pass 2 local_pos is object-local!)
 			UInt packed_mat = (mat_id & 0xFFu) | ((porous & 0xFFu) << 8u) | (0u << 16u) | (0u << 20u) | ((flags & 0xFu) << 28u);
@@ -724,7 +710,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			out_normal_curv.write(px, make_float4(nor_w, curv));
 			out_local_pos.write(px, make_float4(best_local_p, steps_norm));
 			out_mat_id.write(px, make_uint4(packed_mat, 0u, 0u, 0u));
-			out_gbuf3a.write(px, make_float4(0.06f, 0.50f, 0.0f, 0.0f));
+			out_gbuf3a.write(px, make_float4(0.0f, 0.50f, 0.0f, 0.0f));
 			out_gbuf3b.write(px, make_float4(0.0f, 1.0f, 0.0f, emissive_acc));
 		}
 		$elif (hit) {
@@ -777,572 +763,6 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			out_mat_id.write(px, make_uint4(0u, 0u, 0u, 0u));
 			out_gbuf3a.write(px, make_float4(0.0f, 0.5f, 0.0f, 0.0f));
 			out_gbuf3b.write(px, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
-		};
-	};
-
-	// ========================================================================
-	// Pass 2 · BaseShadingAndShadow (Multi-Cascade Soft Shadow + 5-Step Cone AO)
-	// ========================================================================
-
-	Callable sparse_soft_shadow_3c = [&](Float3 ro, Float3 rd, UInt start_c,
-											 VolumeFloat sdf_tex, BufferUInt ind_grid,
-											 BufferUInt top_lo, BufferUInt top_hi, BufferUInt top_dist,
-											 Var<HFSpike2Uniforms> u) noexcept {
-		Float res = def(1.0f);
-		Float vs0 = cascade_origin_vs(start_c, u).w;
-		Float t = def(vs0 * 2.4f);
-		Float max_t = 68.0f;
-
-		$for (step, 24u) {
-			Float3 pos = ro + rd * t;
-			// Automatically promote shadow ray to coarser cascade at distance for huge 160m shadow speed!
-			UInt c = def(start_c);
-			$if (t > 14.0f) {
-				c = max(c, 2u);
-			}
-			$elif (t > 3.5f) {
-				c = max(c, 1u);
-			};
-
-			Float4 ovs = cascade_origin_vs(c, u);
-			Float vs = ovs.w;
-			Float bw = vs * float(kBrickDim);
-			UInt3 gdims = cascade_grid_dims(c);
-			Int3 b = make_int3(floor((pos - ovs.xyz()) / bw));
-			Bool in_b = (b.x >= 0) & (b.y >= 0) & (b.z >= 0) &
-					(b.x < cast<int>(gdims.x)) & (b.y < cast<int>(gdims.y)) & (b.z < cast<int>(gdims.z));
-			// If outside C0/C1, fall back to C2!
-			$if (!in_b & c < 2u) {
-				c = 2u;
-				ovs = u.c2_origin_vs;
-				vs = ovs.w;
-				bw = vs * float(kBrickDim);
-				gdims = make_uint3(kC2BX, kC2BY, kC2BZ);
-				b = make_int3(floor((pos - ovs.xyz()) / bw));
-				in_b = (b.x >= 0) & (b.y >= 0) & (b.z >= 0) &
-						(b.x < int(kC2BX)) & (b.y < int(kC2BY)) & (b.z < int(kC2BZ));
-			};
-			$if (!in_b) {
-				$break;
-			};
-
-			UInt3 ub = make_uint3(b);
-			UInt3 m = ub >> 2u;
-			UInt3 tdims = cascade_top_dims(c);
-			UInt m_idx = cascade_top_offset(c) + m.x + m.z * tdims.x + m.y * (tdims.x * tdims.z);
-			UInt lo = top_lo.read(m_idx);
-			UInt hi = top_hi.read(m_idx);
-
-			$if ((lo | hi) == 0u) {
-				UInt cdist = max(top_dist.read(m_idx), 1u);
-				t += bw * (1.25f + cast<float>(cdist - 1u) * 2.2f);
-			}
-			$else {
-				UInt3 sub = ub & 3u;
-				UInt bit = sub.x + (sub.y << 2u) + (sub.z << 4u);
-				UInt occ = ite(bit < 32u, (lo >> bit) & 1u, (hi >> (bit - 32u)) & 1u);
-				$if (occ == 0u) {
-					t += bw * 0.65f;
-				}
-				$else {
-					UInt b_idx = cascade_brick_offset(c) + ub.x + ub.z * gdims.x + ub.y * (gdims.x * gdims.z);
-					UInt ind = ind_grid.read(b_idx);
-					$if ((ind & kIndAllocatedBit) != 0u) {
-						Float h = sample_slot_sdf(pos, c, ub, ind & kIndSlotMask, sdf_tex, u);
-						res = min(res, 7.0f * h / max(t, 1e-3f));
-						t += clamp(h, vs * 1.1f, bw * 0.9f);
-					}
-					$elif ((ind & kIndEmptyInside) != 0u) {
-						res = 0.0f;
-						$break;
-					}
-					$else {
-						t += bw * 0.55f;
-					};
-				};
-			};
-			$if (res < 0.02f | t > max_t) {
-				$break;
-			};
-		};
-		return clamp(res, 0.0f, 1.0f);
-	};
-
-	Callable sparse_cone_ao_3c = [&](Float3 pos, Float3 nor, UInt hit_c,
-										 VolumeFloat sdf_tex, BufferUInt ind_grid,
-										 Var<HFSpike2Uniforms> u) noexcept {
-		// World-space consistent 5-step multi-cascade Cone AO (eliminates C0/C1 brightness steps & brick contours!):
-		// Each world radius h picks the finest cascade whose unclamped narrow band (>= 4.5*vs) safely covers h.
-		Float occ = def(0.0f);
-		Float sca = def(1.0f);
-		$for (i, 5u) {
-			Float h = ite(i == 0u, 0.10f, ite(i == 1u, 0.24f, ite(i == 2u, 0.48f, ite(i == 3u, 0.95f, 1.85f))));
-			UInt req_c = ite(h <= 0.13f, 0u, ite(h <= 0.52f, 1u, 2u));
-			UInt sample_c = max(hit_c, req_c);
-			Float2 sd = sample_world_sdf_3c(pos + nor * h, sample_c, sdf_tex, ind_grid, u);
-			Float d = ite(sd.y > 0.5f, sd.x, ite(sd.y < -0.5f, -h, h));
-			occ += max(h * 0.94f - d, 0.0f) * sca / max(h, 1e-4f);
-			sca *= 0.62f;
-		};
-		return clamp(1.0f - 0.62f * occ, 0.16f, 1.0f);
-	};
-
-	Callable eval_ir_sha = dsl_ir::make_eval_sdf_ir_callable();
-	Callable sample_lbrick_sha = dsl_ir::make_sample_local_brick_callable();
-
-	Kernel2D k_base_shading_shadow = [&](VolumeFloat sdf_tex,
-											 BufferUInt ind_grid,
-											 BufferUInt top_lo,
-											 BufferUInt top_hi,
-											 BufferUInt top_dist,
-											 BufferVar<HFGpuSdfOp> scene_ops,
-											 BufferVar<HFGpuBlueprintDesc> scene_bps,
-											 BufferVar<HFGpuDynamicInstance> scene_insts,
-											 BufferUInt tile_counts,
-											 BufferUInt tile_lists,
-											 VolumeFloat local_brick_sdf,
-											 VolumeFloat local_brick_mat,
-											 ImageFloat in_depth,
-											 ImageFloat in_normal_curv,
-											 ImageFloat in_local_pos,
-											 ImageUInt in_mat_id,
-											 ImageFloat in_gbuf3a,
-											 ImageFloat in_gbuf3b,
-											 ImageFloat out_lit_hdr,
-											 Var<HFSpike2Uniforms> u) noexcept {
-		set_block_size(16u, 16u, 1u);
-		UInt2 px = dispatch_id().xy();
-		UInt2 res = dispatch_size().xy();
-		Float2 f_res = make_float2(res);
-		Float2 uv = (make_float2(px) + 0.5f) / f_res;
-		Float2 ndc = make_float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-		ndc.x *= u.cam_right_aspect.w;
-
-		Float3 ro = u.cam_ro_focal.xyz();
-		Float3 rd = normalize(ndc.x * u.cam_right_aspect.xyz() + ndc.y * u.cam_up_tmax.xyz() + u.cam_ro_focal.w * u.cam_fwd_time.xyz());
-
-		Float t_hit = in_depth.read(px).x;
-		UInt scene_var = u.view_screen.w;
-		Float sky_t = clamp(uv.y, 0.0f, 1.0f);
-		Float3 bg = def(make_float3(0.0f));
-		$if (scene_var == 1u) {
-			// ART-BENCH-02 clean warm kiln-atelier studio backdrop
-			bg = lerp(make_float3(0.46f, 0.45f, 0.43f), make_float3(0.28f, 0.27f, 0.26f), sky_t);
-		}
-		$else {
-			// Act-1 dusk wasteland sky gradient
-			Float3 sky_top = make_float3(0.11f, 0.14f, 0.21f);
-			Float3 sky_mid = make_float3(0.32f, 0.24f, 0.19f);
-			Float3 sky_bot = make_float3(0.15f, 0.13f, 0.12f);
-			bg = lerp(lerp(sky_top, sky_mid, smoothstep(0.0f, 0.55f, sky_t)), sky_bot, smoothstep(0.55f, 1.0f, sky_t));
-		};
-
-		$if (t_hit <= 0.0f) {
-			out_lit_hdr.write(px, make_float4(bg, 1.0f));
-			$return();
-		};
-
-		Float3 pos = ro + rd * t_hit;
-		Float4 nc = in_normal_curv.read(px);
-		Float3 nor = normalize(nc.xyz());
-		Float curv = nc.w;
-		Float3 local_p = in_local_pos.read(px).xyz();
-
-		UInt packed_mat = in_mat_id.read(px).x;
-		UInt mat_id = packed_mat & 0xFFu;
-		UInt porous = (packed_mat >> 8u) & 0xFFu;
-		UInt hit_c = (packed_mat >> 16u) & 0xFu;
-		UInt palette_idx = (packed_mat >> 20u) & 0xFFu;
-		UInt mat_flags = (packed_mat >> 28u) & 0xFu;
-		Bool is_dyn = (mat_flags & 8u) != 0u;
-
-		Float4 env_a = in_gbuf3a.read(px); // wetness, thermal, snow_frost, dry_crack_scorch
-		Float4 env_b = in_gbuf3b.read(px); // paint_cover, shell_integrity, shelter, emissive_acc
-		Float wetness = env_a.x;
-		Float thermal = env_a.y;
-		Float snow_frost = env_a.z;
-		Float dry_scorch = env_a.w;
-		Float paint_cover = env_b.x;
-		Float emissive_acc = env_b.w;
-
-		// Unified 12-Material Archetype Palette (Spike 2 World + Spike 3 Pure-Code DSL Assets)
-		Float3 base_col = def(make_float3(0.34f, 0.27f, 0.22f)); // 0: Wasteland earth
-		Float rough = def(0.86f);
-		Float spec_str = def(0.08f);
-		$if (mat_id == uint(HF_AMAT_LIVE_CLAY)) {
-			base_col = make_float3(0.56f, 0.37f, 0.25f);
-			rough = 0.78f;
-		}
-		$elif (mat_id == uint(HF_AMAT_PORCELAIN)) {
-			base_col = make_float3(0.79f, 0.80f, 0.78f);
-			rough = 0.24f;
-			spec_str = 0.48f;
-		}
-		$elif (mat_id == uint(HF_AMAT_KILN_BRICK)) {
-			base_col = make_float3(0.46f, 0.21f, 0.16f);
-			rough = 0.84f;
-		}
-		$elif (mat_id == uint(HF_AMAT_IRON_BRASS)) {
-			base_col = ite(is_dyn, make_float3(0.50f, 0.39f, 0.22f), make_float3(0.24f, 0.22f, 0.23f));
-			rough = ite(is_dyn, 0.34f, 0.42f);
-			spec_str = 0.58f;
-		}
-		$elif (mat_id == uint(HF_AMAT_FACTORY_STONE)) {
-			base_col = make_float3(0.26f, 0.24f, 0.25f);
-			rough = 0.88f;
-		}
-		$elif (mat_id == uint(HF_AMAT_KINTSUGI_CLAY)) {
-			// Hearth God kintsugi: aged terracotta clay with subtle procedural gold lacquer crack seams!
-			Float seam = abs(sin(local_p.x * 13.5f + sin(local_p.y * 8.2f + local_p.z * 7.4f) * 1.9f));
-			Float gold_mask = 1.0f - smoothstep(0.03f, 0.11f, seam);
-			base_col = lerp(make_float3(0.44f, 0.30f, 0.22f), make_float3(0.92f, 0.70f, 0.22f), gold_mask);
-			rough = lerp(0.80f, 0.22f, gold_mask);
-			spec_str = lerp(0.10f, 0.72f, gold_mask);
-		}
-		$elif (mat_id == uint(HF_AMAT_GLOSS_LACQUER)) {
-			base_col = make_float3(0.68f, 0.15f, 0.13f);
-			rough = 0.18f;
-			spec_str = 0.62f;
-		}
-		$elif (mat_id == uint(HF_AMAT_BOTANICAL_GLAZE)) {
-			base_col = make_float3(0.27f, 0.49f, 0.28f);
-			rough = 0.34f;
-			spec_str = 0.34f;
-		}
-		$elif (mat_id == uint(HF_AMAT_PRIMER_WHITE)) {
-			base_col = make_float3(0.91f, 0.90f, 0.87f);
-			rough = 0.40f;
-			spec_str = 0.26f;
-		}
-		$elif (mat_id == uint(HF_AMAT_WOOD_STRAW)) {
-			Float grain = 0.92f + 0.08f * sin(local_p.x * 24.0f + local_p.z * 16.0f);
-			base_col = make_float3(0.62f, 0.47f, 0.27f) * grain;
-			rough = 0.82f;
-			spec_str = 0.10f;
-		}
-		$elif (mat_id == uint(HF_AMAT_EMISSIVE_LAMP)) {
-			base_col = make_float3(0.96f, 0.78f, 0.36f);
-			rough = 0.25f;
-			spec_str = 0.45f;
-			emissive_acc = max(emissive_acc, 0.92f);
-		};
-
-		// Curvature subtle ridge wear
-		base_col *= (0.90f + 0.20f * curv);
-
-		// Lightweight physical preview of AttrA/AttrB env channels right inside Lit mode
-		Float pore_f = ite(porous != 0u, 1.0f, 0.0f);
-		base_col = lerp(base_col, base_col * 0.45f, wetness * pore_f);
-		rough = lerp(rough, 0.16f, wetness * 0.85f);
-		spec_str = lerp(spec_str, 0.65f, wetness);
-
-		// Heat scorch & ember glow
-		Float scorch_m = smoothstep(0.62f, 0.96f, thermal);
-		base_col = lerp(base_col, make_float3(0.09f, 0.07f, 0.06f), scorch_m * 0.75f);
-		base_col = lerp(base_col, make_float3(0.68f, 0.60f, 0.50f), dry_scorch * (1.0f - scorch_m) * smoothstep(0.45f, 0.85f, curv) * 0.35f);
-
-		// Snow / frost on upward faces & cold thermal
-		Float snow_m = clamp(snow_frost * smoothstep(0.20f, 0.68f, nor.y + 0.35f * snow_frost), 0.0f, 1.0f);
-		base_col = lerp(base_col, make_float3(0.84f, 0.89f, 0.94f), snow_m * 0.88f);
-		rough = lerp(rough, 0.55f, snow_m * 0.6f);
-
-		// Paint cover (palette 0 = pure white primer; 1=crimson, 2=gold, 3=cobalt)
-		Float3 paint_col = ite(palette_idx == 0u, make_float3(0.92f, 0.92f, 0.90f),
-				ite(palette_idx == 1u, make_float3(0.75f, 0.10f, 0.10f),
-						ite(palette_idx == 2u, make_float3(0.86f, 0.60f, 0.12f), make_float3(0.10f, 0.28f, 0.76f))));
-		base_col = lerp(base_col, paint_col, paint_cover);
-		rough = lerp(rough, 0.32f, paint_cover);
-		spec_str = lerp(spec_str, 0.35f, paint_cover);
-
-		// Multi-Cascade Sparse Soft Shadow + Lightweight O(1) Tiled Dynamic Instance Shadow + 5-Step Cone AO
-		Float3 lig_dir = normalize(make_float3(0.55f, 0.62f, 0.56f));
-		Float vs_hit = cascade_origin_vs(hit_c, u).w;
-		Float sha = def(sparse_soft_shadow_3c(pos + nor * (vs_hit * 1.5f), lig_dir, hit_c, sdf_tex, ind_grid, top_lo, top_hi, top_dist, u));
-
-		UInt dyn_total_cnt = u.mark_offsets_cnt.z;
-		$if (dyn_total_cnt > 0u & sha > 0.05f) {
-			UInt tile_x = max(u.mark_offsets_cnt.x, 1u);
-			UInt tile_y = max(u.mark_offsets_cnt.y, 1u);
-			UInt tx0 = min(px.x >> 4u, tile_x - 1u);
-			UInt ty0 = min(px.y >> 4u, tile_y - 1u);
-
-			Float3 s_ro = pos + nor * 0.032f;
-			Float3 s_inv_rd = 1.0f / make_float3(
-					ite(abs(lig_dir.x) < 1e-6f, 1e-6f, lig_dir.x),
-					ite(abs(lig_dir.y) < 1e-6f, 1e-6f, lig_dir.y),
-					ite(abs(lig_dir.z) < 1e-6f, 1e-6f, lig_dir.z));
-
-			auto project_sun_tile = [&](Float dist_m) {
-				Float3 sun_probe = pos + lig_dir * dist_m;
-				Float3 rel_sp = sun_probe - ro;
-				Float sp_z = max(dot(rel_sp, u.cam_fwd_time.xyz()), 0.25f);
-				Float sp_ndc_x = (dot(rel_sp, u.cam_right_aspect.xyz()) * u.cam_ro_focal.w) / (sp_z * max(u.cam_right_aspect.w, 1e-4f));
-				Float sp_ndc_y = (dot(rel_sp, u.cam_up_tmax.xyz()) * u.cam_ro_focal.w) / sp_z;
-				Int txp = clamp(cast<int>(floor((sp_ndc_x * 0.5f + 0.5f) * f_res.x * (1.0f / float(kTileSize)))), 0, cast<int>(tile_x) - 1);
-				Int typ = clamp(cast<int>(floor((0.5f - sp_ndc_y * 0.5f) * f_res.y * (1.0f / float(kTileSize)))), 0, cast<int>(tile_y) - 1);
-				return cast<uint>(typ) * tile_x + cast<uint>(txp);
-			};
-
-			auto trace_tile_shadow = [&](UInt t_idx) {
-				UInt t_cnt = min(tile_counts.read(t_idx), 10u);
-				$for (li, t_cnt) {
-					$if (sha <= 0.06f) {
-						$break;
-					};
-					UInt idx = tile_lists.read(t_idx * kMaxInstancesPerTile + li);
-					Var<HFGpuDynamicInstance> inst = scene_insts.read(idx);
-					Float2 w_iv = ray_aabb(s_ro, s_inv_rd, inst.world_aabb_min.xyz(), inst.world_aabb_max.xyz());
-					Float wt0 = max(w_iv.x, 0.015f);
-					Float wt1 = min(w_iv.y, 10.0f);
-					$if (wt0 < wt1) {
-						Var<HFGpuBlueprintDesc> bp = scene_bps.read(inst.ids_meta.y);
-						Float3 l_ro = make_float3(
-								dot(inst.inv_row0.xyz(), s_ro) + inst.inv_row0.w,
-								dot(inst.inv_row1.xyz(), s_ro) + inst.inv_row1.w,
-								dot(inst.inv_row2.xyz(), s_ro) + inst.inv_row2.w);
-						Float3 l_rd = make_float3(
-								dot(inst.inv_row0.xyz(), lig_dir),
-								dot(inst.inv_row1.xyz(), lig_dir),
-								dot(inst.inv_row2.xyz(), lig_dir));
-						UInt brick_slot = bp.brick_meta.x;
-						UInt op_off = as<uint>(bp.bmin_op_off.w);
-						UInt op_cnt = as<uint>(bp.bmax_op_cnt.w);
-						Float3 bp_min = bp.bmin_op_off.xyz();
-						Float3 bp_max = bp.bmax_op_cnt.xyz();
-						Float scale_u = inst.fwd_row0.w;
-
-						Float t_s = def(wt0);
-						$for (ss, 12u) {
-							Float3 lp = l_ro + l_rd * t_s;
-							Float2 ir = def(make_float2(1e4f, 0.0f));
-							$if (brick_slot != 0xFFFFFFFFu) {
-								ir = sample_lbrick_sha(lp, bp_min, bp_max, brick_slot, local_brick_sdf, local_brick_mat);
-							}
-							$else {
-								ir = eval_ir_sha(lp, scene_ops, op_off, op_cnt);
-							};
-							Float dw = ir.x * scale_u;
-							sha = min(sha, clamp(6.5f * dw / max(t_s, 0.06f), 0.0f, 1.0f));
-							t_s += max(dw * 0.90f, 0.025f);
-							$if (sha <= 0.06f | t_s > wt1) {
-								$break;
-							};
-						};
-					};
-				};
-			};
-
-			// Walk up to 5 deduplicated tiles along projected sun ray (covers ~4.5m cast shadows cleanly!)
-			UInt t0 = ty0 * tile_x + tx0;
-			UInt t1 = project_sun_tile(0.60f);
-			UInt t2 = project_sun_tile(1.35f);
-			UInt t3 = project_sun_tile(2.35f);
-			UInt t4 = project_sun_tile(3.60f);
-
-			trace_tile_shadow(t0);
-			$if (t1 != t0 & sha > 0.06f) {
-				trace_tile_shadow(t1);
-			};
-			$if (t2 != t0 & t2 != t1 & sha > 0.06f) {
-				trace_tile_shadow(t2);
-			};
-			$if (t3 != t0 & t3 != t1 & t3 != t2 & sha > 0.06f) {
-				trace_tile_shadow(t3);
-			};
-			$if (t4 != t0 & t4 != t1 & t4 != t2 & t4 != t3 & sha > 0.06f) {
-				trace_tile_shadow(t4);
-			};
-		};
-
-		Float ao = sparse_cone_ao_3c(pos, nor, hit_c, sdf_tex, ind_grid, u);
-
-		Float3 v_dir = -rd;
-		Float3 h_vec = normalize(lig_dir + v_dir);
-		Float ndotl = clamp(dot(nor, lig_dir), 0.0f, 1.0f);
-		Float ndoth = clamp(dot(nor, h_vec), 0.0f, 1.0f);
-		Float spec_exp = lerp(12.0f, 128.0f, pow(1.0f - rough, 1.6f));
-		Float spec = spec_str * pow(ndoth, spec_exp) * ((spec_exp + 2.0f) * 0.04f) * ndotl;
-
-		Float3 key_col = ite(scene_var == 1u, make_float3(2.35f, 2.22f, 2.05f), make_float3(2.45f, 2.00f, 1.55f));
-		Float3 sky_col = ite(scene_var == 1u, make_float3(0.55f, 0.58f, 0.64f), make_float3(0.32f, 0.42f, 0.58f));
-		Float3 bou_col = ite(scene_var == 1u, make_float3(0.36f, 0.32f, 0.28f), make_float3(0.28f, 0.20f, 0.14f));
-		Float sky_w = clamp(0.5f + 0.5f * nor.y, 0.0f, 1.0f);
-		Float bou_w = clamp(0.5f - 0.5f * nor.y, 0.0f, 1.0f);
-
-		Float3 direct = (base_col * (ndotl / kPi) + make_float3(spec)) * key_col * sha;
-		Float3 indirect = base_col * (sky_w * sky_col + bou_w * bou_col) * ao;
-		Float3 emissive = ite(mat_id == uint(HF_AMAT_EMISSIVE_LAMP), make_float3(2.10f, 1.45f, 0.45f), make_float3(1.65f, 0.38f, 0.06f)) * (emissive_acc * 0.90f);
-		Float3 col = direct + indirect + emissive;
-
-		// Subtle 160m aerial perspective in Wasteland / Act 1 modes (disabled in clean Mode A studio!)
-		$if (scene_var != 1u) {
-			Float fog = 1.0f - exp(-0.000048f * t_hit * t_hit);
-			col = lerp(col, bg * 1.12f, clamp(fog, 0.0f, 0.72f));
-		};
-
-		out_lit_hdr.write(px, make_float4(col, ao));
-	};
-
-	// ========================================================================
-	// Pass 3 · DebugOverlayAndPresent (AgX Linear->sRGB + 7 Debug Views)
-	// ========================================================================
-
-	Callable agx_tonemap = [](Float3 col) noexcept {
-		Float3 c = max(col, make_float3(0.0f));
-		Float3 v = make_float3(
-				0.84247906f * c.x + 0.07843360f * c.y + 0.07922375f * c.z,
-				0.04232824f * c.x + 0.87846864f * c.y + 0.07916613f * c.z,
-				0.04237565f * c.x + 0.07843360f * c.y + 0.87914297f * c.z);
-		v = clamp(log2(max(v, make_float3(1e-6f))), -12.47393f, 4.026069f);
-		v = (v + 12.47393f) / (4.026069f + 12.47393f);
-		Float3 x2 = v * v;
-		Float3 x4 = x2 * x2;
-		v = 15.5f * x4 * x2 - 40.14f * x4 * v + 31.96f * x4 - 6.868f * x2 * v + 0.4298f * x2 + 0.1191f * v - 0.00232f;
-		Float3 out = make_float3(
-				1.19687900f * v.x - 0.09802088f * v.y - 0.09902975f * v.z,
-				-0.05289685f * v.x + 1.15190313f * v.y - 0.09896118f * v.z,
-				-0.05297163f * v.x - 0.09804345f * v.y + 1.15107367f * v.z);
-		out = clamp(out, 0.0f, 1.0f);
-		Float luma = dot(out, make_float3(0.2126f, 0.7152f, 0.0722f));
-		out = pow(out, make_float3(1.16f));
-		out = lerp(make_float3(luma), out, 1.15f);
-		return clamp(out, 0.0f, 1.0f);
-	};
-
-	Kernel2D k_debug_overlay_present = [&](ImageFloat in_lit_hdr,
-											   ImageFloat in_depth,
-											   ImageUInt in_entity,
-											   ImageFloat in_normal_curv,
-											   ImageFloat in_local_pos,
-											   ImageUInt in_mat_id,
-											   ImageFloat in_gbuf3a,
-											   ImageFloat in_gbuf3b,
-											   ImageFloat out_img,
-											   Var<HFSpike2Uniforms> u) noexcept {
-		set_block_size(16u, 16u, 1u);
-		UInt2 px = dispatch_id().xy();
-		UInt2 res = dispatch_size().xy();
-		UInt debug_view = u.view_screen.x;
-
-		Float4 lit_ao = in_lit_hdr.read(px);
-		Float t_hit = in_depth.read(px).x;
-		UInt ent_raw = in_entity.read(px).x;
-		UInt ent_id = ent_raw & 0xFFFFFu;
-		UInt part_id = (ent_raw >> 20u) & 0xFFFu;
-		Float4 lp_steps = in_local_pos.read(px);
-
-		$if (debug_view == uint(HF_S2_DEBUG_LIT)) {
-			Float3 rgb = agx_tonemap(lit_ao.xyz() * 1.12f);
-			out_img.write(px, make_float4(rgb, 1.0f));
-			$return();
-		};
-
-		$if (debug_view == uint(HF_S2_DEBUG_SILHOUETTE)) {
-			// ART-BENCH-02 Pure Black Silhouette Inspection: actors/hats = #030303, backdrop/floor = #ECECE9
-			Float3 sil_col = ite(ent_id > 0u, make_float3(0.015f, 0.015f, 0.015f), make_float3(0.925f, 0.925f, 0.910f));
-			out_img.write(px, make_float4(sil_col, 1.0f));
-			$return();
-		};
-
-		$if (debug_view == uint(HF_S2_DEBUG_SILHOUETTE_64)) {
-			// ART-BENCH-02 Live 64x64 Quantized Thumbnail Silhouette Preview
-			UInt cell = max(res.y / 64u, 1u);
-			UInt2 spx = min((px / cell) * cell + (cell >> 1u), res - 1u);
-			UInt sent = in_entity.read(spx).x & 0xFFFFFu;
-			Bool on_grid = ((px.x % cell) == 0u) | ((px.y % cell) == 0u);
-			Float3 bg64 = ite(on_grid, make_float3(0.84f, 0.84f, 0.82f), make_float3(0.93f, 0.93f, 0.91f));
-			Float3 col64 = ite(sent > 0u, make_float3(0.02f, 0.02f, 0.02f), bg64);
-			out_img.write(px, make_float4(col64, 1.0f));
-			$return();
-		};
-
-		$if (debug_view == uint(HF_S2_DEBUG_RAY_STEPS)) {
-			Float h = clamp(lp_steps.w, 0.0f, 1.0f);
-			Float3 c0 = make_float3(0.08f, 0.14f, 0.42f);
-			Float3 c1 = make_float3(0.10f, 0.76f, 0.56f);
-			Float3 c2 = make_float3(0.98f, 0.78f, 0.14f);
-			Float3 c3 = make_float3(0.94f, 0.14f, 0.12f);
-			Float3 col = ite(h < 0.33f, lerp(c0, c1, h * 3.0f),
-					ite(h < 0.66f, lerp(c1, c2, (h - 0.33f) * 3.0f), lerp(c2, c3, (h - 0.66f) * 3.0f)));
-			out_img.write(px, make_float4(col, 1.0f));
-			$return();
-		};
-
-		$if (t_hit <= 0.0f) {
-			Float3 bg = agx_tonemap(lit_ao.xyz() * 0.75f);
-			out_img.write(px, make_float4(bg, 1.0f));
-			$return();
-		};
-
-		Float4 nc = in_normal_curv.read(px);
-		Float3 nor = normalize(nc.xyz());
-		Float curv = nc.w;
-		Float3 pos = lp_steps.xyz();
-		UInt packed_mat = in_mat_id.read(px).x;
-		UInt hit_c = (packed_mat >> 16u) & 0xFu;
-		Float lambert = 0.35f + 0.65f * clamp(dot(nor, normalize(make_float3(0.55f, 0.62f, 0.56f))), 0.0f, 1.0f);
-
-		$if (debug_view == uint(HF_S2_DEBUG_ENTITY_ID)) {
-			$if (ent_id == 0u) {
-				out_img.write(px, make_float4(make_float3(0.24f, 0.25f, 0.27f) * lambert, 1.0f));
-			}
-			$else {
-				Float3 ec = hash33(make_float3(cast<float>(ent_id) * 1.37f, cast<float>(part_id) * 7.13f, cast<float>(ent_id ^ (part_id * 31u)) * 0.71f));
-				Float3 vivid = clamp(ec * 0.78f + 0.18f, 0.0f, 1.0f);
-				// Give hats (part_id==2) extra bright accent so body-vs-hat boundary is unmistakable!
-				$if (part_id == 2u) {
-					vivid = lerp(vivid, make_float3(1.0f, 0.82f, 0.18f), 0.32f);
-				};
-				out_img.write(px, make_float4(vivid * (0.55f + 0.45f * lambert), 1.0f));
-			};
-			$return();
-		};
-
-		$if (debug_view == uint(HF_S2_DEBUG_NORMALS)) {
-			out_img.write(px, make_float4(clamp(nor * 0.5f + 0.5f, 0.0f, 1.0f), 1.0f));
-		}
-		$elif (debug_view == uint(HF_S2_DEBUG_BRICK_HEATMAP)) {
-			Float4 ovs = cascade_origin_vs(hit_c, u);
-			Float bw = ovs.w * float(kBrickDim);
-			Float3 bcoord = (pos - ovs.xyz()) / bw;
-			Float3 bf = abs(fract(bcoord) - 0.5f);
-			Float edge = max(bf.x, max(bf.y, bf.z));
-			Float grid = smoothstep(0.455f, 0.495f, edge);
-			Float3 bcol = hash33(floor(bcoord) + make_float3(cast<float>(hit_c) * 19.0f)) * 0.65f + 0.25f;
-			Float3 vis = lerp(bcol * lambert, make_float3(1.0f, 0.96f, 0.62f), grid);
-			out_img.write(px, make_float4(clamp(vis, 0.0f, 1.0f), 1.0f));
-		}
-		$elif (debug_view == uint(HF_S2_DEBUG_CASCADE_LOD)) {
-			Float3 c_col = ite(hit_c == 0u, make_float3(0.20f, 0.86f, 0.48f),
-					ite(hit_c == 1u, make_float3(0.95f, 0.68f, 0.18f), make_float3(0.24f, 0.52f, 0.96f)));
-			// Crisp cascade square border highlight strictly at C0 (+-12m box) and C1 (+-32m box)
-			Float3 c0_rel = abs(pos - (u.c0_origin_vs.xyz() + make_float3(12.0f, 6.0f, 12.0f)));
-			Float d_c0_edge = abs(max(c0_rel.x, c0_rel.z) - 12.0f);
-			Float3 c1_rel = abs(pos - (u.c1_origin_vs.xyz() + make_float3(32.0f, 16.0f, 32.0f)));
-			Float d_c1_edge = abs(max(c1_rel.x, c1_rel.z) - 32.0f);
-			Float ring = max(1.0f - smoothstep(0.0f, 0.14f, d_c0_edge), 1.0f - smoothstep(0.0f, 0.35f, d_c1_edge));
-			Float3 vis = lerp(c_col * lambert * lit_ao.w, make_float3(1.0f, 1.0f, 1.0f), ring * 0.85f);
-			out_img.write(px, make_float4(clamp(vis, 0.0f, 1.0f), 1.0f));
-		}
-		$elif (debug_view == uint(HF_S2_DEBUG_ENV_CHANNELS)) {
-			Float4 env_a = in_gbuf3a.read(px); // wet, therm, snow, dry_scorch
-			Float4 env_b = in_gbuf3b.read(px); // paint, shell, shelter, emissive
-			Float3 vis = make_float3(0.24f, 0.25f, 0.27f) * lambert;
-			// Wetness -> Vivid Sapphire Cyan
-			vis = lerp(vis, make_float3(0.06f, 0.62f, 0.98f) * (0.45f + 0.55f * lambert), env_a.x);
-			// Hot Thermal (> 0.55) -> Kiln Orange-Red
-			Float hot = smoothstep(0.55f, 0.98f, env_a.y);
-			vis = lerp(vis, make_float3(1.00f, 0.26f, 0.04f) * (0.65f + 0.35f * lambert), hot);
-			// Snow / Frost -> Crisp Ice Cyan-White
-			Float cold_snow = clamp(env_a.z + smoothstep(0.42f, 0.05f, env_a.y) * 0.65f, 0.0f, 1.0f);
-			vis = lerp(vis, make_float3(0.82f, 0.96f, 1.00f) * (0.55f + 0.45f * lambert), cold_snow);
-			// Pure White Paint Cover -> Chalk White with Magenta rim tint
-			vis = lerp(vis, make_float3(0.98f, 0.90f, 0.98f) * (0.55f + 0.45f * lambert), env_b.x);
-			out_img.write(px, make_float4(clamp(vis, 0.0f, 1.0f), 1.0f));
-		}
-		$else {
-			// Curvature / AO diagnostic
-			out_img.write(px, make_float4(clamp(make_float3(lit_ao.w, curv, lambert), 0.0f, 1.0f), 1.0f));
 		};
 	};
 
@@ -1549,12 +969,19 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 	};
 
 	impl->sh_visibility.emplace(p_device.compile(k_visibility_3cascade));
-	impl->sh_base_shading.emplace(p_device.compile(k_base_shading_shadow));
-	impl->sh_debug_present.emplace(p_device.compile(k_debug_overlay_present));
 	impl->sh_pick_pixel.emplace(p_device.compile(k_pick_pixel));
 	impl->sh_probe_seams.emplace(p_device.compile(k_probe_seams));
 	impl->sh_sil_bounds.emplace(p_device.compile(k_sil_bounds));
 	impl->sh_sil_raster64.emplace(p_device.compile(k_sil_raster64));
+
+	double la_ms = 0.0;
+	double pp_ms = 0.0;
+	if (!impl->lighting_atmo.initialize(p_device, &la_ms)) {
+		return false;
+	}
+	if (!impl->post_process.initialize(p_device, &pp_ms)) {
+		return false;
+	}
 
 	auto t1 = Clock::now();
 	impl->compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1571,7 +998,7 @@ bool HFGBufferPipeline::ensure_screen_targets(Device &p_device, uint32_t p_width
 	}
 	p_width = std::max(p_width, 64u);
 	p_height = std::max(p_height, 64u);
-	if (impl->screen_w == p_width && impl->screen_h == p_height && impl->gbuf0_depth) {
+	if (impl->screen_w == p_width && impl->screen_h == p_height && impl->gbuf0_depth && impl->lit_hdr_atmo) {
 		return true;
 	}
 	impl->gbuf0_depth = p_device.create_image<float>(PixelStorage::FLOAT1, p_width, p_height);
@@ -1582,6 +1009,9 @@ bool HFGBufferPipeline::ensure_screen_targets(Device &p_device, uint32_t p_width
 	impl->gbuf3a_env_moist = p_device.create_image<float>(PixelStorage::BYTE4, p_width, p_height);
 	impl->gbuf3b_coat_shelter = p_device.create_image<float>(PixelStorage::BYTE4, p_width, p_height);
 	impl->lit_hdr = p_device.create_image<float>(PixelStorage::HALF4, p_width, p_height);
+	impl->lit_hdr_atmo = p_device.create_image<float>(PixelStorage::HALF4, p_width, p_height);
+	impl->lighting_atmo.ensure_screen_targets(p_device, p_width, p_height);
+	impl->post_process.ensure_screen_targets(p_device, p_width, p_height);
 	impl->screen_w = p_width;
 	impl->screen_h = p_height;
 	return true;
@@ -1598,7 +1028,7 @@ void HFGBufferPipeline::dispatch_frame(
 		uint64_t p_frame_index,
 		const HFS2MarkerHooks *p_markers,
 		bool p_synchronize) {
-	if (!impl || !impl->ready || !p_field.is_ready() || !p_scene.is_ready() || !impl->gbuf0_depth || p_width == 0u || p_height == 0u) {
+	if (!impl || !impl->ready || !p_field.is_ready() || !p_scene.is_ready() || !impl->gbuf0_depth || !impl->lit_hdr_atmo || p_width == 0u || p_height == 0u) {
 		return;
 	}
 
@@ -1613,7 +1043,7 @@ void HFGBufferPipeline::dispatch_frame(
 	const size_t sz_cnt = p_field.get_counters_size_bytes();
 	const uint64_t h_sdf = p_field.get_sdf_atlas_handle();
 	const uint64_t h_gbuf0 = impl->gbuf0_depth.handle();
-	const uint64_t h_lit = impl->lit_hdr.handle();
+	const uint64_t h_lit_atmo = impl->lit_hdr_atmo.handle();
 	const uint64_t h_out = p_output.handle();
 
 	auto emit_begin = [&](CommandList &cl, uint64_t dep_buf, size_t dep_sz, uint64_t dep_tex) {
@@ -1631,6 +1061,10 @@ void HFGBufferPipeline::dispatch_frame(
 		}
 	};
 
+	float night_exp = 1.0f;
+	HFPostParamsPod preset_post;
+	impl->lighting_atmo.get_resolved_atmosphere(p_params.time_sec, p_params.scene_variant, &night_exp, &preset_post);
+
 	CommandList cmd_list;
 
 	// ---- PASS 0: DIRTY BRICK INCREMENTAL UPDATE ----
@@ -1638,13 +1072,14 @@ void HFGBufferPipeline::dispatch_frame(
 	p_field.record_pass0_dirty_update(cmd_list, p_params, p_width, p_height, p_frame_index);
 	emit_mark(cmd_list, 1u, h_cnt, sz_cnt, h_sdf); // MARK_AFTER_DIRTY
 
-	// ---- PASS 0.5: DYNAMIC SCENE SYNC & 16x16 TILE INSTANCE CULLING (timed in primary_prep_ms!) ----
+	// ---- PASS 0.5: 16x16 TILE INSTANCE CULLING & 16x16 TILE LOCAL LIGHT CULLING ----
 	p_scene.sync_and_record_tile_cull(cmd_list, p_params, p_width, p_height);
 	HFSceneGpuView sv = p_scene.get_gpu_view();
 	u.mark_offsets_cnt = make_uint4(sv.tile_x, sv.tile_y, sv.instance_count, 0u);
+	impl->lighting_atmo.sync_and_record_light_cull(cmd_list, u, p_width, p_height, p_params.time_sec, p_params.scene_variant);
 	emit_mark(cmd_list, 2u, h_cnt, sz_cnt, h_gbuf0); // MARK_AFTER_PRIMARY_PREP
 
-	// ---- PASS 1: SPARSE VOXEL + TILED DYNAMIC SDF VISIBILITY (-> UNIFIED G-BUFFER) ----
+	// ---- PASS 1: SPARSE VOXEL + TILED DYNAMIC SDF VISIBILITY (-> UNIFIED 7-TARGET G-BUFFER) ----
 	cmd_list << (*impl->sh_visibility)(
 			*gv.sdf_atlas,
 			*gv.attr_a_atlas,
@@ -1672,44 +1107,24 @@ void HFGBufferPipeline::dispatch_frame(
 	emit_mark(cmd_list, 3u, 0u, 0u, h_gbuf0); // MARK_AFTER_PRIMARY_CORE
 	emit_mark(cmd_list, 4u, 0u, 0u, h_gbuf0); // MARK_AFTER_PRIMARY_RESOLVE
 
-	// ---- PASS 2: BASE SHADING & SOFT SHADOW + 5-STEP CONE AO (-> lit_hdr) ----
-	cmd_list << (*impl->sh_base_shading)(
-			*gv.sdf_atlas,
-			*gv.indirection_grid,
-			*gv.top_grid_lo,
-			*gv.top_grid_hi,
-			*gv.top_coarse_dist,
-			*sv.ops_buf,
-			*sv.blueprints_buf,
-			*sv.instances_buf,
-			*sv.tile_counts_buf,
-			*sv.tile_lists_buf,
-			*sv.local_brick_sdf,
-			*sv.local_brick_mat,
-			impl->gbuf0_depth,
-			impl->gbuf1_normal_curv,
-			impl->gbuf2_local_pos,
-			impl->gbuf2_mat_id,
-			impl->gbuf3a_env_moist,
-			impl->gbuf3b_coat_shelter,
-			impl->lit_hdr,
-			u)
-			.dispatch(p_width, p_height);
-	emit_mark(cmd_list, 5u, 0u, 0u, h_lit); // MARK_AFTER_SHADING
+	// ---- PASS 2A/2B/2C: HALF-RES SHADOW/AO -> DEFERRED 9-MAT PBR + ENV MODIFIER + LIGHTS -> TRANSPARENT GLASS/WATER + ATMO ----
+	impl->lighting_atmo.record_pass2a_half_shadow_ao(
+			cmd_list, gv, sv, impl->gbuf0_depth, impl->gbuf1_normal_curv, impl->gbuf2_mat_id, u, p_width, p_height);
+	impl->lighting_atmo.record_pass2b_deferred_pbr(
+			cmd_list, gv, sv,
+			impl->gbuf0_depth, impl->gbuf0_entity, impl->gbuf1_normal_curv,
+			impl->gbuf2_local_pos, impl->gbuf2_mat_id, impl->gbuf3a_env_moist, impl->gbuf3b_coat_shelter,
+			impl->lit_hdr, u, p_width, p_height);
+	impl->lighting_atmo.record_pass2c_transparent_and_atmo(
+			cmd_list, gv, impl->gbuf0_depth, impl->lit_hdr, impl->lit_hdr_atmo, u, p_width, p_height);
+	emit_mark(cmd_list, 5u, 0u, 0u, h_lit_atmo); // MARK_AFTER_SHADING
 
-	// ---- PASS 3: DEBUG OVERLAY & PRESENT (LINEAR->SRGB/AGX -> SHARED VKIMAGE) ----
-	cmd_list << (*impl->sh_debug_present)(
-			impl->lit_hdr,
-			impl->gbuf0_depth,
-			impl->gbuf0_entity,
-			impl->gbuf1_normal_curv,
-			impl->gbuf2_local_pos,
-			impl->gbuf2_mat_id,
-			impl->gbuf3a_env_moist,
-			impl->gbuf3b_coat_shelter,
-			p_output,
-			u)
-			.dispatch(p_width, p_height);
+	// ---- PASS 3: 5-LEVEL BLOOM + TILT-SHIFT DOF + AGX SOFT-SHOULDER + ACT GRADING + DEBUG OVERLAYS ----
+	impl->post_process.record_pass3_post_and_present(
+			cmd_list, impl->lit_hdr_atmo,
+			impl->gbuf0_depth, impl->gbuf0_entity, impl->gbuf1_normal_curv,
+			impl->gbuf2_local_pos, impl->gbuf2_mat_id, impl->gbuf3a_env_moist, impl->gbuf3b_coat_shelter,
+			p_output, u, preset_post, night_exp, p_width, p_height);
 	emit_mark(cmd_list, 6u, 0u, 0u, h_out); // MARK_AFTER_PRESENT
 
 	if (p_synchronize) {
@@ -1717,6 +1132,99 @@ void HFGBufferPipeline::dispatch_frame(
 	} else {
 		p_stream << cmd_list.commit();
 	}
+}
+
+void HFGBufferPipeline::set_material_desc(uint32_t p_mat_id, const HFMaterialDescPod &p_desc) {
+	if (impl) {
+		impl->lighting_atmo.set_material_desc(p_mat_id, p_desc);
+	}
+}
+
+void HFGBufferPipeline::reset_materials() {
+	if (impl) {
+		impl->lighting_atmo.reset_materials();
+	}
+}
+
+void HFGBufferPipeline::set_lights(const std::vector<HFLightDescPod> &p_lights) {
+	if (impl) {
+		impl->lighting_atmo.set_lights(p_lights);
+	}
+}
+
+void HFGBufferPipeline::set_env_volumes(const std::vector<HFLocalEnvVolumePod> &p_volumes) {
+	if (impl) {
+		impl->lighting_atmo.set_env_volumes(p_volumes);
+	}
+}
+
+void HFGBufferPipeline::set_global_env_state(const HFGlobalEnvStatePod &p_env) {
+	if (impl) {
+		impl->lighting_atmo.set_global_env_state(p_env);
+	}
+}
+
+void HFGBufferPipeline::set_atmosphere_preset(uint32_t p_preset_id, float p_blend_sec) {
+	if (impl) {
+		impl->lighting_atmo.set_atmosphere_preset(p_preset_id, p_blend_sec);
+	}
+}
+
+void HFGBufferPipeline::set_atmosphere_params(const HFAtmosphereParamsPod &p_atmo) {
+	if (impl) {
+		impl->lighting_atmo.set_atmosphere_params(p_atmo);
+	}
+}
+
+void HFGBufferPipeline::set_post_params(const HFPostParamsPod &p_params, bool p_override_preset) {
+	if (impl) {
+		impl->post_process.set_post_params(p_params, p_override_preset);
+	}
+}
+
+void HFGBufferPipeline::clear_post_override() {
+	if (impl) {
+		impl->post_process.clear_post_override();
+	}
+}
+
+void HFGBufferPipeline::set_lookdev_overrides(const HFLookDevOverridePod &p_ld) {
+	if (impl) {
+		impl->lighting_atmo.set_lookdev_overrides(p_ld);
+	}
+}
+
+HFHistogramReportPod HFGBufferPipeline::analyze_image_histogram(
+		Stream &p_stream,
+		Image<float> &p_output,
+		float p_u0,
+		float p_v0,
+		float p_u1,
+		float p_v1,
+		uint32_t p_target_entity_id) {
+	if (!impl || !impl->ready || !impl->gbuf0_entity) {
+		return {};
+	}
+	return impl->post_process.analyze_histogram(p_stream, p_output, impl->gbuf0_entity, p_u0, p_v0, p_u1, p_v1, p_target_entity_id);
+}
+
+HFSurfaceSamplePod HFGBufferPipeline::sample_surface_state(
+		Stream &p_stream,
+		HFSceneManager &p_scene,
+		Image<float> &p_output,
+		float p_u,
+		float p_v,
+		const HFSpike2Params &p_params) {
+	if (!impl || !impl->ready || !impl->gbuf0_depth) {
+		return {};
+	}
+	HFSceneGpuView sv = p_scene.get_gpu_view();
+	HFSpike2Uniforms u = build_render_uniforms(p_params, impl->screen_w, impl->screen_h);
+	return impl->lighting_atmo.sample_surface_uv(
+			p_stream, sv,
+			impl->gbuf0_depth, impl->gbuf0_entity, impl->gbuf1_normal_curv,
+			impl->gbuf2_local_pos, impl->gbuf2_mat_id, impl->gbuf3a_env_moist, impl->gbuf3b_coat_shelter,
+			p_output, p_u, p_v, u);
 }
 
 HFPickResult HFGBufferPipeline::pick_screen_uv(
@@ -1873,9 +1381,10 @@ void HFGBufferPipeline::release() noexcept {
 	if (!impl) {
 		return;
 	}
+	impl->lighting_atmo.release();
+	impl->post_process.release();
+
 	impl->sh_visibility.reset();
-	impl->sh_base_shading.reset();
-	impl->sh_debug_present.reset();
 	impl->sh_pick_pixel.reset();
 	impl->sh_probe_seams.reset();
 	impl->sh_sil_bounds.reset();
@@ -1889,6 +1398,7 @@ void HFGBufferPipeline::release() noexcept {
 	impl->gbuf3a_env_moist = {};
 	impl->gbuf3b_coat_shelter = {};
 	impl->lit_hdr = {};
+	impl->lit_hdr_atmo = {};
 	impl->pick_out_buf = {};
 	impl->seam_stats_buf = {};
 	impl->sil_stats_buf = {};
@@ -1909,9 +1419,21 @@ bool HFGBufferPipeline::ensure_screen_targets(luisa::compute::Device &, uint32_t
 void HFGBufferPipeline::release() noexcept {}
 bool HFGBufferPipeline::is_ready() const noexcept { return false; }
 void HFGBufferPipeline::dispatch_frame(luisa::compute::Stream &, HFSparseVoxelField &, HFSceneManager &, luisa::compute::Image<float> &, uint32_t, uint32_t, const hf::HFSpike2Params &, uint64_t, const HFS2MarkerHooks *, bool) {}
+void HFGBufferPipeline::set_material_desc(uint32_t, const hf::HFMaterialDescPod &) {}
+void HFGBufferPipeline::reset_materials() {}
+void HFGBufferPipeline::set_lights(const std::vector<hf::HFLightDescPod> &) {}
+void HFGBufferPipeline::set_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &) {}
+void HFGBufferPipeline::set_global_env_state(const hf::HFGlobalEnvStatePod &) {}
+void HFGBufferPipeline::set_atmosphere_preset(uint32_t, float) {}
+void HFGBufferPipeline::set_atmosphere_params(const hf::HFAtmosphereParamsPod &) {}
+void HFGBufferPipeline::set_post_params(const hf::HFPostParamsPod &, bool) {}
+void HFGBufferPipeline::clear_post_override() {}
+void HFGBufferPipeline::set_lookdev_overrides(const hf::HFLookDevOverridePod &) {}
 hf::HFPickResult HFGBufferPipeline::pick_screen_uv(luisa::compute::Stream &, float, float, const hf::HFSpike2Params &) { return {}; }
 hf::HFSeamContinuityReport HFGBufferPipeline::probe_seam_continuity(luisa::compute::Stream &, const hf::HFSpike2Params &) { return {}; }
 hf::HFSilhouetteAnalysisResult HFGBufferPipeline::analyze_silhouette_metrics(luisa::compute::Stream &, uint32_t, uint32_t) { return {}; }
+hf::HFHistogramReportPod HFGBufferPipeline::analyze_image_histogram(luisa::compute::Stream &, luisa::compute::Image<float> &, float, float, float, float, uint32_t) { return {}; }
+hf::HFSurfaceSamplePod HFGBufferPipeline::sample_surface_state(luisa::compute::Stream &, HFSceneManager &, luisa::compute::Image<float> &, float, float, const hf::HFSpike2Params &) { return {}; }
 uint32_t HFGBufferPipeline::get_vram_gbuffer_mb() const noexcept { return 0u; }
 double HFGBufferPipeline::get_compile_ms() const noexcept { return 0.0; }
 

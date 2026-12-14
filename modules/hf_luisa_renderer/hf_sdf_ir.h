@@ -72,6 +72,8 @@ enum HFAssetMatId : uint32_t {
 	HF_AMAT_PRIMER_WHITE = 9u,
 	HF_AMAT_WOOD_STRAW = 10u,
 	HF_AMAT_EMISSIVE_LAMP = 11u,
+	HF_AMAT_GLASS_CONDUIT = 12u,
+	HF_AMAT_TAR_BLACK = 13u,
 };
 
 // Pure host POD for one compiled SDF IR instruction (matches GPU HFGpuSdfOp 1-to-1)

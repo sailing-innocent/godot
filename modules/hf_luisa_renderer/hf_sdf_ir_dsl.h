@@ -72,6 +72,7 @@ struct HFSceneGpuView {
 	luisa::compute::Buffer<HFGpuSdfOp> *ops_buf = nullptr;
 	luisa::compute::Buffer<HFGpuBlueprintDesc> *blueprints_buf = nullptr;
 	luisa::compute::Buffer<HFGpuDynamicInstance> *instances_buf = nullptr;
+	luisa::compute::Buffer<uint> *inst_id_to_idx_buf = nullptr;
 	luisa::compute::Buffer<uint> *tile_counts_buf = nullptr;
 	luisa::compute::Buffer<uint> *tile_lists_buf = nullptr;
 	luisa::compute::Volume<float> *local_brick_sdf = nullptr;

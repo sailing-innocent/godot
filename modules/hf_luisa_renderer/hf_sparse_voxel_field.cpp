@@ -487,10 +487,10 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 		r_attr_b = make_float4(0.50f, 0.08f, 0.0f, 0.0f);
 
 		$if (scene_variant == 1u) {
-			// TS-03 Mode A (ART-BENCH-02): clean flat matte clay studio stage at y = 0!
+			// TS-03 Mode A (ART-BENCH-02) & TS-04 Zone A (ART-BENCH-01): clean neutral kiln-atelier studio stage at y = 0!
 			out_d = p.y;
-			r_attr_a = make_float4(float(HF_WMAT_WASTELAND_EARTH) * (1.0f / 255.0f), 0.08f, 0.0f, 0.0f);
-			r_attr_b = make_float4(0.50f, 0.05f, 0.0f, 0.0f);
+			r_attr_a = make_float4(float(HF_WMAT_FACTORY_STONE) * (1.0f / 255.0f), 0.0f, 0.0f, 0.0f);
+			r_attr_b = make_float4(0.50f, 0.02f, 0.0f, 0.0f);
 		}
 		$elif (scene_variant == 2u) {
 			// TS-03 Mode B (Mini Act 1 Waste-Clay Slope): gentle 40m x 40m sculpted hillside base ONLY.
@@ -506,6 +506,97 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 			Float wet_b = clamp(exp(-((p.x + 2.5f) * (p.x + 2.5f) + (p.z - 4.5f) * (p.z - 4.5f)) * 0.06f) * 0.72f, 0.08f, 0.78f);
 			r_attr_a = make_float4(float(HF_WMAT_WASTELAND_EARTH) * (1.0f / 255.0f), wet_b, 0.0f, 0.0f);
 			r_attr_b = make_float4(0.50f, 0.22f, 0.0f, 0.0f);
+		}
+		$elif (scene_variant == 3u) {
+			// TS-04 Zone B (ART-BENCH-03 · 3-Act + Finale Miniature Narrative Stage):
+			// Foreground kiln terrace + carved shallow water puddle + midground brick plinth +
+			// dramatic 120m far Babel Tower / Steam Factory curtain wall & cliff kiln rim overlooking starsea!
+			Float r_xz = length(p.xz());
+			Float puddle = -0.38f * exp(-((p.x + 3.4f) * (p.x + 3.4f) + (p.z - 2.2f) * (p.z - 2.2f)) * 0.16f);
+			Float terr_h = 0.06f * sin(p.x * 0.22f) * cos(p.z * 0.20f) + puddle;
+			// Cliff kiln rim drop-off past z < -18m so Finale Starsea cloud sea & 120m Babel tower read dramatically!
+			Float cliff_drop = -smoothstep(-16.0f, -26.0f, p.z) * 5.5f;
+			Float d = def((p.y - (terr_h + cliff_drop)) * 0.92f);
+			Float mat_id = def(float(HF_WMAT_WASTELAND_EARTH));
+
+			// Foreground sculpted clay showcase plinth
+			Float d_plinth = sd_capped_cone(p - make_float3(0.0f, -0.04f, 0.4f), 0.16f, 3.6f, 3.3f) - 0.04f;
+			Float d_b1 = d;
+			d = smin(d, d_plinth, 0.18f);
+			$if (d_plinth < d_b1 + 0.06f) {
+				mat_id = float(HF_WMAT_LIVE_CLAY);
+			};
+
+			// Midground brick industrial ruin arch framing the far Babel silhouette
+			Float d_pil_l = sd_round_box(p - make_float3(-6.2f, 2.2f, -10.5f), make_float3(0.85f, 2.3f, 0.90f), 0.12f);
+			Float d_pil_r = sd_round_box(p - make_float3(6.2f, 2.2f, -10.5f), make_float3(0.85f, 2.3f, 0.90f), 0.12f);
+			Float d_beam = sd_round_box(p - make_float3(0.0f, 4.45f, -10.5f), make_float3(7.4f, 0.48f, 0.95f), 0.12f);
+			Float d_arch = smin(min(d_pil_l, d_pil_r), d_beam, 0.22f);
+			Float d_b2 = d;
+			d = smin(d, d_arch, 0.22f);
+			$if (d_arch < d_b2 + 0.14f) {
+				mat_id = float(HF_WMAT_KILN_BRICK);
+			};
+
+			// Far 80-120m Monumental Steam Factory Wings, Smokestacks & Babel Hat-Colossus Silhouette!
+			// Open central gap between left/right factory wings frames the towering Babel spire & deep Starsea!
+			Float d_wall_l = sd_round_box(p - make_float3(-44.0f, 7.5f, -76.0f), make_float3(26.0f, 9.5f, 4.5f), 0.7f);
+			Float d_wall_r = sd_round_box(p - make_float3(44.0f, 7.5f, -76.0f), make_float3(26.0f, 9.5f, 4.5f), 0.7f);
+			Float d_stk_l = sd_capped_cone(p - make_float3(-28.0f, 18.0f, -78.0f), 17.5f, 3.8f, 1.9f) - 0.35f;
+			Float d_stk_r = sd_capped_cone(p - make_float3(28.0f, 18.0f, -78.0f), 17.5f, 3.8f, 1.9f) - 0.35f;
+			Float d_bab0 = sd_capped_cone(p - make_float3(0.0f, 11.5f, -82.0f), 13.0f, 9.5f, 4.8f) - 0.5f;
+			Float d_bab1 = sd_capped_cone(p - make_float3(0.0f, 26.5f, -82.0f), 10.5f, 5.2f, 1.4f) - 0.45f;
+			Float d_bab_b = sd_torus(p - make_float3(0.0f, 21.0f, -82.0f), 8.8f, 1.45f);
+			Float d_far = min(min(min(d_wall_l, d_wall_r), min(d_stk_l, d_stk_r)), smin(smin(d_bab0, d_bab1, 1.4f), d_bab_b, 1.1f));
+			Float d_b3 = d;
+			d = min(d, d_far);
+			$if (d_far < d_b3 + 0.5f) {
+				mat_id = float(HF_WMAT_FACTORY_STONE);
+			};
+
+			Float wet0 = clamp(exp(-((p.x + 3.4f) * (p.x + 3.4f) + (p.z - 2.2f) * (p.z - 2.2f)) * 0.14f) * 0.72f, 0.06f, 0.80f);
+			r_attr_a = make_float4(mat_id * (1.0f / 255.0f), wet0, 0.0f, 0.0f);
+			r_attr_b = make_float4(0.50f, 0.08f, 0.0f, 0.0f);
+			out_d = d;
+		}
+		$elif (scene_variant == 4u) {
+			// TS-04 Zone C (ART-BENCH-04 · Weather x Day/Night x Water/Fire Reaction Lab):
+			// Clean horizontal lab terrace (y=0) with:
+			//   - Left carved shallow water basin (x in [-6.8..-2.2], z in [-2.6..+2.6], floor y=-0.42m)
+			//   - Center open & sheltered kiln shed roof slab (x in [-1.5..+1.5], z in [-1.8..+1.8], roof y=2.15m)
+			//   - Right open mud/snow/fire hearth testing pad (x in [+2.2..+7.5])
+			Float2 wb = abs(p.xz() - make_float2(-4.5f, 0.0f)) - make_float2(2.35f, 2.55f);
+			Float d_basin_xz = max(wb.x, wb.y);
+			Float basin_mask = 1.0f - smoothstep(-0.28f, 0.22f, d_basin_xz);
+			Float floor_y = -0.44f * basin_mask;
+			Float d = def((p.y - floor_y) * 0.94f);
+			Float mat_id = def(float(HF_WMAT_WASTELAND_EARTH));
+
+			// Left basin brick curb rim
+			Float d_curb_out = sd_round_box(p - make_float3(-4.5f, 0.10f, 0.0f), make_float3(2.65f, 0.22f, 2.85f), 0.06f);
+			Float d_curb_in = sd_round_box(p - make_float3(-4.5f, 0.16f, 0.0f), make_float3(2.22f, 0.35f, 2.42f), 0.05f);
+			Float d_curb = max(d_curb_out, -d_curb_in);
+			Float d_b1 = d;
+			d = smin(d, d_curb, 0.08f);
+			$if (d_curb < d_b1 + 0.04f) {
+				mat_id = float(HF_WMAT_KILN_BRICK);
+			};
+
+			// Center half-sheltered Old Kiln Shed (back wall + 2 side pillars + exposed top roof at y=2.25m!)
+			Float d_roof = sd_round_box(p - make_float3(0.0f, 2.30f, 0.0f), make_float3(1.85f, 0.16f, 1.85f), 0.06f);
+			Float d_back = sd_round_box(p - make_float3(0.0f, 1.15f, -1.68f), make_float3(1.75f, 1.18f, 0.18f), 0.06f);
+			Float d_pl = sd_round_box(p - make_float3(-1.60f, 1.15f, 1.50f), make_float3(0.18f, 1.18f, 0.18f), 0.05f);
+			Float d_pr = sd_round_box(p - make_float3(1.60f, 1.15f, 1.50f), make_float3(0.18f, 1.18f, 0.18f), 0.05f);
+			Float d_shed = min(min(d_roof, d_back), min(d_pl, d_pr));
+			Float d_b2 = d;
+			d = min(d, d_shed);
+			$if (d_shed < d_b2 + 0.04f) {
+				mat_id = float(HF_WMAT_KILN_BRICK);
+			};
+
+			r_attr_a = make_float4(mat_id * (1.0f / 255.0f), 0.04f, 0.0f, 0.0f);
+			r_attr_b = make_float4(0.50f, 0.04f, 0.0f, 0.0f);
+			out_d = d;
 		}
 		$else {
 			// TS-02 Default: 160m x 160m 3-Scale Wasteland + Mud Pit + Broken Porcelain Slope + Drainage Trough + Far Factory

@@ -129,6 +129,9 @@ enum HFSpike2DebugView : uint32_t {
 	HF_S2_DEBUG_SILHOUETTE = 7u,    // ART-BENCH-02 pure black dynamic entity silhouette
 	HF_S2_DEBUG_ENTITY_ID = 8u,     // Per-entity & part_id vivid false color
 	HF_S2_DEBUG_SILHOUETTE_64 = 9u, // 64x64 quantized thumbnail silhouette check
+	HF_S2_DEBUG_SHADOW_AO = 10u,    // Spike 4 half-res bilateral shadow & Cone AO view
+	HF_S2_DEBUG_ALBEDO_ROUGH = 11u, // Spike 4 procedural material albedo (left) & roughness (right)
+	HF_S2_DEBUG_ENV_MODIFIER = 12u, // Spike 4 effective wet/snow/thermal/shelter env state
 };
 
 // Host POD for voxel brush submission from GDScript / self-tests

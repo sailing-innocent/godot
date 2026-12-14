@@ -209,6 +209,72 @@
 			<return type="Dictionary" />
 			<description>Returns HFSceneManager blueprint, op, local brick cache, instance, CPU sync, hot-reload, and VRAM statistics.</description>
 		</method>
+		<method name="set_material_desc">
+			<return type="void" />
+			<param index="0" name="mat_id" type="int" />
+			<param index="1" name="desc" type="Dictionary" />
+			<description>Overrides one of the 16 parameterized procedural PBR materials (albedo, roughness, metallic, clearcoat, porosity, sss_color, sss_strength, accent_color, detail_scale, detail_strength, emissive_strength, wet_albedo_scale).</description>
+		</method>
+		<method name="reset_materials">
+			<return type="void" />
+			<description>Resets all 16 procedural PBR materials back to their default HatFactory physical anchors.</description>
+		</method>
+		<method name="set_lights">
+			<return type="void" />
+			<param index="0" name="lights" type="Array" />
+			<description>Uploads up to 64 dynamic local lights (point, spotlight cone, kiln area light with flicker) culled per 16x16 screen tile.</description>
+		</method>
+		<method name="set_env_volumes">
+			<return type="void" />
+			<param index="0" name="volumes" type="Array" />
+			<description>Uploads up to 128 local environment volumes (shelter, water, fire_heat, paint_spray, glass_conduit) evaluated by the unified weather/water/fire material modifier and transparent pass.</description>
+		</method>
+		<method name="set_global_env_state">
+			<return type="void" />
+			<param index="0" name="env_dict" type="Dictionary" />
+			<description>Configures continuous 24h time_of_day_hours, rain, snow, ambient_temp, wind, and moon_star_intensity orthogonal to atmosphere presets.</description>
+		</method>
+		<method name="set_atmosphere_preset">
+			<return type="void" />
+			<param index="0" name="preset_name" type="String" />
+			<param index="1" name="blend_sec" type="float" default="0.0" />
+			<description>Switches smoothly to one of the 6 official three-act atmosphere presets (ENV_ACT1_SUNSET, ENV_ACT1_STORM, ENV_ACT2_FACTORY, ENV_ACT2_WORKSHOP, ENV_ACT3_CLEANROOM, ENV_FINALE_STARSEA) or ENV_STUDIO_LOOKDEV.</description>
+		</method>
+		<method name="set_atmosphere_params">
+			<return type="void" />
+			<param index="0" name="atmo_dict" type="Dictionary" />
+			<description>Overrides fine-grained atmosphere, key light, sky, fog, god-ray, and starsea parameters.</description>
+		</method>
+		<method name="set_post_params">
+			<return type="void" />
+			<param index="0" name="post_dict" type="Dictionary" />
+			<description>Overrides Bloom, Tilt-Shift DoF, AgX shoulder, exposure, and Lift-Gamma-Gain grading parameters.</description>
+		</method>
+		<method name="clear_post_override">
+			<return type="void" />
+			<description>Returns post-processing parameters back to automatic preset-driven defaults.</description>
+		</method>
+		<method name="set_lookdev_overrides">
+			<return type="void" />
+			<param index="0" name="ld_dict" type="Dictionary" />
+			<description>Sets interactive Look-Dev inspection overrides (wetness, dry_crack, shell_integrity, kintsugi_glow, paint_cover, paint_palette, stop_motion_12fps, key_yaw_deg, key_pitch_deg).</description>
+		</method>
+		<method name="capture_screenshot_png">
+			<return type="bool" />
+			<param index="0" name="path" type="String" />
+			<description>Captures the current shared VkImage output to a PNG file (alias of save_screenshot_png).</description>
+		</method>
+		<method name="analyze_image_histogram">
+			<return type="Dictionary" />
+			<param index="0" name="roi_uv" type="Rect2" default="Rect2(0, 0, 1, 1)" />
+			<param index="1" name="target_entity_id" type="int" default="0" />
+			<description>Runs GPU luminance histogram, pure-white clipping %, crushed-black %, ROI peak luma, and entity contrast analysis on the rendered frame.</description>
+		</method>
+		<method name="sample_surface_state">
+			<return type="Dictionary" />
+			<param index="0" name="screen_uv" type="Vector2" />
+			<description>Samples exact G-Buffer world_pos, local_pos, normal, entity_id, mat_id, porosity, resolved env modifier state (eff_wetness, eff_thermal, eff_snow, eff_scorch, eff_shelter), and output RGB at one screen UV.</description>
+		</method>
 		<method name="submit_clay_brush">
 			<return type="void" />
 			<param index="0" name="pos" type="Vector3" />

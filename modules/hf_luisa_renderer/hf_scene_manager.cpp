@@ -170,6 +170,7 @@ struct HFSceneManager::Impl {
 	Buffer<HFGpuSdfOp> ops_buf;
 	Buffer<HFGpuBlueprintDesc> blueprints_buf;
 	Buffer<HFGpuDynamicInstance> instances_buf;
+	Buffer<uint> inst_id_to_idx_buf;
 	Buffer<HFGpuProjectedInst> projected_buf;
 	Buffer<uint> tile_counts_buf;
 	Buffer<uint> tile_lists_buf;
@@ -199,6 +200,7 @@ struct HFSceneManager::Impl {
 	std::vector<HFGpuSdfOp> host_ops;
 	std::vector<HFGpuBlueprintDesc> host_blueprints;
 	std::vector<HFGpuDynamicInstance> host_instances;
+	std::array<uint32_t, kMaxDynamicInstances> host_id_to_idx = {};
 
 	mutable std::mutex scene_mtx;
 	std::unordered_map<std::string, uint32_t> bp_name_to_idx;
@@ -301,6 +303,7 @@ struct HFSceneManager::Impl {
 
 		// 2. Solve transforms level-by-level (0 -> 1 -> 2 -> 3) supporting 4-level socket nesting!
 		host_instances.clear();
+		host_id_to_idx.fill(0xFFFFFFFFu);
 		for (uint32_t lv = 0u; lv < 4u; ++lv) {
 			for (InstanceSlot &slot : instance_slots) {
 				if (!slot.alive || slot.bp_gpu_index == 0xFFFFFFFFu || slot.depth != lv) {
@@ -361,6 +364,10 @@ struct HFSceneManager::Impl {
 				uint32_t mat_enc = (slot.desc.material_override >= 0) ? (uint32_t(slot.desc.material_override) + 1u) : 0u;
 				uint32_t packed_pm = (slot.desc.part_id & 0xFFFu) | ((mat_enc & 0xFFu) << 12u);
 				gi.ids_meta = make_uint4(slot.desc.instance_id, slot.bp_gpu_index, packed_pm, slot.desc.flags);
+				const uint32_t gpu_slot_idx = static_cast<uint32_t>(host_instances.size());
+				if (slot.desc.instance_id < kMaxDynamicInstances) {
+					host_id_to_idx[slot.desc.instance_id] = gpu_slot_idx;
+				}
 				host_instances.push_back(gi);
 			}
 		}
@@ -390,6 +397,7 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 	impl->ops_buf = p_device.create_buffer<HFGpuSdfOp>(kMaxSdfOps);
 	impl->blueprints_buf = p_device.create_buffer<HFGpuBlueprintDesc>(kMaxBlueprints);
 	impl->instances_buf = p_device.create_buffer<HFGpuDynamicInstance>(kMaxDynamicInstances);
+	impl->inst_id_to_idx_buf = p_device.create_buffer<uint>(kMaxDynamicInstances);
 	impl->projected_buf = p_device.create_buffer<HFGpuProjectedInst>(kMaxDynamicInstances);
 
 	const uint32_t max_tiles = kMaxTileX * kMaxTileY;
@@ -404,6 +412,7 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 	impl->host_ops.resize(kMaxSdfOps);
 	impl->host_blueprints.resize(kMaxBlueprints);
 	impl->host_instances.resize(kMaxDynamicInstances);
+	impl->host_id_to_idx.fill(0xFFFFFFFFu);
 
 	// Shared HF-DSL v1 evaluator callable for Object-Local Brick baking
 	auto eval_ir = dsl_ir::make_eval_sdf_ir_callable();
@@ -892,8 +901,11 @@ bool HFSceneManager::sync_and_record_tile_cull(
 				pb.slot)
 				.dispatch(kLocalBrickPad, kLocalBrickPad, kLocalBrickPad);
 	}
-	if (upload_insts && inst_cnt > 0u) {
-		p_cmd_list << impl->instances_buf.view(0u, inst_cnt).copy_from(impl->host_instances.data());
+	if (upload_insts) {
+		if (inst_cnt > 0u) {
+			p_cmd_list << impl->instances_buf.view(0u, inst_cnt).copy_from(impl->host_instances.data());
+		}
+		p_cmd_list << impl->inst_id_to_idx_buf.copy_from(impl->host_id_to_idx.data());
 	}
 
 	// Always clear screen tile counts (cost ~0.004ms) so Pass 1 safely sees 0 when inst_cnt == 0.
@@ -940,6 +952,7 @@ HFSceneGpuView HFSceneManager::get_gpu_view() const noexcept {
 		v.ops_buf = &impl->ops_buf;
 		v.blueprints_buf = &impl->blueprints_buf;
 		v.instances_buf = &impl->instances_buf;
+		v.inst_id_to_idx_buf = &impl->inst_id_to_idx_buf;
 		v.tile_counts_buf = &impl->tile_counts_buf;
 		v.tile_lists_buf = &impl->tile_lists_buf;
 		v.local_brick_sdf = &impl->local_brick_sdf;
@@ -1007,6 +1020,7 @@ void HFSceneManager::release() noexcept {
 	impl->ops_buf = {};
 	impl->blueprints_buf = {};
 	impl->instances_buf = {};
+	impl->inst_id_to_idx_buf = {};
 	impl->projected_buf = {};
 	impl->tile_counts_buf = {};
 	impl->tile_lists_buf = {};

@@ -65,6 +65,8 @@ uint32_t parse_asset_mat_id(const std::string &p_name) {
 	if (s == "MAT_PRIMER_WHITE" || s == "PRIMER" || s == "WHITE") return HF_AMAT_PRIMER_WHITE;
 	if (s == "MAT_WOOD_STRAW" || s == "WOOD" || s == "STRAW") return HF_AMAT_WOOD_STRAW;
 	if (s == "MAT_EMISSIVE_LAMP" || s == "LAMP" || s == "EMISSIVE") return HF_AMAT_EMISSIVE_LAMP;
+	if (s == "MAT_GLASS_FLUID_CONDUIT" || s == "MAT_GLASS_CONDUIT" || s == "GLASS" || s == "CONDUIT") return HF_AMAT_GLASS_CONDUIT;
+	if (s == "MAT_TAR_BLACK" || s == "TAR_BLACK" || s == "TAR" || s == "MAT_PRIMER_WHITE_AND_TAR_BLACK") return HF_AMAT_TAR_BLACK;
 	return HF_AMAT_LIVE_CLAY;
 }
 

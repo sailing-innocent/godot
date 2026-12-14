@@ -149,13 +149,31 @@ static bool extract_vec3(const Variant &v, float out[3], float def_x = 0.0f, flo
 	return false;
 }
 
+static bool extract_color_linear(const Variant &v, float out[3]) {
+	if (v.get_type() == Variant::COLOR) {
+		Color c = v;
+		out[0] = std::pow(CLAMP(c.r, 0.0f, 1.0f), 2.2f);
+		out[1] = std::pow(CLAMP(c.g, 0.0f, 1.0f), 2.2f);
+		out[2] = std::pow(CLAMP(c.b, 0.0f, 1.0f), 2.2f);
+		return true;
+	}
+	if (v.get_type() == Variant::STRING || v.get_type() == Variant::STRING_NAME) {
+		Color c = Color::html(String(v));
+		out[0] = std::pow(CLAMP(c.r, 0.0f, 1.0f), 2.2f);
+		out[1] = std::pow(CLAMP(c.g, 0.0f, 1.0f), 2.2f);
+		out[2] = std::pow(CLAMP(c.b, 0.0f, 1.0f), 2.2f);
+		return true;
+	}
+	return extract_vec3(v, out, out[0], out[1], out[2]);
+}
+
 static uint32_t parse_variant_mat_id(const Variant &v, uint32_t p_default) {
 	if (v.get_type() == Variant::STRING || v.get_type() == Variant::STRING_NAME) {
 		CharString utf8 = String(v).utf8();
 		return hf::parse_asset_mat_id(std::string(utf8.get_data()));
 	}
 	if (v.get_type() == Variant::INT || v.get_type() == Variant::FLOAT) {
-		return static_cast<uint32_t>(CLAMP(int(v), 0, 11));
+		return static_cast<uint32_t>(CLAMP(int(v), 0, 15));
 	}
 	return p_default;
 }
@@ -1278,6 +1296,102 @@ void HFLuisaRenderer::_rt_analyze_silhouette_metrics(int p_body_entity_id, int p
 	silhouette_result_cache = out;
 }
 
+void HFLuisaRenderer::_rt_analyze_image_histogram(const Rect2 &p_roi_uv, int p_target_entity_id) {
+	Dictionary out;
+	out["pixel_count"] = 0;
+	out["pure_white_pct"] = 0.0;
+	out["crushed_black_pct"] = 0.0;
+	out["mean_r"] = 0.0;
+	out["mean_g"] = 0.0;
+	out["mean_b"] = 0.0;
+	out["mean_luma"] = 0.0;
+	out["p95_luma"] = 0.0;
+	out["p99_luma"] = 0.0;
+	out["max_luma"] = 0.0;
+	out["entity_fg_luma"] = 0.0;
+	out["entity_bg_luma"] = 0.0;
+	out["entity_contrast"] = 0.0;
+
+	if (initialized && luisa_stream && output_image && spike2_active && gbuffer_pipeline.is_ready()) {
+		float u0 = CLAMP(p_roi_uv.position.x, 0.0f, 1.0f);
+		float v0 = CLAMP(p_roi_uv.position.y, 0.0f, 1.0f);
+		float u1 = CLAMP(p_roi_uv.position.x + p_roi_uv.size.x, u0 + 0.001f, 1.0f);
+		float v1 = CLAMP(p_roi_uv.position.y + p_roi_uv.size.y, v0 + 0.001f, 1.0f);
+
+		shared_output_state.output_write_pass_active.store(true, std::memory_order_release);
+		hf::HFHistogramReportPod rep = gbuffer_pipeline.analyze_image_histogram(
+				*luisa_stream, *output_image, u0, v0, u1, v1, static_cast<uint32_t>(MAX(p_target_entity_id, 0)));
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+
+		out["pixel_count"] = static_cast<int>(rep.pixel_count);
+		out["pure_white_pct"] = rep.pure_white_pct;
+		out["crushed_black_pct"] = rep.crushed_black_pct;
+		out["mean_r"] = rep.mean_r;
+		out["mean_g"] = rep.mean_g;
+		out["mean_b"] = rep.mean_b;
+		out["mean_luma"] = rep.mean_luma;
+		out["p95_luma"] = rep.p95_luma;
+		out["p99_luma"] = rep.p99_luma;
+		out["max_luma"] = rep.max_luma;
+		out["entity_fg_luma"] = rep.entity_fg_luma;
+		out["entity_bg_luma"] = rep.entity_bg_luma;
+		out["entity_contrast"] = rep.entity_contrast;
+	}
+	MutexLock lock(params_mtx);
+	histogram_result_cache = out;
+}
+
+void HFLuisaRenderer::_rt_sample_surface_state(float p_u, float p_v) {
+	Dictionary out;
+	out["hit"] = false;
+	out["depth"] = -1.0;
+	out["world_pos"] = Vector3();
+	out["local_pos"] = Vector3();
+	out["normal"] = Vector3(0.0f, 1.0f, 0.0f);
+	out["entity_id"] = 0;
+	out["part_id"] = 0;
+	out["mat_id"] = 0;
+	out["porous"] = 0;
+	out["eff_wetness"] = 0.0;
+	out["eff_thermal"] = 0.5;
+	out["eff_snow"] = 0.0;
+	out["eff_scorch"] = 0.0;
+	out["eff_shelter"] = 0.0;
+	out["rgb"] = Color(0.0f, 0.0f, 0.0f, 1.0f);
+	out["luma"] = 0.0;
+
+	if (initialized && luisa_stream && output_image && spike2_active && gbuffer_pipeline.is_ready()) {
+		hf::HFSpike2Params s2_snap;
+		{
+			MutexLock lock(params_mtx);
+			s2_snap = spike2_params;
+		}
+		shared_output_state.output_write_pass_active.store(true, std::memory_order_release);
+		hf::HFSurfaceSamplePod s = gbuffer_pipeline.sample_surface_state(
+				*luisa_stream, scene_manager, *output_image, p_u, p_v, s2_snap);
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+
+		out["hit"] = s.hit;
+		out["depth"] = s.depth;
+		out["world_pos"] = Vector3(s.world_pos[0], s.world_pos[1], s.world_pos[2]);
+		out["local_pos"] = Vector3(s.local_pos[0], s.local_pos[1], s.local_pos[2]);
+		out["normal"] = Vector3(s.normal[0], s.normal[1], s.normal[2]);
+		out["entity_id"] = static_cast<int>(s.entity_id);
+		out["part_id"] = static_cast<int>(s.part_id);
+		out["mat_id"] = static_cast<int>(s.mat_id);
+		out["porous"] = static_cast<int>(s.porous);
+		out["eff_wetness"] = s.eff_wetness;
+		out["eff_thermal"] = s.eff_thermal;
+		out["eff_snow"] = s.eff_snow;
+		out["eff_scorch"] = s.eff_scorch;
+		out["eff_shelter"] = s.eff_shelter;
+		out["rgb"] = Color(s.out_rgb[0], s.out_rgb[1], s.out_rgb[2], 1.0f);
+		out["luma"] = 0.2126f * s.out_rgb[0] + 0.7152f * s.out_rgb[1] + 0.0722f * s.out_rgb[2];
+	}
+	MutexLock lock(params_mtx);
+	surface_sample_cache = out;
+}
+
 void HFLuisaRenderer::_rt_run_self_test() {
 	last_op_ok.store(false, std::memory_order_release);
 	_dispatch_frame_rt(0.5f, true);
@@ -1613,7 +1727,7 @@ void HFLuisaRenderer::set_debug_view(int p_view_mode) {
 void HFLuisaRenderer::set_debug_view_mode(int p_view_mode) {
 	MutexLock lock(params_mtx);
 	sparse_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 4));
-	spike2_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 9));
+	spike2_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 12));
 }
 
 void HFLuisaRenderer::set_stress_brushes_enabled(bool p_enabled) {
@@ -1756,7 +1870,7 @@ Dictionary HFLuisaRenderer::probe_seam_continuity() {
 
 void HFLuisaRenderer::set_world_variant(int p_variant) {
 	MutexLock lock(params_mtx);
-	spike2_params.scene_variant = static_cast<uint32_t>(CLAMP(p_variant, 0, 2));
+	spike2_params.scene_variant = static_cast<uint32_t>(CLAMP(p_variant, 0, 4));
 }
 
 bool HFLuisaRenderer::register_blueprint(const String &p_id, const Dictionary &p_ir_dict) {
@@ -1925,6 +2039,367 @@ Dictionary HFLuisaRenderer::get_scene_stats() const {
 	d["vram_scene_mb"] = static_cast<int>(sc.vram_scene_mb);
 	d["compile_ms"] = scene_manager.get_compile_ms();
 	return d;
+}
+
+void HFLuisaRenderer::set_material_desc(int p_mat_id, const Dictionary &p_desc) {
+	if (p_mat_id < 0 || p_mat_id >= int(hf::kMaxMaterials)) {
+		return;
+	}
+	auto defaults = hf::make_default_material_library();
+	hf::HFMaterialDescPod m = defaults[static_cast<uint32_t>(p_mat_id)];
+	if (p_desc.has("albedo")) {
+		extract_color_linear(p_desc["albedo"], m.albedo);
+	}
+	if (p_desc.has("accent_color")) {
+		extract_color_linear(p_desc["accent_color"], m.accent_color);
+	}
+	if (p_desc.has("sss_color")) {
+		extract_color_linear(p_desc["sss_color"], m.sss_color);
+	}
+	if (p_desc.has("roughness")) {
+		m.roughness = float(p_desc["roughness"]);
+	}
+	if (p_desc.has("metallic")) {
+		m.metallic = float(p_desc["metallic"]);
+	}
+	if (p_desc.has("clearcoat")) {
+		m.clearcoat = float(p_desc["clearcoat"]);
+	}
+	if (p_desc.has("clearcoat_roughness")) {
+		m.clearcoat_roughness = float(p_desc["clearcoat_roughness"]);
+	}
+	if (p_desc.has("porosity")) {
+		m.porosity = float(p_desc["porosity"]);
+	}
+	if (p_desc.has("sss_strength")) {
+		m.sss_strength = float(p_desc["sss_strength"]);
+	}
+	if (p_desc.has("detail_scale")) {
+		m.detail_scale = float(p_desc["detail_scale"]);
+	}
+	if (p_desc.has("detail_strength")) {
+		m.detail_strength = float(p_desc["detail_strength"]);
+	}
+	if (p_desc.has("emissive_strength")) {
+		m.emissive_strength = float(p_desc["emissive_strength"]);
+	}
+	if (p_desc.has("wet_albedo_scale")) {
+		m.wet_albedo_scale = float(p_desc["wet_albedo_scale"]);
+	}
+	gbuffer_pipeline.set_material_desc(static_cast<uint32_t>(p_mat_id), m);
+}
+
+void HFLuisaRenderer::reset_materials() {
+	gbuffer_pipeline.reset_materials();
+}
+
+void HFLuisaRenderer::set_lights(const Array &p_lights) {
+	std::vector<hf::HFLightDescPod> lights;
+	lights.reserve(MIN(p_lights.size(), int(hf::kMaxLocalLights)));
+	for (int i = 0; i < p_lights.size() && lights.size() < hf::kMaxLocalLights; ++i) {
+		if (p_lights[i].get_type() != Variant::DICTIONARY) {
+			continue;
+		}
+		Dictionary ld = p_lights[i];
+		hf::HFLightDescPod l;
+		if (ld.has("pos")) {
+			extract_vec3(ld["pos"], l.pos);
+		}
+		if (ld.has("radius")) {
+			l.radius = float(ld["radius"]);
+		}
+		if (ld.has("color")) {
+			extract_color_linear(ld["color"], l.color);
+		}
+		if (ld.has("intensity")) {
+			l.intensity = float(ld["intensity"]);
+		}
+		if (ld.has("dir")) {
+			extract_vec3(ld["dir"], l.dir, 0.0f, -1.0f, 0.0f);
+		}
+		if (ld.has("type")) {
+			Variant tv = ld["type"];
+			if (tv.get_type() == Variant::STRING || tv.get_type() == Variant::STRING_NAME) {
+				String s = String(tv).to_lower();
+				if (s == "spot" || s == "spotlight") {
+					l.type = hf::HF_LIGHT_SPOT;
+				} else if (s == "kiln" || s == "area" || s == "kiln_area") {
+					l.type = hf::HF_LIGHT_KILN_AREA;
+				} else {
+					l.type = hf::HF_LIGHT_POINT;
+				}
+			} else {
+				l.type = static_cast<uint32_t>(CLAMP(int(tv), 0, 2));
+			}
+		}
+		if (ld.has("spot_angle_deg")) {
+			float outer_r = CLAMP(float(ld["spot_angle_deg"]), 5.0f, 88.0f) * kDeg2Rad;
+			l.spot_cos_outer = std::cos(outer_r);
+			l.spot_cos_inner = std::cos(outer_r * 0.65f);
+		}
+		if (ld.has("spot_inner_deg")) {
+			l.spot_cos_inner = std::cos(CLAMP(float(ld["spot_inner_deg"]), 2.0f, 85.0f) * kDeg2Rad);
+		}
+		if (ld.has("flicker_amp")) {
+			l.flicker_amp = float(ld["flicker_amp"]);
+		}
+		if (ld.has("flicker_freq")) {
+			l.flicker_freq = float(ld["flicker_freq"]);
+		}
+		lights.push_back(l);
+	}
+	gbuffer_pipeline.set_lights(lights);
+}
+
+void HFLuisaRenderer::set_env_volumes(const Array &p_volumes) {
+	std::vector<hf::HFLocalEnvVolumePod> vols;
+	vols.reserve(MIN(p_volumes.size(), int(hf::kMaxLocalEnvVolumes)));
+	for (int i = 0; i < p_volumes.size() && vols.size() < hf::kMaxLocalEnvVolumes; ++i) {
+		if (p_volumes[i].get_type() != Variant::DICTIONARY) {
+			continue;
+		}
+		Dictionary vd = p_volumes[i];
+		hf::HFLocalEnvVolumePod v;
+		if (vd.has("type")) {
+			Variant tv = vd["type"];
+			if (tv.get_type() == Variant::STRING || tv.get_type() == Variant::STRING_NAME) {
+				String s = String(tv).to_lower();
+				if (s == "water" || s == "water_volume") {
+					v.type = hf::HF_ENV_VOL_WATER;
+				} else if (s == "fire" || s == "fire_heat" || s == "fire_heat_volume") {
+					v.type = hf::HF_ENV_VOL_FIRE_HEAT;
+				} else if (s == "paint" || s == "paint_spray") {
+					v.type = hf::HF_ENV_VOL_PAINT_SPRAY;
+				} else if (s == "glass" || s == "glass_conduit" || s == "conduit" || s == "pod") {
+					v.type = hf::HF_ENV_VOL_GLASS_CONDUIT;
+				} else {
+					v.type = hf::HF_ENV_VOL_SHELTER;
+				}
+			} else {
+				v.type = static_cast<uint32_t>(CLAMP(int(tv), 0, 4));
+			}
+		}
+		if (vd.has("pos")) {
+			extract_vec3(vd["pos"], v.pos);
+		}
+		if (vd.has("extents")) {
+			extract_vec3(vd["extents"], v.extents, 1.0f, 1.0f, 1.0f);
+		} else if (vd.has("pos_b")) {
+			extract_vec3(vd["pos_b"], v.extents, 0.0f, 2.0f, 0.0f);
+		} else if (vd.has("radius")) {
+			v.extents[0] = float(vd["radius"]);
+			v.extents[1] = vd.has("core_radius") ? float(vd["core_radius"]) : (v.extents[0] * 0.42f);
+			v.extents[2] = v.extents[0];
+		}
+		if (vd.has("param0")) {
+			v.param0 = float(vd["param0"]);
+		} else if (vd.has("outer_radius")) {
+			v.param0 = float(vd["outer_radius"]);
+		} else if (vd.has("intensity")) {
+			v.param0 = float(vd["intensity"]);
+		} else if (vd.has("turbidity")) {
+			v.param0 = float(vd["turbidity"]);
+		} else if (vd.has("softness")) {
+			v.param0 = float(vd["softness"]);
+		}
+		if (vd.has("param1")) {
+			v.param1 = float(vd["param1"]);
+		} else if (vd.has("inner_radius")) {
+			v.param1 = float(vd["inner_radius"]);
+		} else if (vd.has("ripple_amp")) {
+			v.param1 = float(vd["ripple_amp"]);
+		} else if (vd.has("steam_boost")) {
+			v.param1 = float(vd["steam_boost"]);
+		} else if (vd.has("palette")) {
+			v.param1 = float(vd["palette"]);
+		}
+		if (vd.has("param2")) {
+			v.param2 = float(vd["param2"]);
+		} else if (vd.has("fluid_mode")) {
+			v.param2 = float(vd["fluid_mode"]);
+		}
+		if (vd.has("param3")) {
+			v.param3 = float(vd["param3"]);
+		} else if (vd.has("flow_speed")) {
+			v.param3 = float(vd["flow_speed"]);
+		}
+		if (vd.has("color")) {
+			extract_color_linear(vd["color"], v.aux_color);
+		}
+		vols.push_back(v);
+	}
+	gbuffer_pipeline.set_env_volumes(vols);
+}
+
+void HFLuisaRenderer::set_global_env_state(const Dictionary &p_env_dict) {
+	hf::HFGlobalEnvStatePod e;
+	if (p_env_dict.has("time_of_day_hours")) {
+		e.time_of_day_hours = float(p_env_dict["time_of_day_hours"]);
+		e.use_time_of_day = true;
+	}
+	if (p_env_dict.has("use_time_of_day")) {
+		e.use_time_of_day = bool(p_env_dict["use_time_of_day"]);
+	}
+	if (p_env_dict.has("sun_intensity")) {
+		e.sun_intensity = float(p_env_dict["sun_intensity"]);
+	}
+	if (p_env_dict.has("rain")) {
+		e.rain_intensity = CLAMP(float(p_env_dict["rain"]), 0.0f, 1.0f);
+	} else if (p_env_dict.has("rain_intensity")) {
+		e.rain_intensity = CLAMP(float(p_env_dict["rain_intensity"]), 0.0f, 1.0f);
+	}
+	if (p_env_dict.has("snow")) {
+		e.snow_intensity = CLAMP(float(p_env_dict["snow"]), 0.0f, 1.0f);
+	} else if (p_env_dict.has("snow_intensity")) {
+		e.snow_intensity = CLAMP(float(p_env_dict["snow_intensity"]), 0.0f, 1.0f);
+	}
+	if (p_env_dict.has("ambient_temp")) {
+		e.ambient_temp = CLAMP(float(p_env_dict["ambient_temp"]), 0.0f, 1.0f);
+	}
+	if (p_env_dict.has("wind")) {
+		extract_vec3(p_env_dict["wind"], e.wind, 0.35f, 0.0f, 0.15f);
+	}
+	if (p_env_dict.has("moon_star_intensity")) {
+		e.moon_star_intensity = CLAMP(float(p_env_dict["moon_star_intensity"]), 0.0f, 1.5f);
+	}
+	gbuffer_pipeline.set_global_env_state(e);
+}
+
+void HFLuisaRenderer::set_atmosphere_preset(const String &p_preset_name, float p_blend_sec) {
+	CharString utf8 = p_preset_name.utf8();
+	uint32_t pid = hf::parse_atmosphere_preset_id(std::string(utf8.get_data()));
+	gbuffer_pipeline.set_atmosphere_preset(pid, MAX(p_blend_sec, 0.0f));
+}
+
+void HFLuisaRenderer::set_atmosphere_params(const Dictionary &p_atmo_dict) {
+	uint32_t base_id = hf::HF_ATMO_ACT1_SUNSET;
+	if (p_atmo_dict.has("preset")) {
+		CharString utf8 = String(p_atmo_dict["preset"]).utf8();
+		base_id = hf::parse_atmosphere_preset_id(std::string(utf8.get_data()));
+	}
+	hf::HFAtmosphereParamsPod a = hf::make_atmosphere_preset(base_id);
+	if (p_atmo_dict.has("key_dir")) {
+		extract_vec3(p_atmo_dict["key_dir"], a.key_dir, a.key_dir[0], a.key_dir[1], a.key_dir[2]);
+	}
+	if (p_atmo_dict.has("key_intensity")) {
+		a.key_intensity = float(p_atmo_dict["key_intensity"]);
+	}
+	if (p_atmo_dict.has("key_color")) {
+		extract_color_linear(p_atmo_dict["key_color"], a.key_color);
+	}
+	if (p_atmo_dict.has("sky_zenith")) {
+		extract_color_linear(p_atmo_dict["sky_zenith"], a.sky_zenith);
+	}
+	if (p_atmo_dict.has("sky_horizon")) {
+		extract_color_linear(p_atmo_dict["sky_horizon"], a.sky_horizon);
+	}
+	if (p_atmo_dict.has("fog_color")) {
+		extract_color_linear(p_atmo_dict["fog_color"], a.fog_color);
+	}
+	if (p_atmo_dict.has("fog_density")) {
+		a.fog_density = float(p_atmo_dict["fog_density"]);
+	}
+	if (p_atmo_dict.has("godray_strength")) {
+		a.godray_strength = float(p_atmo_dict["godray_strength"]);
+	}
+	if (p_atmo_dict.has("starsea_intensity")) {
+		a.starsea_intensity = float(p_atmo_dict["starsea_intensity"]);
+	}
+	if (p_atmo_dict.has("ambient_intensity")) {
+		a.ambient_intensity = float(p_atmo_dict["ambient_intensity"]);
+	}
+	if (p_atmo_dict.has("ao_strength")) {
+		a.ao_strength = float(p_atmo_dict["ao_strength"]);
+	}
+	if (p_atmo_dict.has("shadow_softness")) {
+		a.shadow_softness = float(p_atmo_dict["shadow_softness"]);
+	}
+	gbuffer_pipeline.set_atmosphere_params(a);
+}
+
+void HFLuisaRenderer::set_post_params(const Dictionary &p_post_dict) {
+	hf::HFPostParamsPod pp;
+	if (p_post_dict.has("exposure")) pp.exposure = float(p_post_dict["exposure"]);
+	if (p_post_dict.has("bloom_strength")) pp.bloom_strength = float(p_post_dict["bloom_strength"]);
+	if (p_post_dict.has("bloom_threshold")) pp.bloom_threshold = float(p_post_dict["bloom_threshold"]);
+	if (p_post_dict.has("bloom_knee")) pp.bloom_knee = float(p_post_dict["bloom_knee"]);
+	if (p_post_dict.has("dof_strength")) pp.dof_strength = float(p_post_dict["dof_strength"]);
+	if (p_post_dict.has("dof_focus_y")) pp.dof_focus_y = float(p_post_dict["dof_focus_y"]);
+	if (p_post_dict.has("dof_band_width")) pp.dof_band_width = float(p_post_dict["dof_band_width"]);
+	if (p_post_dict.has("dof_max_radius")) pp.dof_max_radius = float(p_post_dict["dof_max_radius"]);
+	if (p_post_dict.has("saturation")) pp.saturation = float(p_post_dict["saturation"]);
+	if (p_post_dict.has("contrast")) pp.contrast = float(p_post_dict["contrast"]);
+	if (p_post_dict.has("vignette")) pp.vignette = float(p_post_dict["vignette"]);
+	if (p_post_dict.has("agx_shoulder")) pp.agx_shoulder = float(p_post_dict["agx_shoulder"]);
+	if (p_post_dict.has("grade_lift")) extract_vec3(p_post_dict["grade_lift"], pp.grade_lift, 0.0f, 0.0f, 0.0f);
+	if (p_post_dict.has("grade_gamma")) extract_vec3(p_post_dict["grade_gamma"], pp.grade_gamma, 1.0f, 1.0f, 1.0f);
+	if (p_post_dict.has("grade_gain")) extract_vec3(p_post_dict["grade_gain"], pp.grade_gain, 1.0f, 1.0f, 1.0f);
+	bool override_p = p_post_dict.has("override_preset") ? bool(p_post_dict["override_preset"]) : true;
+	gbuffer_pipeline.set_post_params(pp, override_p);
+}
+
+void HFLuisaRenderer::clear_post_override() {
+	gbuffer_pipeline.clear_post_override();
+}
+
+void HFLuisaRenderer::set_lookdev_overrides(const Dictionary &p_ld_dict) {
+	hf::HFLookDevOverridePod ld;
+	ld.enabled = p_ld_dict.has("enabled") ? bool(p_ld_dict["enabled"]) : true;
+	if (p_ld_dict.has("wetness")) ld.wetness_bias = CLAMP(float(p_ld_dict["wetness"]), 0.0f, 1.0f);
+	if (p_ld_dict.has("dry_crack")) ld.dry_crack_bias = CLAMP(float(p_ld_dict["dry_crack"]), 0.0f, 1.0f);
+	if (p_ld_dict.has("shell_integrity")) ld.shell_integrity = CLAMP(float(p_ld_dict["shell_integrity"]), 0.0f, 1.0f);
+	if (p_ld_dict.has("kintsugi_glow")) ld.kintsugi_glow = CLAMP(float(p_ld_dict["kintsugi_glow"]), 0.0f, 3.0f);
+	if (p_ld_dict.has("paint_cover")) ld.paint_cover_bias = CLAMP(float(p_ld_dict["paint_cover"]), 0.0f, 1.0f);
+	if (p_ld_dict.has("paint_palette")) ld.paint_palette = static_cast<uint32_t>(CLAMP(int(p_ld_dict["paint_palette"]), 0, 4));
+	if (p_ld_dict.has("stop_motion_12fps")) ld.stop_motion_12fps = bool(p_ld_dict["stop_motion_12fps"]);
+	if (p_ld_dict.has("key_override_active")) ld.key_override_active = bool(p_ld_dict["key_override_active"]);
+	if (p_ld_dict.has("key_yaw_deg")) {
+		ld.key_yaw_deg = float(p_ld_dict["key_yaw_deg"]);
+		if (!p_ld_dict.has("key_override_active")) {
+			ld.key_override_active = true;
+		}
+	}
+	if (p_ld_dict.has("key_pitch_deg")) {
+		ld.key_pitch_deg = float(p_ld_dict["key_pitch_deg"]);
+		if (!p_ld_dict.has("key_override_active")) {
+			ld.key_override_active = true;
+		}
+	}
+	gbuffer_pipeline.set_lookdev_overrides(ld);
+}
+
+bool HFLuisaRenderer::capture_screenshot_png(const String &p_path) {
+	return save_screenshot_png(p_path);
+}
+
+Dictionary HFLuisaRenderer::analyze_image_histogram(const Rect2 &p_roi_uv, int p_target_entity_id) {
+	if (!initialized) {
+		return Dictionary();
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_analyze_image_histogram).bind(p_roi_uv, p_target_entity_id));
+		rs->sync();
+	} else {
+		_rt_analyze_image_histogram(p_roi_uv, p_target_entity_id);
+	}
+	MutexLock lock(params_mtx);
+	return histogram_result_cache;
+}
+
+Dictionary HFLuisaRenderer::sample_surface_state(const Vector2 &p_screen_uv) {
+	if (!initialized) {
+		return Dictionary();
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_sample_surface_state).bind(p_screen_uv.x, p_screen_uv.y));
+		rs->sync();
+	} else {
+		_rt_sample_surface_state(p_screen_uv.x, p_screen_uv.y);
+	}
+	MutexLock lock(params_mtx);
+	return surface_sample_cache;
 }
 
 void HFLuisaRenderer::reset_profiler() {
@@ -2127,6 +2602,20 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("stamp_blueprint_to_world", "blueprint_id", "pos", "rot_deg", "scale", "combine_op", "smooth_k", "mat_override", "revert_only"), &HFLuisaRenderer::stamp_blueprint_to_world, DEFVAL(Vector3()), DEFVAL(1.0f), DEFVAL(String("smin")), DEFVAL(0.14f), DEFVAL(-1), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("analyze_silhouette_metrics", "body_entity_id", "hat_entity_id"), &HFLuisaRenderer::analyze_silhouette_metrics, DEFVAL(0), DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("get_scene_stats"), &HFLuisaRenderer::get_scene_stats);
+
+	ClassDB::bind_method(D_METHOD("set_material_desc", "mat_id", "desc"), &HFLuisaRenderer::set_material_desc);
+	ClassDB::bind_method(D_METHOD("reset_materials"), &HFLuisaRenderer::reset_materials);
+	ClassDB::bind_method(D_METHOD("set_lights", "lights"), &HFLuisaRenderer::set_lights);
+	ClassDB::bind_method(D_METHOD("set_env_volumes", "volumes"), &HFLuisaRenderer::set_env_volumes);
+	ClassDB::bind_method(D_METHOD("set_global_env_state", "env_dict"), &HFLuisaRenderer::set_global_env_state);
+	ClassDB::bind_method(D_METHOD("set_atmosphere_preset", "preset_name", "blend_sec"), &HFLuisaRenderer::set_atmosphere_preset, DEFVAL(0.0f));
+	ClassDB::bind_method(D_METHOD("set_atmosphere_params", "atmo_dict"), &HFLuisaRenderer::set_atmosphere_params);
+	ClassDB::bind_method(D_METHOD("set_post_params", "post_dict"), &HFLuisaRenderer::set_post_params);
+	ClassDB::bind_method(D_METHOD("clear_post_override"), &HFLuisaRenderer::clear_post_override);
+	ClassDB::bind_method(D_METHOD("set_lookdev_overrides", "ld_dict"), &HFLuisaRenderer::set_lookdev_overrides);
+	ClassDB::bind_method(D_METHOD("capture_screenshot_png", "path"), &HFLuisaRenderer::capture_screenshot_png);
+	ClassDB::bind_method(D_METHOD("analyze_image_histogram", "roi_uv", "target_entity_id"), &HFLuisaRenderer::analyze_image_histogram, DEFVAL(Rect2(0.0f, 0.0f, 1.0f, 1.0f)), DEFVAL(0));
+	ClassDB::bind_method(D_METHOD("sample_surface_state", "screen_uv"), &HFLuisaRenderer::sample_surface_state);
 
 	ClassDB::bind_method(D_METHOD("reset_profiler"), &HFLuisaRenderer::reset_profiler);
 	ClassDB::bind_method(D_METHOD("get_stats"), &HFLuisaRenderer::get_stats);
