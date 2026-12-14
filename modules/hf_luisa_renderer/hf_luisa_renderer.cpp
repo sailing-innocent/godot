@@ -1039,7 +1039,13 @@ void HFLuisaRenderer::_rt_export_json(const String &p_path) {
 			MutexLock lock(params_mtx);
 			svar = spike2_params.scene_variant;
 		}
-		if (svar == 1u || svar == 2u) {
+		if (svar == 5u) {
+			extra.spike_id = "spike-05";
+			extra.scene_id = "ts_05_semantic_deformation_theater";
+		} else if (svar == 3u || svar == 4u) {
+			extra.spike_id = "spike-04";
+			extra.scene_id = "ts_04_lookdev_stage";
+		} else if (svar == 1u || svar == 2u) {
 			extra.spike_id = "spike-03";
 			extra.scene_id = "ts_03_dsl_scene_workbench";
 		} else {
@@ -1390,6 +1396,97 @@ void HFLuisaRenderer::_rt_sample_surface_state(float p_u, float p_v) {
 	}
 	MutexLock lock(params_mtx);
 	surface_sample_cache = out;
+}
+
+void HFLuisaRenderer::_rt_get_entity_physical_state(int p_entity_id) {
+	Dictionary out;
+	out["valid"] = false;
+	out["entity_id"] = p_entity_id;
+	if (initialized && luisa_stream && spike2_active && gbuffer_pipeline.is_ready() && p_entity_id > 0) {
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+		hf::HFEntityPhysicalStatePod st = gbuffer_pipeline.readback_entity_physical_state(*luisa_stream, static_cast<uint32_t>(p_entity_id));
+		out["valid"] = st.valid;
+		out["entity_id"] = static_cast<int>(st.entity_id);
+		out["wetness"] = st.wetness;
+		out["thermal"] = st.thermal;
+		out["snow_frost"] = st.snow_frost;
+		out["dry_crack_scorch"] = st.dry_crack_scorch;
+		out["shelter_factor"] = st.shelter_factor;
+		out["slump_amount"] = st.slump_amount;
+		out["slump_rate"] = st.slump_rate;
+		out["freeze_ratio"] = st.freeze_ratio;
+		out["freeze_locked"] = st.freeze_locked;
+		out["shell_integrity"] = st.shell_integrity;
+		out["intact_shell_chunks"] = static_cast<int>(st.intact_shell_chunks);
+		out["split_offset"] = st.split_offset;
+		out["kintsugi_glow"] = st.kintsugi_glow;
+		out["growth_t"] = st.growth_t;
+		out["t_pose"] = st.t_pose;
+		out["fingerprint_phase"] = static_cast<int>(st.fingerprint_phase);
+		out["anim_clock_mode"] = static_cast<int>(st.anim_clock_mode);
+		out["crack_count"] = static_cast<int>(st.crack_count);
+		out["hidden"] = st.hidden;
+	}
+	MutexLock lock(params_mtx);
+	entity_phys_state_cache = out;
+}
+
+void HFLuisaRenderer::_rt_refresh_deform_stats() {
+	Dictionary out;
+	if (initialized && luisa_stream && spike2_active && gbuffer_pipeline.is_ready()) {
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+		gbuffer_pipeline.refresh_deform_counters(*luisa_stream);
+		hf::HFDeformationStatsPod s = gbuffer_pipeline.get_deformation_stats();
+		out["tracked_entities"] = static_cast<int>(s.tracked_entities);
+		out["stepped_12fps_entities"] = static_cast<int>(s.stepped_12fps_entities);
+		out["continuous_entities"] = static_cast<int>(s.continuous_entities);
+		out["auto_shelter_volumes"] = static_cast<int>(s.auto_shelter_volumes);
+		out["debris_pool_capacity"] = static_cast<int>(s.debris_pool_capacity);
+		out["active_debris_count"] = static_cast<int>(s.active_debris_count);
+		out["spawned_debris_total"] = static_cast<int>(s.spawned_debris_total);
+		out["reclaimed_debris_total"] = static_cast<int>(s.reclaimed_debris_total);
+		out["camera_shake"] = Vector2(s.camera_shake_x, s.camera_shake_y);
+		out["vram_deform_mb"] = static_cast<int>(s.vram_deform_mb);
+	}
+	MutexLock lock(params_mtx);
+	deform_stats_cache = out;
+}
+
+void HFLuisaRenderer::_rt_measure_roi_frame_diff(const Array &p_roi_rects, const Array &p_entity_filters, bool p_reset_reference) {
+	Array out;
+	if (initialized && luisa_device && luisa_stream && output_image && spike2_active && gbuffer_pipeline.is_ready()) {
+		std::vector<hf::HFRoiDiffBoxPod> boxes;
+		std::vector<uint32_t> efilters;
+		int n = MIN(p_roi_rects.size(), static_cast<int>(hf::kMaxRoiDiffBoxes));
+		boxes.reserve(n);
+		efilters.reserve(n);
+		for (int i = 0; i < n; ++i) {
+			Rect2 r = p_roi_rects[i];
+			hf::HFRoiDiffBoxPod b;
+			b.u0 = CLAMP(r.position.x, 0.0f, 1.0f);
+			b.v0 = CLAMP(r.position.y, 0.0f, 1.0f);
+			b.u1 = CLAMP(r.position.x + r.size.x, b.u0 + 0.001f, 1.0f);
+			b.v1 = CLAMP(r.position.y + r.size.y, b.v0 + 0.001f, 1.0f);
+			boxes.push_back(b);
+			uint32_t ef = (i < p_entity_filters.size()) ? static_cast<uint32_t>(MAX(int(p_entity_filters[i]), 0)) : 0u;
+			efilters.push_back(ef);
+		}
+		shared_output_state.output_write_pass_active.store(true, std::memory_order_release);
+		std::vector<hf::HFRoiDiffResultPod> res = gbuffer_pipeline.measure_roi_frame_diff(
+				*luisa_device, *luisa_stream, *output_image, boxes, efilters, p_reset_reference);
+		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
+		for (const hf::HFRoiDiffResultPod &r : res) {
+			Dictionary d;
+			d["total_pixels"] = static_cast<int>(r.total_pixels);
+			d["changed_pixels"] = static_cast<int>(r.changed_pixels);
+			d["changed_ratio"] = r.changed_ratio;
+			d["mean_abs_diff"] = r.mean_abs_diff;
+			d["max_abs_diff"] = r.max_abs_diff;
+			out.push_back(d);
+		}
+	}
+	MutexLock lock(params_mtx);
+	roi_diff_result_cache = out;
 }
 
 void HFLuisaRenderer::_rt_run_self_test() {
@@ -1870,7 +1967,7 @@ Dictionary HFLuisaRenderer::probe_seam_continuity() {
 
 void HFLuisaRenderer::set_world_variant(int p_variant) {
 	MutexLock lock(params_mtx);
-	spike2_params.scene_variant = static_cast<uint32_t>(CLAMP(p_variant, 0, 4));
+	spike2_params.scene_variant = static_cast<uint32_t>(CLAMP(p_variant, 0, 5));
 }
 
 bool HFLuisaRenderer::register_blueprint(const String &p_id, const Dictionary &p_ir_dict) {
@@ -1943,6 +2040,7 @@ bool HFLuisaRenderer::remove_instance(int p_instance_id) {
 
 void HFLuisaRenderer::clear_instances() {
 	scene_manager.clear_instances();
+	gbuffer_pipeline.clear_deformation_and_semantics();
 }
 
 bool HFLuisaRenderer::update_instance_transform(int p_instance_id, const Vector3 &p_pos, const Vector3 &p_rot_deg, float p_scale) {
@@ -2402,6 +2500,333 @@ Dictionary HFLuisaRenderer::sample_surface_state(const Vector2 &p_screen_uv) {
 	return surface_sample_cache;
 }
 
+void HFLuisaRenderer::set_entity_pose_params(int p_entity_id, const Dictionary &p_pose_dict) {
+	if (p_entity_id <= 0) {
+		return;
+	}
+	hf::HFEntityPoseParamsPod p;
+	if (p_pose_dict.has("anim_clock_mode")) {
+		p.has_clock_mode = true;
+		Variant v = p_pose_dict["anim_clock_mode"];
+		if (v.get_type() == Variant::STRING || v.get_type() == Variant::STRING_NAME) {
+			String s = String(v).to_lower();
+			p.anim_clock_mode = (s.contains("12") || s.contains("step")) ? hf::HF_CLOCK_STEPPED_12FPS : hf::HF_CLOCK_CONTINUOUS_NATIVE;
+		} else {
+			p.anim_clock_mode = (int(v) != 0) ? hf::HF_CLOCK_STEPPED_12FPS : hf::HF_CLOCK_CONTINUOUS_NATIVE;
+		}
+	}
+	if (p_pose_dict.has("phase_offset")) {
+		p.has_phase_offset = true;
+		p.phase_offset = float(p_pose_dict["phase_offset"]);
+	}
+	if (p_pose_dict.has("hitstop_freeze_sec")) {
+		p.has_hitstop = true;
+		p.hitstop_freeze_sec = float(p_pose_dict["hitstop_freeze_sec"]);
+	}
+	if (p_pose_dict.has("move_vel")) {
+		p.has_move_vel = true;
+		extract_vec3(p_pose_dict["move_vel"], p.move_vel);
+	}
+	if (p_pose_dict.has("squash_y")) {
+		p.has_squash_y = true;
+		p.squash_y = float(p_pose_dict["squash_y"]);
+	}
+	if (p_pose_dict.has("squash_impulse")) {
+		p.has_squash_impulse = true;
+		p.squash_impulse = float(p_pose_dict["squash_impulse"]);
+	}
+	if (p_pose_dict.has("arm_action_pose")) {
+		p.has_arm_pose = true;
+		Variant v = p_pose_dict["arm_action_pose"];
+		if (v.get_type() == Variant::STRING || v.get_type() == Variant::STRING_NAME) {
+			String s = String(v).to_lower();
+			if (s.contains("raise")) p.arm_action_pose = hf::HF_POSE_RAISE_HAT;
+			else if (s.contains("throw")) p.arm_action_pose = hf::HF_POSE_THROW;
+			else if (s.contains("repair")) p.arm_action_pose = hf::HF_POSE_REPAIR;
+			else if (s.contains("hit") || s.contains("shake")) p.arm_action_pose = hf::HF_POSE_HIT_SHAKE;
+			else if (s.contains("shiver")) p.arm_action_pose = hf::HF_POSE_SHIVER;
+			else p.arm_action_pose = hf::HF_POSE_IDLE;
+		} else {
+			p.arm_action_pose = static_cast<uint32_t>(MAX(int(v), 0));
+		}
+		if (p_pose_dict.has("arm_action_phase")) {
+			p.arm_action_phase = float(p_pose_dict["arm_action_phase"]);
+		}
+	}
+	if (p_pose_dict.has("hat_spring_impulse")) {
+		p.has_hat_spring_impulse = true;
+		extract_vec3(p_pose_dict["hat_spring_impulse"], p.hat_spring_impulse);
+	}
+	if (p_pose_dict.has("hat_tilt_deg")) {
+		p.has_hat_tilt = true;
+		float deg[3] = { 0.0f, 0.0f, 0.0f };
+		extract_vec3(p_pose_dict["hat_tilt_deg"], deg);
+		p.hat_tilt_rad[0] = deg[0] * kDeg2Rad;
+		p.hat_tilt_rad[1] = deg[1] * kDeg2Rad;
+		p.hat_tilt_rad[2] = deg[2] * kDeg2Rad;
+	}
+	if (p_pose_dict.has("breathe_amp")) {
+		p.has_breathe_amp = true;
+		p.breathe_amp = float(p_pose_dict["breathe_amp"]);
+	}
+	if (p_pose_dict.has("slump_enabled")) {
+		p.has_slump_enabled = true;
+		p.slump_enabled = bool(p_pose_dict["slump_enabled"]);
+	}
+	if (p_pose_dict.has("slump_amount")) {
+		p.has_slump_amount = true;
+		p.slump_amount = float(p_pose_dict["slump_amount"]);
+	}
+	if (p_pose_dict.has("shiver_amp")) {
+		p.has_shiver_amp = true;
+		p.shiver_amp = float(p_pose_dict["shiver_amp"]);
+	}
+	if (p_pose_dict.has("shell_voronoi_enabled")) {
+		p.has_shell_voronoi = true;
+		p.shell_voronoi_enabled = bool(p_pose_dict["shell_voronoi_enabled"]);
+	}
+	if (p_pose_dict.has("shell_chunk_bitmask")) {
+		p.has_shell_mask = true;
+		p.shell_chunk_bitmask = static_cast<uint64_t>(int64_t(p_pose_dict["shell_chunk_bitmask"]));
+	}
+	if (p_pose_dict.has("hollow_shell")) {
+		p.has_hollow_shell = true;
+		p.hollow_shell = bool(p_pose_dict["hollow_shell"]);
+	}
+	if (p_pose_dict.has("split_offset")) {
+		p.has_split_offset = true;
+		p.split_offset = float(p_pose_dict["split_offset"]);
+	}
+	if (p_pose_dict.has("kintsugi_glow")) {
+		p.has_kintsugi_glow = true;
+		p.kintsugi_glow = float(p_pose_dict["kintsugi_glow"]);
+	}
+	if (p_pose_dict.has("kintsugi_wave_y")) {
+		p.has_kintsugi_wave_y = true;
+		p.kintsugi_wave_y = float(p_pose_dict["kintsugi_wave_y"]);
+	}
+	if (p_pose_dict.has("growth_t")) {
+		p.has_growth_t = true;
+		p.growth_t = float(p_pose_dict["growth_t"]);
+	}
+	if (p_pose_dict.has("shelter_brim_radius")) {
+		p.has_shelter_brim = true;
+		p.shelter_brim_radius = float(p_pose_dict["shelter_brim_radius"]);
+		if (p_pose_dict.has("shelter_brim_height")) p.shelter_brim_height = float(p_pose_dict["shelter_brim_height"]);
+		if (p_pose_dict.has("shelter_y_offset")) p.shelter_y_offset = float(p_pose_dict["shelter_y_offset"]);
+	}
+	if (p_pose_dict.has("init_wetness") || p_pose_dict.has("init_thermal") || p_pose_dict.has("init_snow_frost") || p_pose_dict.has("init_dry_crack")) {
+		p.has_env_override = true;
+		if (p_pose_dict.has("init_wetness")) p.init_wetness = float(p_pose_dict["init_wetness"]);
+		if (p_pose_dict.has("init_thermal")) p.init_thermal = float(p_pose_dict["init_thermal"]);
+		if (p_pose_dict.has("init_snow_frost")) p.init_snow_frost = float(p_pose_dict["init_snow_frost"]);
+		if (p_pose_dict.has("init_dry_crack")) p.init_dry_crack = float(p_pose_dict["init_dry_crack"]);
+	}
+	if (p_pose_dict.has("paint_cover")) {
+		p.has_paint_override = true;
+		p.paint_cover = float(p_pose_dict["paint_cover"]);
+		if (p_pose_dict.has("paint_palette")) p.paint_palette = static_cast<uint32_t>(MAX(int(p_pose_dict["paint_palette"]), 0));
+	}
+	if (p_pose_dict.has("hidden")) {
+		p.has_hidden = true;
+		p.hidden = bool(p_pose_dict["hidden"]);
+	}
+	if (p_pose_dict.has("porosity")) {
+		p.has_porosity = true;
+		p.porosity = float(p_pose_dict["porosity"]);
+	}
+	gbuffer_pipeline.set_entity_pose_params(static_cast<uint32_t>(p_entity_id), p);
+}
+
+void HFLuisaRenderer::emit_semantic_event(const String &p_event_name, const Dictionary &p_payload) {
+	hf::HFSemanticEventPod ev;
+	ev.name = p_event_name.utf8().get_data();
+	if (p_payload.has("entity_id")) ev.entity_id = static_cast<uint32_t>(MAX(int(p_payload["entity_id"]), 0));
+	if (p_payload.has("target_id") && ev.entity_id == 0u) ev.entity_id = static_cast<uint32_t>(MAX(int(p_payload["target_id"]), 0));
+	if (p_payload.has("gear_rig_id") && ev.entity_id == 0u) ev.entity_id = static_cast<uint32_t>(MAX(int(p_payload["gear_rig_id"]), 0));
+
+	if (p_payload.has("secondary_id")) ev.secondary_id = static_cast<uint32_t>(MAX(int(p_payload["secondary_id"]), 0));
+	if (p_payload.has("hat_instance_id") && ev.secondary_id == 0u) ev.secondary_id = static_cast<uint32_t>(MAX(int(p_payload["hat_instance_id"]), 0));
+	if (p_payload.has("core_entity_id") && ev.secondary_id == 0u) ev.secondary_id = static_cast<uint32_t>(MAX(int(p_payload["core_entity_id"]), 0));
+	if (p_payload.has("detach_hat_entity_id") && ev.secondary_id == 0u) ev.secondary_id = static_cast<uint32_t>(MAX(int(p_payload["detach_hat_entity_id"]), 0));
+	if (p_payload.has("tertiary_id")) ev.tertiary_id = static_cast<uint32_t>(MAX(int(p_payload["tertiary_id"]), 0));
+
+	if (p_payload.has("gear_ids")) {
+		Array arr = p_payload["gear_ids"];
+		for (int i = 0; i < arr.size(); ++i) {
+			ev.entity_ids.push_back(static_cast<uint32_t>(MAX(int(arr[i]), 0)));
+		}
+	}
+
+	if (p_payload.has("hat_blueprint_id")) ev.string_param0 = String(p_payload["hat_blueprint_id"]).utf8().get_data();
+	else if (p_payload.has("debris_style")) ev.string_param0 = String(p_payload["debris_style"]).utf8().get_data();
+	else if (p_payload.has("paint_type")) ev.string_param0 = String(p_payload["paint_type"]).utf8().get_data();
+	else if (p_payload.has("style")) ev.string_param0 = String(p_payload["style"]).utf8().get_data();
+
+	if (p_payload.has("stage")) ev.string_param1 = String(p_payload["stage"]).utf8().get_data();
+	else if (p_payload.has("socket_name")) ev.string_param1 = String(p_payload["socket_name"]).utf8().get_data();
+
+	if (p_payload.has("world_pos")) {
+		ev.has_vec3_a = true;
+		extract_vec3(p_payload["world_pos"], ev.vec3_a);
+	} else if (p_payload.has("hit_pos")) {
+		ev.has_vec3_a = true;
+		extract_vec3(p_payload["hit_pos"], ev.vec3_a);
+	} else if (p_payload.has("impulse_vec3")) {
+		ev.has_vec3_a = true;
+		extract_vec3(p_payload["impulse_vec3"], ev.vec3_a);
+	} else if (p_payload.has("wind_dir")) {
+		ev.has_vec3_a = true;
+		extract_vec3(p_payload["wind_dir"], ev.vec3_a);
+	} else if (p_payload.has("vent_pos")) {
+		ev.has_vec3_a = true;
+		extract_vec3(p_payload["vent_pos"], ev.vec3_a);
+	}
+
+	if (p_payload.has("speeds")) {
+		ev.has_vec3_b = true;
+		extract_vec3(p_payload["speeds"], ev.vec3_b);
+	}
+
+	if (p_payload.has("radius")) ev.radius = float(p_payload["radius"]);
+	if (p_payload.has("intensity")) ev.intensity = float(p_payload["intensity"]);
+	if (p_payload.has("duration")) ev.duration = float(p_payload["duration"]);
+
+	if (p_payload.has("rain")) { ev.has_scalar0 = true; ev.scalar0 = float(p_payload["rain"]); }
+	else if (p_payload.has("target_hour")) { ev.has_scalar0 = true; ev.scalar0 = float(p_payload["target_hour"]); }
+	else if (p_payload.has("progress_target")) { ev.has_scalar0 = true; ev.scalar0 = float(p_payload["progress_target"]); }
+	else if (p_payload.has("shelter_radius")) { ev.has_scalar0 = true; ev.scalar0 = float(p_payload["shelter_radius"]); }
+	else if (p_payload.has("split_offset")) { ev.has_scalar0 = true; ev.scalar0 = float(p_payload["split_offset"]); }
+
+	if (p_payload.has("sun")) { ev.has_scalar1 = true; ev.scalar1 = float(p_payload["sun"]); }
+	else if (p_payload.has("progress_start")) { ev.has_scalar1 = true; ev.scalar1 = float(p_payload["progress_start"]); }
+	if (p_payload.has("snow")) { ev.has_scalar2 = true; ev.scalar2 = float(p_payload["snow"]); }
+	if (p_payload.has("ambient_temp")) { ev.has_scalar3 = true; ev.scalar3 = float(p_payload["ambient_temp"]); }
+
+	if (p_payload.has("count")) ev.int_param0 = int(p_payload["count"]);
+	else if (p_payload.has("chunks")) ev.int_param0 = int(p_payload["chunks"]);
+	else if (p_payload.has("palette")) ev.int_param0 = int(p_payload["palette"]);
+
+	if (p_payload.has("detach_bool")) ev.bool_param0 = bool(p_payload["detach_bool"]);
+	else if (p_payload.has("detach")) ev.bool_param0 = bool(p_payload["detach"]);
+	else if (p_payload.has("jam_trigger")) ev.bool_param0 = bool(p_payload["jam_trigger"]);
+	else if (p_payload.has("instant")) ev.bool_param0 = bool(p_payload["instant"]);
+	else if (p_payload.has("force_steam")) ev.bool_param0 = bool(p_payload["force_steam"]);
+
+	gbuffer_pipeline.emit_semantic_event(ev);
+}
+
+void HFLuisaRenderer::load_semantic_presets(const Dictionary &p_presets_dict) {
+	hf::HFSemanticPresetConfigPod cfg;
+	if (p_presets_dict.has("equip_squash_impulse")) cfg.equip_squash_impulse = float(p_presets_dict["equip_squash_impulse"]);
+	if (p_presets_dict.has("equip_pop_height")) cfg.equip_pop_height = float(p_presets_dict["equip_pop_height"]);
+	if (p_presets_dict.has("equip_duration")) cfg.equip_duration = float(p_presets_dict["equip_duration"]);
+	if (p_presets_dict.has("knock_tilt_scale")) cfg.knock_tilt_scale = float(p_presets_dict["knock_tilt_scale"]);
+	if (p_presets_dict.has("knock_detach_gravity")) cfg.knock_detach_gravity = float(p_presets_dict["knock_detach_gravity"]);
+	if (p_presets_dict.has("knock_detach_bounce")) cfg.knock_detach_bounce = float(p_presets_dict["knock_detach_bounce"]);
+	if (p_presets_dict.has("shatter_hitstop_sec")) cfg.shatter_hitstop_sec = float(p_presets_dict["shatter_hitstop_sec"]);
+	if (p_presets_dict.has("shatter_shake_amp")) cfg.shatter_shake_amp = float(p_presets_dict["shatter_shake_amp"]);
+	if (p_presets_dict.has("peel_chunks_per_hit")) cfg.peel_chunks_per_hit = static_cast<uint32_t>(CLAMP(int(p_presets_dict["peel_chunks_per_hit"]), 1, 64));
+	if (p_presets_dict.has("lacquer_debris_count")) cfg.lacquer_debris_count = static_cast<uint32_t>(CLAMP(int(p_presets_dict["lacquer_debris_count"]), 1, 128));
+	if (p_presets_dict.has("crust_debris_count")) cfg.crust_debris_count = static_cast<uint32_t>(CLAMP(int(p_presets_dict["crust_debris_count"]), 1, 128));
+	if (p_presets_dict.has("porcelain_debris_count")) cfg.porcelain_debris_count = static_cast<uint32_t>(CLAMP(int(p_presets_dict["porcelain_debris_count"]), 1, 128));
+	if (p_presets_dict.has("debris_lifetime_sec")) cfg.debris_lifetime_sec = float(p_presets_dict["debris_lifetime_sec"]);
+	if (p_presets_dict.has("bake_default_duration")) cfg.bake_default_duration = float(p_presets_dict["bake_default_duration"]);
+	if (p_presets_dict.has("bake_fire_volume_linger")) cfg.bake_fire_volume_linger = float(p_presets_dict["bake_fire_volume_linger"]);
+	if (p_presets_dict.has("splash_steam_boost")) cfg.splash_steam_boost = float(p_presets_dict["splash_steam_boost"]);
+	if (p_presets_dict.has("splash_droplet_count")) cfg.splash_droplet_count = static_cast<uint32_t>(CLAMP(int(p_presets_dict["splash_droplet_count"]), 1, 64));
+	if (p_presets_dict.has("kintsugi_default_duration")) cfg.kintsugi_default_duration = float(p_presets_dict["kintsugi_default_duration"]);
+	if (p_presets_dict.has("kintsugi_peak_glow")) cfg.kintsugi_peak_glow = float(p_presets_dict["kintsugi_peak_glow"]);
+	if (p_presets_dict.has("kintsugi_wakeup_squash")) cfg.kintsugi_wakeup_squash = float(p_presets_dict["kintsugi_wakeup_squash"]);
+	if (p_presets_dict.has("gear_jam_shake_sec")) cfg.gear_jam_shake_sec = float(p_presets_dict["gear_jam_shake_sec"]);
+	if (p_presets_dict.has("gear_jam_shake_amp")) cfg.gear_jam_shake_amp = float(p_presets_dict["gear_jam_shake_amp"]);
+	if (p_presets_dict.has("gear_jam_spark_count")) cfg.gear_jam_spark_count = static_cast<uint32_t>(CLAMP(int(p_presets_dict["gear_jam_spark_count"]), 1, 128));
+	if (p_presets_dict.has("plant_default_duration")) cfg.plant_default_duration = float(p_presets_dict["plant_default_duration"]);
+	gbuffer_pipeline.set_semantic_presets(cfg);
+}
+
+int HFLuisaRenderer::spawn_debris_burst(const Dictionary &p_req_dict) {
+	hf::HFDebrisSpawnRequestPod r;
+	if (p_req_dict.has("origin")) extract_vec3(p_req_dict["origin"], r.origin);
+	if (p_req_dict.has("dir_bias")) extract_vec3(p_req_dict["dir_bias"], r.dir_bias);
+	if (p_req_dict.has("spread_radius")) r.spread_radius = float(p_req_dict["spread_radius"]);
+	if (p_req_dict.has("speed_min")) r.speed_min = float(p_req_dict["speed_min"]);
+	if (p_req_dict.has("speed_max")) r.speed_max = float(p_req_dict["speed_max"]);
+	if (p_req_dict.has("size_min")) r.size_min = float(p_req_dict["size_min"]);
+	if (p_req_dict.has("size_max")) r.size_max = float(p_req_dict["size_max"]);
+	if (p_req_dict.has("lifetime_sec")) r.lifetime_sec = float(p_req_dict["lifetime_sec"]);
+	if (p_req_dict.has("count")) r.count = static_cast<uint32_t>(CLAMP(int(p_req_dict["count"]), 1, 512));
+	if (p_req_dict.has("style")) r.style = static_cast<uint32_t>(CLAMP(int(p_req_dict["style"]), 0, 4));
+	if (p_req_dict.has("mat_id")) r.mat_id = static_cast<uint32_t>(CLAMP(int(p_req_dict["mat_id"]), 0, 15));
+	if (p_req_dict.has("palette_idx")) r.palette_idx = static_cast<uint32_t>(CLAMP(int(p_req_dict["palette_idx"]), 0, 4));
+	if (p_req_dict.has("seed")) r.seed = static_cast<uint32_t>(int(p_req_dict["seed"]));
+	return static_cast<int>(gbuffer_pipeline.spawn_debris_burst(r));
+}
+
+void HFLuisaRenderer::clear_debris() {
+	gbuffer_pipeline.clear_debris();
+}
+
+void HFLuisaRenderer::clear_semantics_and_deform() {
+	gbuffer_pipeline.clear_deformation_and_semantics();
+}
+
+Dictionary HFLuisaRenderer::get_entity_physical_state(int p_entity_id) {
+	if (!initialized || p_entity_id <= 0) {
+		return Dictionary();
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_get_entity_physical_state).bind(p_entity_id));
+		rs->sync();
+	} else {
+		_rt_get_entity_physical_state(p_entity_id);
+	}
+	MutexLock lock(params_mtx);
+	return entity_phys_state_cache;
+}
+
+Dictionary HFLuisaRenderer::get_deformation_stats() {
+	if (!initialized) {
+		return Dictionary();
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_refresh_deform_stats));
+		rs->sync();
+	} else {
+		_rt_refresh_deform_stats();
+	}
+	MutexLock lock(params_mtx);
+	return deform_stats_cache;
+}
+
+Dictionary HFLuisaRenderer::get_semantic_bus_stats() const {
+	hf::HFSemanticBusStatsPod s = gbuffer_pipeline.get_semantic_bus_stats();
+	Dictionary d;
+	d["queued_events"] = static_cast<int>(s.queued_events);
+	d["active_timelines"] = static_cast<int>(s.active_timelines);
+	d["total_events_processed"] = static_cast<int64_t>(s.total_events_processed);
+	d["last_event_frame"] = static_cast<int64_t>(s.last_event_frame);
+	d["presets_revision"] = static_cast<int>(s.presets_revision);
+	return d;
+}
+
+Array HFLuisaRenderer::measure_roi_frame_diff(const Array &p_roi_rects, const Array &p_entity_filters, bool p_reset_reference) {
+	if (!initialized) {
+		return Array();
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_measure_roi_frame_diff).bind(p_roi_rects, p_entity_filters, p_reset_reference));
+		rs->sync();
+	} else {
+		_rt_measure_roi_frame_diff(p_roi_rects, p_entity_filters, p_reset_reference);
+	}
+	MutexLock lock(params_mtx);
+	return roi_diff_result_cache;
+}
+
 void HFLuisaRenderer::reset_profiler() {
 	if (!initialized) {
 		return;
@@ -2460,6 +2885,7 @@ Dictionary HFLuisaRenderer::get_stats() const {
 	HFGpuProfiler::AggregatedReport r = gpu_profiler.build_report();
 	d["gpu_frame_ms"] = r.latest.total_gpu_ms;
 	d["gpu_dirty_ms"] = r.latest.dirty_brick_rebuild_ms;
+	d["gpu_prep_ms"] = r.latest.primary_prep_ms;
 	d["gpu_primary_ms"] = r.latest.primary_visibility_ms;
 	d["gpu_base_shading_ms"] = r.latest.base_shading_ms;
 	d["gpu_present_ms"] = r.latest.debug_present_ms;
@@ -2616,6 +3042,17 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("capture_screenshot_png", "path"), &HFLuisaRenderer::capture_screenshot_png);
 	ClassDB::bind_method(D_METHOD("analyze_image_histogram", "roi_uv", "target_entity_id"), &HFLuisaRenderer::analyze_image_histogram, DEFVAL(Rect2(0.0f, 0.0f, 1.0f, 1.0f)), DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("sample_surface_state", "screen_uv"), &HFLuisaRenderer::sample_surface_state);
+
+	ClassDB::bind_method(D_METHOD("set_entity_pose_params", "entity_id", "pose_dict"), &HFLuisaRenderer::set_entity_pose_params);
+	ClassDB::bind_method(D_METHOD("emit_semantic_event", "event_name", "payload"), &HFLuisaRenderer::emit_semantic_event, DEFVAL(Dictionary()));
+	ClassDB::bind_method(D_METHOD("load_semantic_presets", "presets_dict"), &HFLuisaRenderer::load_semantic_presets);
+	ClassDB::bind_method(D_METHOD("spawn_debris_burst", "req_dict"), &HFLuisaRenderer::spawn_debris_burst);
+	ClassDB::bind_method(D_METHOD("clear_debris"), &HFLuisaRenderer::clear_debris);
+	ClassDB::bind_method(D_METHOD("clear_semantics_and_deform"), &HFLuisaRenderer::clear_semantics_and_deform);
+	ClassDB::bind_method(D_METHOD("get_entity_physical_state", "entity_id"), &HFLuisaRenderer::get_entity_physical_state);
+	ClassDB::bind_method(D_METHOD("get_deformation_stats"), &HFLuisaRenderer::get_deformation_stats);
+	ClassDB::bind_method(D_METHOD("get_semantic_bus_stats"), &HFLuisaRenderer::get_semantic_bus_stats);
+	ClassDB::bind_method(D_METHOD("measure_roi_frame_diff", "roi_rects", "entity_filters", "reset_reference"), &HFLuisaRenderer::measure_roi_frame_diff, DEFVAL(Array()), DEFVAL(false));
 
 	ClassDB::bind_method(D_METHOD("reset_profiler"), &HFLuisaRenderer::reset_profiler);
 	ClassDB::bind_method(D_METHOD("get_stats"), &HFLuisaRenderer::get_stats);

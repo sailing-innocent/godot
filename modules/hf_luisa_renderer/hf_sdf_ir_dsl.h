@@ -84,13 +84,14 @@ struct HFSceneGpuView {
 
 namespace dsl_ir {
 
-// Build the canonical Strict-XIR HF-DSL v1 SDF IR interpreter Callable inside any shader compilation scope.
+// Build the canonical Strict-XIR HF-DSL v1 SDF IR interpreter Callable with optional
+// procedural growth parameter `growth_t` in [0, 1] (SEM-08 SplineTube vine & wreath bloom).
 // Returns float2(signed_distance, mat_id_float).
-inline auto make_eval_sdf_ir_callable() {
+inline auto make_eval_sdf_ir_grow_callable() {
 	using namespace luisa;
 	using namespace luisa::compute;
 
-	return Callable([](Float3 local_p, BufferVar<HFGpuSdfOp> ops, UInt op_offset, UInt op_count) noexcept {
+	return Callable([](Float3 local_p, BufferVar<HFGpuSdfOp> ops, UInt op_offset, UInt op_count, Float growth_t) noexcept {
 		auto smin_fn = [](Float a, Float b, Float k) {
 			Float h = clamp(0.5f + 0.5f * (b - a) / max(k, 1e-4f), 0.0f, 1.0f);
 			return lerp(b, a, h) - k * h * (1.0f - h);
@@ -129,6 +130,8 @@ inline auto make_eval_sdf_ir_callable() {
 		Float d = def(1e5f);
 		Float out_mat = def(float(HF_AMAT_LIVE_CLAY));
 		Bool has_d = def(false);
+		Bool grow_active = growth_t < 0.998f;
+		Float g_clamped = clamp(growth_t, 0.0f, 1.0f);
 
 		// Stateful domain modifiers (mirror, polar repeat, local transform)
 		UInt mirror_mask = def(0u);
@@ -184,6 +187,7 @@ inline auto make_eval_sdf_ir_callable() {
 				// 2. Compute domain-transformed evaluation point q
 				Float3 q = def(local_p);
 				Float scale_corr = def(1.0f);
+				Float polar_sector_norm = def(0.0f);
 				$if (xform_active) {
 					q = rot_inv_euler(q - xf_pos, xf_rot) / xf_scale;
 					scale_corr = min(xf_scale.x, min(xf_scale.y, xf_scale.z));
@@ -199,7 +203,10 @@ inline auto make_eval_sdf_ir_callable() {
 					Float3 pp = q - polar_center;
 					Float sector = 6.2831853f / polar_cnt;
 					Float ang = atan2(pp.z, pp.x) - polar_phase;
-					Float snapped = floor(ang / sector + 0.5f) * sector + polar_phase;
+					Float sec_idx = floor(ang / sector + 0.5f);
+					Float snapped = sec_idx * sector + polar_phase;
+					// Normalized petal index [0..1] around wreath for progressive petal-by-petal bloom!
+					polar_sector_norm = fract(sec_idx / polar_cnt + 1.0f);
 					Float ca = cos(snapped);
 					Float sa = sin(snapped);
 					Float rx = pp.x * ca + pp.z * sa;
@@ -208,23 +215,40 @@ inline auto make_eval_sdf_ir_callable() {
 					scale_corr *= 0.72f;
 				};
 
-				// 3. Evaluate geometric primitive
+				// 3. Evaluate geometric primitive (with SEM-08 growth_t scaling when active!)
 				Float pd = def(1e5f);
 				UInt comb = def(op.meta.y);
 				Float k_val = max(op.p2.w, 0.005f);
+				Float op_frac = cast<float>(i) / max(cast<float>(op_count), 1.0f);
+				Float bloom_s = def(1.0f);
+				$if (grow_active) {
+					// Staggered progressive petal/leaf bloom curve along op order & polar wreath angle!
+					Float stagger = ite(polar_cnt >= 2.0f, 0.18f + polar_sector_norm * 0.58f, op_frac * 0.62f);
+					bloom_s = smoothstep(stagger, min(stagger + 0.34f, 1.0f), g_clamped);
+				};
 
 				$if (code == uint(HF_OP_SPHERE)) {
-					pd = length(q - op.p0.xyz()) - op.p0.w;
+					$if (grow_active & bloom_s < 0.02f) {
+						pd = 1e4f;
+					}
+					$else {
+						pd = length(q - op.p0.xyz()) - op.p0.w * bloom_s;
+					};
 				}
 				$elif (code == uint(HF_OP_ELLIPSOID)) {
-					Float3 rad = max(op.p1.xyz(), make_float3(0.01f));
-					Float3 ep = q - op.p0.xyz();
-					Float k0 = length(ep / rad);
-					Float k1 = length(ep / (rad * rad));
-					pd = ite(k0 > 1e-5f, k0 * (k0 - 1.0f) / max(k1, 1e-5f), -min(rad.x, min(rad.y, rad.z)));
+					$if (grow_active & bloom_s < 0.02f) {
+						pd = 1e4f;
+					}
+					$else {
+						Float3 rad = max(op.p1.xyz() * bloom_s, make_float3(0.004f));
+						Float3 ep = q - op.p0.xyz();
+						Float k0 = length(ep / rad);
+						Float k1 = length(ep / (rad * rad));
+						pd = ite(k0 > 1e-5f, k0 * (k0 - 1.0f) / max(k1, 1e-5f), -min(rad.x, min(rad.y, rad.z)));
+					};
 				}
 				$elif (code == uint(HF_OP_CAPSULE)) {
-					pd = sd_capsule_fn(q, op.p0.xyz(), op.p1.xyz(), op.p0.w);
+					pd = sd_capsule_fn(q, op.p0.xyz(), op.p1.xyz(), op.p0.w * bloom_s);
 				}
 				$elif (code == uint(HF_OP_ROUNDED_CONE)) {
 					pd = sd_capped_cone_fn(q - op.p0.xyz(), op.p0.w, op.p1.x, op.p1.y) - op.p1.w;
@@ -235,8 +259,9 @@ inline auto make_eval_sdf_ir_callable() {
 				}
 				$elif (code == uint(HF_OP_TORUS)) {
 					Float3 tp = q - op.p0.xyz();
-					Float2 tq = make_float2(length(tp.xz()) - op.p0.w, tp.y);
-					pd = length(tq) - op.p1.x;
+					Float t_scale = ite(grow_active, max(smoothstep(0.0f, 0.38f, g_clamped), 0.01f), 1.0f);
+					Float2 tq = make_float2(length(tp.xz()) - op.p0.w * t_scale, tp.y);
+					pd = ite(grow_active & g_clamped < 0.01f, 1e4f, length(tq) - op.p1.x * t_scale);
 				}
 				$elif (code == uint(HF_OP_HEX_PRISM)) {
 					Float3 hp = abs(q - op.p0.xyz());
@@ -267,23 +292,32 @@ inline auto make_eval_sdf_ir_callable() {
 					pd = min(max(gw.x, gw.y), 0.0f) + length(max(gw, make_float2(0.0f))) - bevel;
 				}
 				$elif (code == uint(HF_OP_SPLINE_TUBE)) {
-					// 4-segment piecewise capsule quadratic Bezier tube (exact Lipschitz-1, zero NaNs!)
+					// 4-segment piecewise capsule quadratic Bezier tube supporting SEM-08 growth_t in [0, 1]!
 					Float3 pA = op.p0.xyz();
 					Float3 pB = op.p1.xyz();
 					Float3 pC = op.p2.xyz();
 					Float r0 = op.p0.w;
 					Float r1 = ite(op.p1.w > 1e-4f, op.p1.w, r0);
-					Float3 prev_pt = pA;
-					Float best_t = def(1e5f);
-					$for (seg, 4u) {
-						Float t1 = cast<float>(seg + 1u) * 0.25f;
-						Float omt = 1.0f - t1;
-						Float3 next_pt = (omt * omt) * pA + (2.0f * omt * t1) * pB + (t1 * t1) * pC;
-						Float r_seg = lerp(r0, r1, (cast<float>(seg) + 0.5f) * 0.25f);
-						best_t = min(best_t, sd_capsule_fn(q, prev_pt, next_pt, r_seg));
-						prev_pt = next_pt;
+					Float t_max_seg = ite(grow_active, clamp((g_clamped - op_frac * 0.35f) / max(1.0f - op_frac * 0.35f, 0.15f), 0.0f, 1.0f), 1.0f);
+					$if (t_max_seg <= 0.015f) {
+						pd = 1e4f;
+					}
+					$else {
+						Float3 prev_pt = pA;
+						Float best_t = def(1e5f);
+						$for (seg, 4u) {
+							Float t1 = cast<float>(seg + 1u) * 0.25f * t_max_seg;
+							Float omt = 1.0f - t1;
+							Float3 next_pt = (omt * omt) * pA + (2.0f * omt * t1) * pB + (t1 * t1) * pC;
+							Float seg_mid = (cast<float>(seg) + 0.5f) * 0.25f;
+							// Taper tip into a tender sprout bud when growing!
+							Float tip_taper = ite(grow_active, lerp(1.0f, 0.45f, smoothstep(0.65f, 1.0f, seg_mid)), 1.0f);
+							Float r_seg = lerp(r0, r1, seg_mid * t_max_seg) * tip_taper;
+							best_t = min(best_t, sd_capsule_fn(q, prev_pt, next_pt, max(r_seg, 0.004f)));
+							prev_pt = next_pt;
+						};
+						pd = best_t;
 					};
-					pd = best_t;
 				}
 				$elif (code == uint(HF_OP_THUMB_INDENT)) {
 					pd = length(q - op.p0.xyz()) - op.p0.w;
@@ -340,6 +374,16 @@ inline auto make_eval_sdf_ir_callable() {
 			};
 		};
 		return make_float2(d, out_mat);
+	});
+}
+
+// Backward-compatible 4-arg evaluator (growth_t = 1.0) for static stamping & local brick baking.
+inline auto make_eval_sdf_ir_callable() {
+	using namespace luisa;
+	using namespace luisa::compute;
+	auto grow_fn = make_eval_sdf_ir_grow_callable();
+	return Callable([grow_fn](Float3 local_p, BufferVar<HFGpuSdfOp> ops, UInt op_offset, UInt op_count) noexcept {
+		return grow_fn(local_p, ops, op_offset, op_count, 1.0f);
 	});
 }
 

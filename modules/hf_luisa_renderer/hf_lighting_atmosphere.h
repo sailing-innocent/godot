@@ -22,9 +22,12 @@ class Volume;
 namespace hf {
 struct HFWorldGpuView;
 struct HFSceneGpuView;
+struct HFDeformGpuView;
 } // namespace hf
 
 struct HFSpike2Uniforms;
+struct HFGpuEnvVolume;
+struct HFGpuEnvLightingUniforms;
 
 // Render Spike 4 · Lighting, Half-Res Soft Shadow + Cone AO, 9-Material Deferred PBR,
 // Unified Weather/Day-Night/Water-Fire Env Modifiers, Transparent Glass/Water & 6-Preset Atmosphere.
@@ -51,6 +54,8 @@ public:
 	void reset_materials();
 	void set_lights(const std::vector<hf::HFLightDescPod> &p_lights);
 	void set_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &p_volumes);
+	void set_auto_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &p_auto_volumes);
+	bool has_fire_volume_near(float p_x, float p_y, float p_z, float p_radius) const;
 	void set_global_env_state(const hf::HFGlobalEnvStatePod &p_env);
 	void set_atmosphere_preset(uint32_t p_preset_id, float p_blend_sec = 0.0f);
 	void set_atmosphere_params(const hf::HFAtmosphereParamsPod &p_atmo);
@@ -88,6 +93,7 @@ public:
 			luisa::compute::CommandList &p_cmd_list,
 			const hf::HFWorldGpuView &p_wv,
 			const hf::HFSceneGpuView &p_sv,
+			const hf::HFDeformGpuView &p_dv,
 			luisa::compute::Image<float> &p_gbuf0_depth,
 			luisa::compute::Image<uint32_t> &p_gbuf0_entity,
 			luisa::compute::Image<float> &p_gbuf1_normal_curv,
@@ -111,10 +117,11 @@ public:
 			uint32_t p_width,
 			uint32_t p_height);
 
-	// Diagnostic 1-pixel readback of G-Buffer + resolved env modifier + output RGB (for Spike 4 automated gates).
+	// Diagnostic 1-pixel readback of G-Buffer + resolved env modifier + output RGB (for Spike 4/5 automated gates).
 	hf::HFSurfaceSamplePod sample_surface_uv(
 			luisa::compute::Stream &p_stream,
 			const hf::HFSceneGpuView &p_sv,
+			const hf::HFDeformGpuView &p_dv,
 			luisa::compute::Image<float> &p_gbuf0_depth,
 			luisa::compute::Image<uint32_t> &p_gbuf0_entity,
 			luisa::compute::Image<float> &p_gbuf1_normal_curv,
@@ -127,6 +134,8 @@ public:
 			float p_v,
 			const HFSpike2Uniforms &p_uni);
 
+	luisa::compute::Buffer<HFGpuEnvVolume> *get_env_vols_buffer() noexcept;
+	const HFGpuEnvLightingUniforms &get_cached_env_uniforms() const noexcept;
 	luisa::compute::Image<float> *get_half_shadow_ao_image() noexcept;
 	uint64_t get_half_shadow_ao_handle() const noexcept;
 	uint32_t get_vram_mb() const noexcept;

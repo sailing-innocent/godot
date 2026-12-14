@@ -1,4 +1,6 @@
 #include "hf_lighting_atmosphere.h"
+#include "hf_deformation_gpu.h"
+#include "hf_deformation_system.h"
 #include "hf_material_library.h"
 #include "hf_sdf_ir_dsl.h"
 #include "hf_voxel_gpu_resources.h"
@@ -827,6 +829,7 @@ struct HFLightingAtmosphere::Impl {
 	std::array<HFMaterialDescPod, kMaxMaterials> host_materials;
 	std::vector<HFLightDescPod> host_lights;
 	std::vector<HFLocalEnvVolumePod> host_env_vols;
+	std::vector<HFLocalEnvVolumePod> host_auto_env_vols;
 	HFGlobalEnvStatePod global_env;
 	HFLookDevOverridePod lookdev_ov;
 
@@ -862,7 +865,7 @@ struct HFLightingAtmosphere::Impl {
 
 	std::optional<Shader2D<
 			Volume<float>, Buffer<uint>,
-			Buffer<HFGpuDynamicInstance>, Buffer<uint>,
+			Buffer<HFGpuDynamicInstance>, Buffer<uint>, Buffer<HFGpuInstanceDeform>,
 			Buffer<HFGpuMaterialDesc>, Buffer<HFGpuLightDesc>, Buffer<uint>, Buffer<uint>,
 			Buffer<HFGpuEnvVolume>,
 			Image<float>, Image<uint>, Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>,
@@ -883,7 +886,7 @@ struct HFLightingAtmosphere::Impl {
 			sh_transparent_atmo;
 
 	std::optional<Shader1D<
-			Buffer<HFGpuDynamicInstance>, Buffer<uint>,
+			Buffer<HFGpuDynamicInstance>, Buffer<uint>, Buffer<HFGpuInstanceDeform>,
 			Buffer<HFGpuMaterialDesc>, Buffer<HFGpuEnvVolume>,
 			Image<float>, Image<uint>, Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>, Image<float>,
 			Buffer<uint>, uint, uint, HFSpike2Uniforms, HFGpuEnvLightingUniforms>>
@@ -1352,6 +1355,7 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 									  BufferUInt ind_grid,
 									  BufferVar<HFGpuDynamicInstance> scene_insts,
 									  BufferUInt inst_id_to_idx,
+									  BufferVar<HFGpuInstanceDeform> deform_buf,
 									  BufferVar<HFGpuMaterialDesc> mat_buf,
 									  BufferVar<HFGpuLightDesc> lights,
 									  BufferUInt tile_light_counts_in,
@@ -1443,7 +1447,7 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 		Float ao_str = eu.sky_hor_ao.w;
 		Float ao = clamp(lerp(1.0f, sao.y * sao.z, ao_str), 0.14f, 1.0f);
 
-		// 3. Evaluate Zero-Bitmap 9-Material Procedural PBR + Unified Env Material Modifier
+		// 3. Evaluate Zero-Bitmap 9-Material Procedural PBR + Spike 5 Per-Entity Deformation & Env Modifier
 		Float4 g3a = in_gbuf3a.read(px);
 		Float4 g3b = in_gbuf3b.read(px);
 		UInt ld_flags = as<uint>(eu.lookdev_pcov_pal_lt_sm.w);
@@ -1451,15 +1455,38 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 		Bool sm_12fps = (ld_flags & 2u) != 0u;
 		Float dry_in = clamp(max(g3a.w, ite(ld_on, eu.lookdev_wet_dry_sh_kg.y, 0.0f)), 0.0f, 1.0f);
 		Float shell_in = clamp(min(g3b.y, ite(ld_on, eu.lookdev_wet_dry_sh_kg.z, 1.0f)), 0.0f, 1.0f);
-		Float kint_glow = ite(ld_on, eu.lookdev_wet_dry_sh_kg.w, 0.22f);
+		Float kint_glow = def(ite(ld_on, eu.lookdev_wet_dry_sh_kg.w, 0.22f));
+		Float kint_wave = def(-2.0f);
+		Float ent_fp_phase = def(-1.0f);
+		Float eff_time = def(u.cam_fwd_time.w);
+		Float4 ck0 = def(make_float4(0.0f));
+		Float4 ck1 = def(make_float4(0.0f));
+		UInt ck_cnt = def(0u);
+		Float freeze_r = def(0.0f);
+
+		$if (is_dyn & ent_id > 0u & ent_id < kMaxDeformEntities) {
+			Var<HFGpuInstanceDeform> df = deform_buf.read(ent_id);
+			UInt dflags = as<uint>(df.deform1.w);
+			Bool is_12fps_ent = (dflags & kDeformFlag12Fps) != 0u;
+			// Strictly lock 12fps entities to quantized fp_phase & t_pose so 60fps ROI diff is 0 on hold frames!
+			ent_fp_phase = ite(is_12fps_ent, cast<float>((dflags >> 24u) & 0xFFu), 0.0f);
+			eff_time = ite(is_12fps_ent, df.anim0.w, u.cam_fwd_time.w);
+			kint_glow = max(df.deform1.x, ite(ld_on, eu.lookdev_wet_dry_sh_kg.w, 0.0f));
+			kint_wave = df.deform1.y;
+			ck0 = df.crack0;
+			ck1 = df.crack1;
+			ck_cnt = dflags & 0xFFu;
+			freeze_r = df.coat_state.w;
+		};
 
 		mat_lib::HFSurfaceBRDF surf = mat_lib::evaluate_material_brdf(
 				mat_id, pos, local_p, geom_nor, curv, is_dyn,
-				fwd_r0, fwd_r1, fwd_r2, u.cam_fwd_time.w,
-				dry_in, shell_in, kint_glow, g3a.y, sm_12fps, mat_buf);
+				fwd_r0, fwd_r1, fwd_r2, eff_time,
+				dry_in, shell_in, kint_glow, g3a.y, sm_12fps, mat_buf,
+				ent_fp_phase, kint_wave, ck0, ck1, ck_cnt, freeze_r);
 
 		mat_lib::apply_env_material_modifier(
-				pos, geom_nor, view_dir, u.cam_fwd_time.w,
+				pos, geom_nor, view_dir, eff_time,
 				g3a, g3b, palette_idx, env_vols, eu, surf);
 
 		// Diagnostic Look-Dev Debug Overrides (zero extra G-Buffer VRAM!)
@@ -2143,6 +2170,7 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 	// ========================================================================
 	Kernel1D k_sample_surface = [&](BufferVar<HFGpuDynamicInstance> scene_insts,
 										BufferUInt inst_id_to_idx,
+										BufferVar<HFGpuInstanceDeform> deform_buf,
 										BufferVar<HFGpuMaterialDesc> mat_buf,
 										BufferVar<HFGpuEnvVolume> env_vols,
 										ImageFloat in_depth,
@@ -2207,14 +2235,35 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 				Bool sm_12 = (ld_flags & 2u) != 0u;
 				Float dry_in = clamp(max(g3a.w, ite(ld_on, eu.lookdev_wet_dry_sh_kg.y, 0.0f)), 0.0f, 1.0f);
 				Float shell_in = clamp(min(g3b.y, ite(ld_on, eu.lookdev_wet_dry_sh_kg.z, 1.0f)), 0.0f, 1.0f);
-				Float kg = ite(ld_on, eu.lookdev_wet_dry_sh_kg.w, 0.22f);
+				Float kg = def(ite(ld_on, eu.lookdev_wet_dry_sh_kg.w, 0.22f));
+				Float kw = def(-2.0f);
+				Float efp = def(-1.0f);
+				Float etime = def(u.cam_fwd_time.w);
+				Float4 ck0 = def(make_float4(0.0f));
+				Float4 ck1 = def(make_float4(0.0f));
+				UInt ck_cnt = def(0u);
+				Float fr = def(0.0f);
+				$if (is_dyn & eid > 0u & eid < kMaxDeformEntities) {
+					Var<HFGpuInstanceDeform> df = deform_buf.read(eid);
+					UInt dflags = as<uint>(df.deform1.w);
+					Bool is12 = (dflags & kDeformFlag12Fps) != 0u;
+					efp = ite(is12, cast<float>((dflags >> 24u) & 0xFFu), 0.0f);
+					etime = ite(is12, df.anim0.w, u.cam_fwd_time.w);
+					kg = max(df.deform1.x, ite(ld_on, eu.lookdev_wet_dry_sh_kg.w, 0.0f));
+					kw = df.deform1.y;
+					ck0 = df.crack0;
+					ck1 = df.crack1;
+					ck_cnt = dflags & 0xFFu;
+					fr = df.coat_state.w;
+				};
 
 				mat_lib::HFSurfaceBRDF surf = mat_lib::evaluate_material_brdf(
 						mat_id, wp, lp_s.xyz(), normalize(nc.xyz()), nc.w, is_dyn,
-						fwd_r0, fwd_r1, fwd_r2, u.cam_fwd_time.w,
-						dry_in, shell_in, kg, g3a.y, sm_12, mat_buf);
+						fwd_r0, fwd_r1, fwd_r2, etime,
+						dry_in, shell_in, kg, g3a.y, sm_12, mat_buf,
+						efp, kw, ck0, ck1, ck_cnt, fr);
 				mat_lib::apply_env_material_modifier(
-						wp, normalize(nc.xyz()), -rd, u.cam_fwd_time.w,
+						wp, normalize(nc.xyz()), -rd, etime,
 						g3a, g3b, pal_idx, env_vols, eu, surf);
 
 				eff_wet = surf.eff_wetness;
@@ -2329,6 +2378,37 @@ void HFLightingAtmosphere::set_env_volumes(const std::vector<HFLocalEnvVolumePod
 		impl->host_env_vols.resize(kMaxLocalEnvVolumes);
 	}
 	impl->env_vols_dirty = true;
+}
+
+void HFLightingAtmosphere::set_auto_env_volumes(const std::vector<HFLocalEnvVolumePod> &p_auto_volumes) {
+	if (!impl) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(impl->state_mtx);
+	impl->host_auto_env_vols = p_auto_volumes;
+	impl->env_vols_dirty = true;
+}
+
+bool HFLightingAtmosphere::has_fire_volume_near(float p_x, float p_y, float p_z, float p_radius) const {
+	if (!impl) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(impl->state_mtx);
+	auto check_list = [&](const std::vector<HFLocalEnvVolumePod> &vols) {
+		for (const HFLocalEnvVolumePod &v : vols) {
+			if (v.type == HF_ENV_VOL_FIRE_HEAT && v.param0 > 0.1f) {
+				float dx = v.pos[0] - p_x;
+				float dy = v.pos[1] - p_y;
+				float dz = v.pos[2] - p_z;
+				float r = v.extents[0] + p_radius;
+				if (dx * dx + dy * dy + dz * dz <= r * r) {
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	return check_list(impl->host_env_vols) || check_list(impl->host_auto_env_vols);
 }
 
 void HFLightingAtmosphere::set_global_env_state(const HFGlobalEnvStatePod &p_env) {
@@ -2485,9 +2565,14 @@ void HFLightingAtmosphere::sync_and_record_light_cull(
 		impl->active_light_count = l_cnt;
 
 		if (impl->env_vols_dirty) {
-			v_cnt = static_cast<uint32_t>(std::min(impl->host_env_vols.size(), size_t(kMaxLocalEnvVolumes)));
-			for (uint32_t i = 0u; i < v_cnt; ++i) {
-				impl->host_gpu_env_vols[i] = pack_env_vol_gpu(impl->host_env_vols[i]);
+			v_cnt = 0u;
+			for (const HFLocalEnvVolumePod &v : impl->host_env_vols) {
+				if (v_cnt >= kMaxLocalEnvVolumes) break;
+				impl->host_gpu_env_vols[v_cnt++] = pack_env_vol_gpu(v);
+			}
+			for (const HFLocalEnvVolumePod &v : impl->host_auto_env_vols) {
+				if (v_cnt >= kMaxLocalEnvVolumes) break;
+				impl->host_gpu_env_vols[v_cnt++] = pack_env_vol_gpu(v);
 			}
 			impl->active_env_vol_count = v_cnt;
 			impl->env_vols_dirty = false;
@@ -2579,6 +2664,7 @@ void HFLightingAtmosphere::record_pass2b_deferred_pbr(
 		CommandList &p_cmd_list,
 		const HFWorldGpuView &p_wv,
 		const HFSceneGpuView &p_sv,
+		const HFDeformGpuView &p_dv,
 		Image<float> &p_gbuf0_depth,
 		Image<uint32_t> &p_gbuf0_entity,
 		Image<float> &p_gbuf1_normal_curv,
@@ -2590,7 +2676,7 @@ void HFLightingAtmosphere::record_pass2b_deferred_pbr(
 		const HFSpike2Uniforms &p_u,
 		uint32_t p_width,
 		uint32_t p_height) {
-	if (!impl || !impl->ready || !impl->half_shadow_ao) {
+	if (!impl || !impl->ready || !impl->half_shadow_ao || !p_dv.deform_buf) {
 		return;
 	}
 	p_cmd_list << (*impl->sh_deferred_pbr)(
@@ -2598,6 +2684,7 @@ void HFLightingAtmosphere::record_pass2b_deferred_pbr(
 			*p_wv.indirection_grid,
 			*p_sv.instances_buf,
 			*p_sv.inst_id_to_idx_buf,
+			*p_dv.deform_buf,
 			impl->material_buf,
 			impl->light_buf,
 			impl->tile_light_counts,
@@ -2657,6 +2744,7 @@ void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(
 HFSurfaceSamplePod HFLightingAtmosphere::sample_surface_uv(
 		Stream &p_stream,
 		const HFSceneGpuView &p_sv,
+		const HFDeformGpuView &p_dv,
 		Image<float> &p_gbuf0_depth,
 		Image<uint32_t> &p_gbuf0_entity,
 		Image<float> &p_gbuf1_normal_curv,
@@ -2669,7 +2757,7 @@ HFSurfaceSamplePod HFLightingAtmosphere::sample_surface_uv(
 		float p_v,
 		const HFSpike2Uniforms &p_uni) {
 	HFSurfaceSamplePod out;
-	if (!impl || !impl->ready || impl->screen_w == 0u || impl->screen_h == 0u) {
+	if (!impl || !impl->ready || !p_dv.deform_buf || impl->screen_w == 0u || impl->screen_h == 0u) {
 		return out;
 	}
 	uint32_t tx = static_cast<uint32_t>(std::clamp(int(std::floor(p_u * float(impl->screen_w))), 0, int(impl->screen_w) - 1));
@@ -2680,6 +2768,7 @@ HFSurfaceSamplePod HFLightingAtmosphere::sample_surface_uv(
 			<< (*impl->sh_sample_surface)(
 					   *p_sv.instances_buf,
 					   *p_sv.inst_id_to_idx_buf,
+					   *p_dv.deform_buf,
 					   impl->material_buf,
 					   impl->env_vol_buf,
 					   p_gbuf0_depth,
@@ -2723,6 +2812,15 @@ HFSurfaceSamplePod HFLightingAtmosphere::sample_surface_uv(
 	out.out_rgb[1] = bits_to_float_la(raw[20]);
 	out.out_rgb[2] = bits_to_float_la(raw[21]);
 	return out;
+}
+
+Buffer<HFGpuEnvVolume> *HFLightingAtmosphere::get_env_vols_buffer() noexcept {
+	return (impl && impl->ready) ? &impl->env_vol_buf : nullptr;
+}
+
+const HFGpuEnvLightingUniforms &HFLightingAtmosphere::get_cached_env_uniforms() const noexcept {
+	static HFGpuEnvLightingUniforms kEmpty = {};
+	return impl ? impl->cached_gpu_eu : kEmpty;
 }
 
 Image<float> *HFLightingAtmosphere::get_half_shadow_ao_image() noexcept {
@@ -2782,6 +2880,8 @@ void HFLightingAtmosphere::set_material_desc(uint32_t, const hf::HFMaterialDescP
 void HFLightingAtmosphere::reset_materials() {}
 void HFLightingAtmosphere::set_lights(const std::vector<hf::HFLightDescPod> &) {}
 void HFLightingAtmosphere::set_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &) {}
+void HFLightingAtmosphere::set_auto_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &) {}
+bool HFLightingAtmosphere::has_fire_volume_near(float, float, float, float) const { return false; }
 void HFLightingAtmosphere::set_global_env_state(const hf::HFGlobalEnvStatePod &) {}
 void HFLightingAtmosphere::set_atmosphere_preset(uint32_t, float) {}
 void HFLightingAtmosphere::set_atmosphere_params(const hf::HFAtmosphereParamsPod &) {}
@@ -2790,9 +2890,13 @@ hf::HFAtmosphereParamsPod HFLightingAtmosphere::get_resolved_atmosphere(float, u
 hf::HFGlobalEnvStatePod HFLightingAtmosphere::get_global_env_state() const { return {}; }
 void HFLightingAtmosphere::sync_and_record_light_cull(luisa::compute::CommandList &, const HFSpike2Uniforms &, uint32_t, uint32_t, float, uint32_t) {}
 void HFLightingAtmosphere::record_pass2a_half_shadow_ao(luisa::compute::CommandList &, const hf::HFWorldGpuView &, const hf::HFSceneGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, const HFSpike2Uniforms &, uint32_t, uint32_t) {}
-void HFLightingAtmosphere::record_pass2b_deferred_pbr(luisa::compute::CommandList &, const hf::HFWorldGpuView &, const hf::HFSceneGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, const HFSpike2Uniforms &, uint32_t, uint32_t) {}
+void HFLightingAtmosphere::record_pass2b_deferred_pbr(luisa::compute::CommandList &, const hf::HFWorldGpuView &, const hf::HFSceneGpuView &, const hf::HFDeformGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, const HFSpike2Uniforms &, uint32_t, uint32_t) {}
 void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(luisa::compute::CommandList &, const hf::HFWorldGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, const HFSpike2Uniforms &, uint32_t, uint32_t) {}
-hf::HFSurfaceSamplePod HFLightingAtmosphere::sample_surface_uv(luisa::compute::Stream &, const hf::HFSceneGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, float, float, const HFSpike2Uniforms &) { return {}; }
+hf::HFSurfaceSamplePod HFLightingAtmosphere::sample_surface_uv(luisa::compute::Stream &, const hf::HFSceneGpuView &, const hf::HFDeformGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, float, float, const HFSpike2Uniforms &) { return {}; }
+luisa::compute::Buffer<HFGpuEnvVolume> *HFLightingAtmosphere::get_env_vols_buffer() noexcept { return nullptr; }
+const HFGpuEnvLightingUniforms &HFLightingAtmosphere::get_cached_env_uniforms() const noexcept {
+	return *reinterpret_cast<const HFGpuEnvLightingUniforms *>(0);
+}
 luisa::compute::Image<float> *HFLightingAtmosphere::get_half_shadow_ao_image() noexcept { return nullptr; }
 uint64_t HFLightingAtmosphere::get_half_shadow_ao_handle() const noexcept { return 0u; }
 uint32_t HFLightingAtmosphere::get_vram_mb() const noexcept { return 0u; }

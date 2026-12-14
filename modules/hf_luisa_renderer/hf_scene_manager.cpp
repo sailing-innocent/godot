@@ -161,6 +161,12 @@ struct InstanceSlot {
 	uint32_t bp_gpu_index = 0u;
 	uint32_t depth = 0u;
 	Mat34 world_xform;
+	// Spike 5 additive runtime pose offset (applied on top of desc without overwriting user base transform!)
+	float pose_pos_off[3] = { 0.0f, 0.0f, 0.0f };
+	float pose_rot_off[3] = { 0.0f, 0.0f, 0.0f };
+	float pose_scale_mul = 1.0f;
+	float aabb_pad_extra = 0.0f;
+	bool pose_hidden = false;
 };
 
 } // namespace
@@ -309,7 +315,18 @@ struct HFSceneManager::Impl {
 				if (!slot.alive || slot.bp_gpu_index == 0xFFFFFFFFu || slot.depth != lv) {
 					continue;
 				}
-				Mat34 local_m = make_mat34_trs(slot.desc.pos, slot.desc.rot_rad, slot.desc.scale);
+				float eff_pos[3] = {
+					slot.desc.pos[0] + slot.pose_pos_off[0],
+					slot.desc.pos[1] + slot.pose_pos_off[1],
+					slot.desc.pos[2] + slot.pose_pos_off[2]
+				};
+				float eff_rot[3] = {
+					slot.desc.rot_rad[0] + slot.pose_rot_off[0],
+					slot.desc.rot_rad[1] + slot.pose_rot_off[1],
+					slot.desc.rot_rad[2] + slot.pose_rot_off[2]
+				};
+				float eff_scale = std::max(slot.desc.scale * slot.pose_scale_mul, 0.02f);
+				Mat34 local_m = make_mat34_trs(eff_pos, eff_rot, eff_scale);
 				if (lv > 0u && slot.desc.parent_id != 0u) {
 					auto pit = id_to_slot.find(slot.desc.parent_id);
 					if (pit != id_to_slot.end() && instance_slots[pit->second].alive) {
@@ -334,7 +351,7 @@ struct HFSceneManager::Impl {
 					slot.world_xform = local_m;
 				}
 
-				if (host_instances.size() >= kMaxDynamicInstances) {
+				if (slot.pose_hidden || host_instances.size() >= kMaxDynamicInstances) {
 					continue;
 				}
 				const HFBlueprintPod &bp = blueprints[slot.bp_gpu_index].pod;
@@ -344,8 +361,8 @@ struct HFSceneManager::Impl {
 
 				float wmin[3], wmax[3];
 				transform_aabb_arvo(slot.world_xform, bp.bounds_min, bp.bounds_max, wmin, wmax);
-				// Pad slightly by smin_world_k so smooth world fusion isn't clipped by AABB
-				const float pad = std::max(slot.desc.smin_world_k, 0.0f) + 0.02f;
+				// Pad slightly by smin_world_k + deformation AABB expansion so smooth fusion / split / squash is never clipped!
+				const float pad = std::max(slot.desc.smin_world_k, 0.0f) + std::max(slot.aabb_pad_extra, 0.0f) + 0.02f;
 				for (int a = 0; a < 3; ++a) {
 					wmin[a] -= pad;
 					wmax[a] += pad;
@@ -769,6 +786,142 @@ bool HFSceneManager::attach_to_socket(
 	return true;
 }
 
+bool HFSceneManager::set_instance_pose_offset(
+		uint32_t p_instance_id,
+		const float p_pos_off[3],
+		const float p_rot_off_rad[3],
+		float p_scale_mul,
+		bool p_hidden,
+		float p_aabb_pad_extra) {
+	std::lock_guard<std::mutex> lock(impl->scene_mtx);
+	auto it = impl->id_to_slot.find(p_instance_id);
+	if (it == impl->id_to_slot.end() || !impl->instance_slots[it->second].alive) {
+		return false;
+	}
+	InstanceSlot &s = impl->instance_slots[it->second];
+	bool changed = (s.pose_hidden != p_hidden) ||
+			(std::fabs(s.pose_scale_mul - p_scale_mul) > 1e-5f) ||
+			(std::fabs(s.aabb_pad_extra - p_aabb_pad_extra) > 1e-4f);
+	for (int i = 0; i < 3; ++i) {
+		if (std::fabs(s.pose_pos_off[i] - p_pos_off[i]) > 1e-5f ||
+				std::fabs(s.pose_rot_off[i] - p_rot_off_rad[i]) > 1e-5f) {
+			changed = true;
+		}
+		s.pose_pos_off[i] = p_pos_off[i];
+		s.pose_rot_off[i] = p_rot_off_rad[i];
+	}
+	s.pose_scale_mul = p_scale_mul;
+	s.pose_hidden = p_hidden;
+	s.aabb_pad_extra = p_aabb_pad_extra;
+	if (changed) {
+		impl->instances_dirty = true;
+	}
+	return true;
+}
+
+bool HFSceneManager::set_instance_smin_world_k(uint32_t p_instance_id, float p_smin_k) {
+	std::lock_guard<std::mutex> lock(impl->scene_mtx);
+	auto it = impl->id_to_slot.find(p_instance_id);
+	if (it == impl->id_to_slot.end() || !impl->instance_slots[it->second].alive) {
+		return false;
+	}
+	InstanceSlot &s = impl->instance_slots[it->second];
+	if (std::fabs(s.desc.smin_world_k - p_smin_k) > 1e-4f) {
+		s.desc.smin_world_k = p_smin_k;
+		impl->instances_dirty = true;
+	}
+	return true;
+}
+
+bool HFSceneManager::get_instance_world_info(
+		uint32_t p_instance_id,
+		HFInstanceDescPod *r_desc,
+		float r_world_pos[3],
+		float r_world_rot_basis_up[3]) const {
+	std::lock_guard<std::mutex> lock(impl->scene_mtx);
+	auto it = impl->id_to_slot.find(p_instance_id);
+	if (it == impl->id_to_slot.end() || !impl->instance_slots[it->second].alive) {
+		return false;
+	}
+	if (impl->instances_dirty) {
+		// Ensure world_xform is freshly solved for newly spawned/moved instances!
+		impl->solve_hierarchy_locked();
+		// Keep dirty true so GPU upload still runs during sync_and_record_tile_cull!
+		impl->instances_dirty = true;
+	}
+	const InstanceSlot &s = impl->instance_slots[it->second];
+	if (r_desc) {
+		*r_desc = s.desc;
+	}
+	if (r_world_pos) {
+		r_world_pos[0] = s.world_xform.t[0];
+		r_world_pos[1] = s.world_xform.t[1];
+		r_world_pos[2] = s.world_xform.t[2];
+	}
+	if (r_world_rot_basis_up) {
+		float inv_s = 1.0f / std::max(s.world_xform.scale, 1e-4f);
+		r_world_rot_basis_up[0] = s.world_xform.m[0][1] * inv_s;
+		r_world_rot_basis_up[1] = s.world_xform.m[1][1] * inv_s;
+		r_world_rot_basis_up[2] = s.world_xform.m[2][1] * inv_s;
+	}
+	return true;
+}
+
+bool HFSceneManager::get_socket_world_pos(uint32_t p_parent_id, const std::string &p_socket_name, float r_world_pos[3]) const {
+	std::lock_guard<std::mutex> lock(impl->scene_mtx);
+	auto it = impl->id_to_slot.find(p_parent_id);
+	if (it == impl->id_to_slot.end() || !impl->instance_slots[it->second].alive) {
+		return false;
+	}
+	if (impl->instances_dirty) {
+		impl->solve_hierarchy_locked();
+		impl->instances_dirty = true;
+	}
+	const InstanceSlot &parent = impl->instance_slots[it->second];
+	Mat34 m = parent.world_xform;
+	if (!p_socket_name.empty() && parent.bp_gpu_index < impl->blueprints.size()) {
+		const HFBlueprintPod &pbp = impl->blueprints[parent.bp_gpu_index].pod;
+		for (const HFSocketPod &sock : pbp.sockets) {
+			if (sock.name == p_socket_name) {
+				Mat34 sm = make_mat34_trs(sock.pos, sock.rot_rad, 1.0f);
+				m = mul_mat34(m, sm);
+				break;
+			}
+		}
+	}
+	r_world_pos[0] = m.t[0];
+	r_world_pos[1] = m.t[1];
+	r_world_pos[2] = m.t[2];
+	return true;
+}
+
+std::vector<uint32_t> HFSceneManager::get_children_of(uint32_t p_parent_id, const std::string &p_socket_filter) const {
+	std::lock_guard<std::mutex> lock(impl->scene_mtx);
+	std::vector<uint32_t> out;
+	for (const InstanceSlot &s : impl->instance_slots) {
+		if (!s.alive || s.desc.parent_id != p_parent_id) {
+			continue;
+		}
+		if (!p_socket_filter.empty() && s.desc.socket_name != p_socket_filter) {
+			continue;
+		}
+		out.push_back(s.desc.instance_id);
+	}
+	return out;
+}
+
+std::vector<uint32_t> HFSceneManager::list_alive_instance_ids() const {
+	std::lock_guard<std::mutex> lock(impl->scene_mtx);
+	std::vector<uint32_t> out;
+	out.reserve(impl->id_to_slot.size());
+	for (const InstanceSlot &s : impl->instance_slots) {
+		if (s.alive) {
+			out.push_back(s.desc.instance_id);
+		}
+	}
+	return out;
+}
+
 bool HFSceneManager::build_world_stamp_desc(const HFWorldStampPod &p_stamp, HFGpuStampDesc &r_gpu_desc) const {
 	std::lock_guard<std::mutex> lock(impl->scene_mtx);
 	auto it = impl->bp_name_to_idx.find(p_stamp.blueprint_id);
@@ -1049,6 +1202,12 @@ void HFSceneManager::clear_instances() {}
 bool HFSceneManager::update_instance_transform(uint32_t, const float[3], const float[3], float) { return false; }
 bool HFSceneManager::update_instance_material(uint32_t, int32_t, uint32_t, float) { return false; }
 bool HFSceneManager::attach_to_socket(uint32_t, uint32_t, const std::string &, const float[3], const float[3], float) { return false; }
+bool HFSceneManager::set_instance_pose_offset(uint32_t, const float[3], const float[3], float, bool, float) { return false; }
+bool HFSceneManager::set_instance_smin_world_k(uint32_t, float) { return false; }
+bool HFSceneManager::get_instance_world_info(uint32_t, hf::HFInstanceDescPod *, float[3], float[3]) const { return false; }
+bool HFSceneManager::get_socket_world_pos(uint32_t, const std::string &, float[3]) const { return false; }
+std::vector<uint32_t> HFSceneManager::get_children_of(uint32_t, const std::string &) const { return {}; }
+std::vector<uint32_t> HFSceneManager::list_alive_instance_ids() const { return {}; }
 bool HFSceneManager::build_world_stamp_desc(const hf::HFWorldStampPod &, hf::HFGpuStampDesc &) const { return false; }
 void HFSceneManager::record_static_stamp_count(uint32_t, bool) {}
 bool HFSceneManager::sync_and_record_tile_cull(luisa::compute::CommandList &, const hf::HFSpike2Params &, uint32_t, uint32_t) { return false; }

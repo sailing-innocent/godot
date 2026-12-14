@@ -59,6 +59,24 @@ public:
 	bool update_instance_material(uint32_t p_instance_id, int32_t p_mat_override, uint32_t p_part_id, float p_smin_k);
 	bool attach_to_socket(uint32_t p_instance_id, uint32_t p_parent_id, const std::string &p_socket_name, const float p_local_pos[3], const float p_local_rot_rad[3], float p_scale = 1.0f);
 
+	// Spike 5 deformation & semantic bus helpers (zero gameplay rules)
+	bool set_instance_pose_offset(
+			uint32_t p_instance_id,
+			const float p_pos_off[3],
+			const float p_rot_off_rad[3],
+			float p_scale_mul,
+			bool p_hidden,
+			float p_aabb_pad_extra = 0.0f);
+	bool set_instance_smin_world_k(uint32_t p_instance_id, float p_smin_k);
+	bool get_instance_world_info(
+			uint32_t p_instance_id,
+			hf::HFInstanceDescPod *r_desc,
+			float r_world_pos[3],
+			float r_world_rot_basis_up[3] = nullptr) const;
+	bool get_socket_world_pos(uint32_t p_parent_id, const std::string &p_socket_name, float r_world_pos[3]) const;
+	std::vector<uint32_t> get_children_of(uint32_t p_parent_id, const std::string &p_socket_filter = std::string()) const;
+	std::vector<uint32_t> list_alive_instance_ids() const;
+
 	// Build a GPU static-world stamp descriptor from a registered blueprint + world transform
 	bool build_world_stamp_desc(const hf::HFWorldStampPod &p_stamp, HFGpuStampDesc &r_gpu_desc) const;
 	void record_static_stamp_count(uint32_t p_delta, bool p_reset = false);

@@ -449,7 +449,13 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 		luisa::compute::Float kintsugi_glow_in,
 		luisa::compute::Float thermal_in,
 		luisa::compute::Bool stop_motion_12fps,
-		const luisa::compute::BufferVar<HFGpuMaterialDesc> &mat_buf) noexcept {
+		const luisa::compute::BufferVar<HFGpuMaterialDesc> &mat_buf,
+		luisa::compute::Float entity_fp_phase = -1.0f,
+		luisa::compute::Float kintsugi_wave_y = -2.0f,
+		luisa::compute::Float4 crack0 = luisa::make_float4(0.0f),
+		luisa::compute::Float4 crack1 = luisa::make_float4(0.0f),
+		luisa::compute::UInt crack_count = 0u,
+		luisa::compute::Float freeze_ratio = 0.0f) noexcept {
 	using namespace luisa::compute;
 
 	UInt mid = min(mat_id, kMaxMaterials - 1u);
@@ -480,8 +486,9 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 	Float det_str = md.detail_emis_wet_fl.x;
 	// Strictly lock dynamic objects to object-local coordinates (zero slip!), static terrain to FP32 world_p!
 	Float3 sp = ite(is_dyn, local_p, world_p);
-	// 12fps stop-motion 3-phase fingerprint stepping (Aardman claymation craft!)
-	Float phase_seed = ite(stop_motion_12fps, floor(fmod(floor(time_sec * 12.0f), 3.0f)), 0.0f);
+	// 12fps stop-motion 3-phase fingerprint stepping (uses per-entity exact quantized phase when >= 0!)
+	Float fallback_phase = ite(stop_motion_12fps, floor(fmod(floor(time_sec * 12.0f + 1e-4f), 3.0f)), 0.0f);
+	Float phase_seed = ite(entity_fp_phase >= 0.0f, entity_fp_phase, fallback_phase);
 
 	$if (mid == uint(HF_AMAT_WASTELAND_EARTH)) {
 		// MAT_MUD_SLUDGE / Wasteland Earth: organic mud lumps, subtle ochre variation & bubble pockets
@@ -496,6 +503,18 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 		Float3 gm = make_float3(hx - h0, hy - h0, hz - h0) / e;
 		s.normal = perturb_normal_from_grad(geom_nor, gm * 0.14f, fwd_r0, fwd_r1, fwd_r2, is_dyn, det_str);
 		s.roughness = clamp(s.roughness + (n2 - 0.5f) * 0.14f, 0.12f, 0.96f);
+
+		// SEM-03: Fire-baked mud sludge hard crust (#8C735B linear matte cracked clay shell!)
+		$if (dry_crack_in > 0.22f) {
+			Float crust_m = smoothstep(0.22f, 0.78f, dry_crack_in);
+			Float3 v_cr = voronoi3_edge(sp * 3.4f + make_float3(0.9f, 0.3f, 1.7f));
+			Float trench = (1.0f - smoothstep(0.015f, 0.085f, v_cr.y)) * crust_m;
+			Float3 baked_clay = make_float3(0.26f, 0.17f, 0.105f); // sRGB #8C735B linear
+			s.albedo = lerp(s.albedo, baked_clay, crust_m * 0.85f);
+			s.albedo = lerp(s.albedo, make_float3(0.018f, 0.012f, 0.009f), trench * 0.90f);
+			s.roughness = lerp(s.roughness, 0.92f, crust_m * 0.88f);
+			s.clearcoat *= (1.0f - crust_m * 0.92f);
+		};
 	}
 	$elif (mid == uint(HF_AMAT_LIVE_CLAY)) {
 		// MAT_LIVE_CLAY: 3-scale handcrafted fingerprints + grog speckles + warm edge wear + optional Voronoi dry cracks
@@ -532,6 +551,31 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 			Float hair = (1.0f - smoothstep(0.008f, 0.028f, vc.y)) * craze;
 			s.albedo = lerp(s.albedo, make_float3(0.08f, 0.09f, 0.10f), hair * 0.85f);
 			s.clearcoat *= (1.0f - hair * 0.7f);
+		};
+		// SEM-07: Sharp brittle radial impact star-cracks around hit points (ZERO soft clay dent!)
+		$if (crack_count > 0u) {
+			auto eval_radial_crack = [&](Float4 ck) {
+				Float3 dvec = sp - ck.xyz();
+				Float dist = length(dvec);
+				Float rad = max(ck.w, 0.15f);
+				Float falloff = 1.0f - smoothstep(rad * 0.12f, rad, dist);
+				Float ang = atan2(dvec.y, dvec.x + 0.35f * dvec.z + 1e-4f);
+				Float warp = noise3_f(sp * 16.0f) * 0.65f;
+				Float spoke = abs(sin(ang * 4.5f + warp));
+				Float line_m = (1.0f - smoothstep(0.02f, 0.14f, spoke)) * falloff;
+				Float ring_m = (1.0f - smoothstep(0.008f, 0.032f, abs(dist - rad * 0.42f))) * falloff * 0.75f;
+				Float core_chip = 1.0f - smoothstep(0.01f, 0.045f, dist);
+				return clamp(max(max(line_m, ring_m), core_chip), 0.0f, 1.0f);
+			};
+			Float cm = def(eval_radial_crack(crack0));
+			$if (crack_count > 1u) {
+				cm = max(cm, eval_radial_crack(crack1));
+			};
+			$if (cm > 0.02f) {
+				s.albedo = lerp(s.albedo, make_float3(0.025f, 0.028f, 0.035f), cm * 0.94f);
+				s.roughness = lerp(s.roughness, 0.88f, cm * 0.85f);
+				s.clearcoat *= (1.0f - cm * 0.95f);
+			};
 		};
 	}
 	$elif (mid == uint(HF_AMAT_KILN_BRICK)) {
@@ -610,10 +654,13 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 		s.porosity = lerp(0.95f, 0.0f, gold_m);
 		s.sss_strength = lerp(s.sss_strength, 0.0f, gold_m);
 
-		// Traveling warm golden awakening pulse along kintsugi veins!
+		// Traveling warm golden awakening pulse along kintsugi veins (SEM-05 vertical Y wave front!)
 		Float pulse = 0.65f + 0.35f * sin(sp.y * 6.5f - time_sec * 3.2f + sp.x * 2.5f);
+		Float wave_boost = ite(kintsugi_wave_y > -1.2f,
+				1.0f + 2.4f * exp(-((sp.y - kintsugi_wave_y) * (sp.y - kintsugi_wave_y)) * 9.0f),
+				1.0f);
 		Float glow_amp = max(kintsugi_glow_in, md.detail_emis_wet_fl.y);
-		s.emissive = gold_col * (gold_m * glow_amp * pulse * 2.2f);
+		s.emissive = gold_col * (gold_m * glow_amp * pulse * wave_boost * 2.2f);
 	}
 	$elif (mid == uint(HF_AMAT_GLOSS_LACQUER)) {
 		// MAT_GLOSS_LACQUER: Paint Guild garish thick lacquer + orange-peel + chipped shell cross-section!
@@ -677,6 +724,18 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 		s.clearcoat_rough = 0.085f;
 		s.iridescent_oil = 0.85f + 0.15f * swirl;
 		s.normal = perturb_normal_from_grad(geom_nor, make_float3(swirl - 0.5f, 0.0f, (noise3_f(sp * 11.0f) - 0.5f)) * 0.22f, fwd_r0, fwd_r1, fwd_r2, is_dyn, 0.8f);
+	};
+
+	// Freeze-lock pale crystalline ice crust sheen when entity is frozen solid (wetness>0.30 & thermal<0.28)!
+	$if (freeze_ratio > 0.05f) {
+		Float fr = clamp(freeze_ratio, 0.0f, 1.0f);
+		Float ice_n = noise3_f(sp * 14.0f);
+		Float3 ice_col = make_float3(0.72f, 0.84f, 0.94f);
+		s.albedo = lerp(s.albedo, ice_col, fr * (0.28f + 0.24f * ice_n));
+		s.roughness = lerp(s.roughness, 0.52f, fr * 0.72f);
+		s.clearcoat = max(s.clearcoat, fr * 0.38f);
+		s.clearcoat_rough = lerp(s.clearcoat_rough, 0.24f, fr * 0.65f);
+		s.sss_color = lerp(s.sss_color, make_float3(0.45f, 0.72f, 0.96f), fr * 0.65f);
 	};
 
 	return s;
@@ -841,9 +900,10 @@ inline void apply_env_material_modifier(
 	Float snow_source_near = clamp(max(raw_snow_field, gbuf3a.z), 0.0f, 1.0f);
 	Float melt_ring_wet = melt_ring_band * snow_source_near * 0.92f;
 
-	// Core heat dries out baseline wetness, while melt ring injects rich dark meltwater!
+	// Core heat dries out baseline wetness, while melt ring & Pass 0B dynamic melt surge inject rich dark meltwater!
+	Float dyn_melt_surge = ite(gbuf3a.x > 0.25f & gbuf3a.z > 0.02f, gbuf3a.x * 0.94f, 0.0f);
 	wetness = wetness * (1.0f - smoothstep(0.68f, 0.86f, thermal));
-	wetness = clamp(max(wetness, melt_ring_wet), 0.0f, 1.0f);
+	wetness = clamp(max(wetness, max(melt_ring_wet, dyn_melt_surge)), 0.0f, 1.0f);
 
 	// 5. Apply Water & Rain Response (Porous Darkening vs Hydrophobic Beads/Drips)
 	$if (wetness > 0.005f) {

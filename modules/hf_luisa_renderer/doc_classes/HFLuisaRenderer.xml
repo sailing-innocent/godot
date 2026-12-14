@@ -275,6 +275,56 @@
 			<param index="0" name="screen_uv" type="Vector2" />
 			<description>Samples exact G-Buffer world_pos, local_pos, normal, entity_id, mat_id, porosity, resolved env modifier state (eff_wetness, eff_thermal, eff_snow, eff_scorch, eff_shelter), and output RGB at one screen UV.</description>
 		</method>
+		<method name="set_entity_pose_params">
+			<return type="void" />
+			<param index="0" name="entity_id" type="int" />
+			<param index="1" name="pose_dict" type="Dictionary" />
+			<description>Configures per-entity bone-free articulated pose, dual-track clock mode (stepped_12fps / continuous), squash/slump/shiver/split/growth/shell/shelter parameters.</description>
+		</method>
+		<method name="emit_semantic_event">
+			<return type="void" />
+			<param index="0" name="event_name" type="String" />
+			<param index="1" name="payload" type="Dictionary" default="{}" />
+			<description>Enqueues a data-driven semantic visual feedback event (EQUIP_HAT, KNOCK_HAT, APPLY_WEATHER_IMPULSE, TIME_OF_DAY_TRANSITION, WATER_SOAK_SPLASH, HEAT_BAKE_PULSE, SHATTER_CRUST_OR_SHELL, PAINT_SPLAT, KINTSUGI_REPAIR, GEAR_CONTROL, PLANT_BLOOM) processed with &lt;= 1 frame latency.</description>
+		</method>
+		<method name="load_semantic_presets">
+			<return type="void" />
+			<param index="0" name="presets_dict" type="Dictionary" />
+			<description>Loads or hot-reloads data-driven semantic timeline curves, spring stiffnesses, hitstop durations, and debris counts from GDScript JSON config.</description>
+		</method>
+		<method name="spawn_debris_burst">
+			<return type="int" />
+			<param index="0" name="req_dict" type="Dictionary" />
+			<description>Spawns a burst of analytic SDF physics debris fragments into the 512-slot GPU debris pool and returns the number queued.</description>
+		</method>
+		<method name="clear_debris">
+			<return type="void" />
+			<description>Reclaims all active fragments in the 512-slot GPU debris pool.</description>
+		</method>
+		<method name="clear_semantics_and_deform">
+			<return type="void" />
+			<description>Clears all active semantic timelines, entity deformation tracks, and GPU debris fragments.</description>
+		</method>
+		<method name="get_entity_physical_state">
+			<return type="Dictionary" />
+			<param index="0" name="entity_id" type="int" />
+			<description>Reads back one entity's GPU-integrated physical state (wetness, thermal, snow_frost, dry_crack_scorch, shelter_factor, slump_amount, slump_rate, freeze_locked, shell_integrity, intact_shell_chunks, split_offset, growth_t, fingerprint_phase).</description>
+		</method>
+		<method name="get_deformation_stats">
+			<return type="Dictionary" />
+			<description>Refreshes GPU debris counters and returns deformation entity counts, auto shelter counts, debris pool utilization/reclamation totals, and VRAM usage.</description>
+		</method>
+		<method name="get_semantic_bus_stats" qualifiers="const">
+			<return type="Dictionary" />
+			<description>Returns HFSemanticBus queue depth, active timeline count, total processed events, and loaded presets revision.</description>
+		</method>
+		<method name="measure_roi_frame_diff">
+			<return type="Array" />
+			<param index="0" name="roi_rects" type="Array" />
+			<param index="1" name="entity_filters" type="Array" default="[]" />
+			<param index="2" name="reset_reference" type="bool" default="false" />
+			<description>Compares current rendered output against the previous frame snapshot across up to 8 UV ROI boxes (with optional entity_id filters) for automated 12fps-vs-120fps dual-track verification.</description>
+		</method>
 		<method name="submit_clay_brush">
 			<return type="void" />
 			<param index="0" name="pos" type="Vector3" />

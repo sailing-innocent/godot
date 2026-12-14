@@ -1,4 +1,5 @@
 #include "hf_gbuffer_pipeline.h"
+#include "hf_deformation_gpu.h"
 #include "hf_sdf_ir_dsl.h"
 #include "hf_voxel_gpu_resources.h"
 
@@ -124,9 +125,16 @@ struct HFGBufferPipeline::Impl {
 	Image<float> lit_hdr;               // HALF4  (RGBA16F)    : Pass 2B opaque PBR HDR lighting + AO in alpha
 	Image<float> lit_hdr_atmo;          // HALF4  (RGBA16F)    : Pass 2C transparent glass/water + atmosphere HDR
 
-	// Spike 4 Modular Lighting/Atmosphere & Post-Process Sub-Pipelines
+	// Spike 4 & 5 Modular Sub-Pipelines
 	HFLightingAtmosphere lighting_atmo;
 	HFPostProcess post_process;
+	HFDeformationSystem deformation_system;
+	HFSemanticBus semantic_bus;
+
+	float last_frame_time_sec = 0.0f;
+	bool has_last_frame_time = false;
+	std::vector<HFLocalEnvVolumePod> scratch_auto_vols;
+	std::vector<HFLocalEnvVolumePod> scratch_bus_vols;
 
 	Buffer<uint> pick_out_buf;          // 16 uints for 1-pixel screen pick
 	Buffer<uint> seam_stats_buf;        // 64 uints for G-Buffer continuity probe
@@ -138,12 +146,13 @@ struct HFGBufferPipeline::Impl {
 	double compile_ms = 0.0;
 	bool ready = false;
 
-	// Pass 1 · SparseVoxelVisibility (3-Cascade WorldBrickField + 16x16 Tiled Dynamic SDF/LocalBrick -> Unified G-Buffer)
+	// Pass 1 · SparseVoxelVisibility (3-Cascade WorldBrickField + 16x16 Tiled Dynamic SDF w/ Spike 5 Deform + 512 GPU Debris -> Unified G-Buffer)
 	std::optional<Shader2D<
 			Volume<float>, Volume<float>, Volume<float>,
 			Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>,
 			Buffer<HFGpuSdfOp>, Buffer<HFGpuBlueprintDesc>, Buffer<HFGpuDynamicInstance>,
 			Buffer<uint>, Buffer<uint>, Volume<float>, Volume<float>,
+			Buffer<HFGpuInstanceDeform>, Buffer<HFGpuDebris>, Buffer<uint>, Buffer<uint>,
 			Image<float>, Image<uint>, Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>,
 			HFSpike2Uniforms>>
 			sh_visibility;
@@ -169,7 +178,7 @@ struct HFGBufferPipeline::Impl {
 		// gbuf0(4+4) + gbuf1(8) + gbuf2(8+4) + gbuf3a(4) + gbuf3b(4) + lit_hdr(8) + lit_hdr_atmo(8) = 52 B/px
 		const uint64_t bytes = px * 52ull;
 		const uint32_t gb_mb = static_cast<uint32_t>((bytes + (1024ull * 1024ull - 1ull)) / (1024ull * 1024ull));
-		return gb_mb + lighting_atmo.get_vram_mb() + post_process.get_vram_mb();
+		return gb_mb + lighting_atmo.get_vram_mb() + post_process.get_vram_mb() + deformation_system.get_stats().vram_deform_mb;
 	}
 };
 
@@ -421,10 +430,27 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 	};
 
 	// ========================================================================
-	// Pass 1 · SparseVoxelVisibility (WorldBrickField + 16x16 Tiled Dynamic SDF) -> Unified 7-Target G-Buffer
+	// Pass 1 · SparseVoxelVisibility (WorldBrickField + 16x16 Tiled Dynamic SDF w/ Spike 5 Deform + 512 Debris)
 	// ========================================================================
-	Callable eval_ir_vis = dsl_ir::make_eval_sdf_ir_callable();
+	Callable eval_ir_vis = dsl_ir::make_eval_sdf_ir_grow_callable();
 	Callable sample_lbrick_vis = dsl_ir::make_sample_local_brick_callable();
+
+	Callable rot_inv_euler_deb = [](Float3 v, Float3 e) noexcept {
+		Float cz = cos(-e.z), sz = sin(-e.z);
+		Float3 r1 = make_float3(v.x * cz - v.y * sz, v.x * sz + v.y * cz, v.z);
+		Float cy = cos(-e.y), sy = sin(-e.y);
+		Float3 r2 = make_float3(r1.x * cy + r1.z * sy, r1.y, -r1.x * sy + r1.z * cy);
+		Float cx = cos(-e.x), sx = sin(-e.x);
+		return make_float3(r2.x, r2.y * cx - r2.z * sx, r2.y * sx + r2.z * cx);
+	};
+	Callable rot_fwd_euler_deb = [](Float3 v, Float3 e) noexcept {
+		Float cx = cos(e.x), sx = sin(e.x);
+		Float3 r1 = make_float3(v.x, v.y * cx - v.z * sx, v.y * sx + v.z * cx);
+		Float cy = cos(e.y), sy = sin(e.y);
+		Float3 r2 = make_float3(r1.x * cy + r1.z * sy, r1.y, -r1.x * sy + r1.z * cy);
+		Float cz = cos(e.z), sz = sin(e.z);
+		return make_float3(r2.x * cz - r2.y * sz, r2.x * sz + r2.y * cz, r2.z);
+	};
 
 	Kernel2D k_visibility_3cascade = [&](VolumeFloat sdf_tex,
 											 VolumeFloat attr_a_tex,
@@ -440,6 +466,10 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 											 BufferUInt tile_lists,
 											 VolumeFloat local_brick_sdf,
 											 VolumeFloat local_brick_mat,
+											 BufferVar<HFGpuInstanceDeform> deform_buf,
+											 BufferVar<HFGpuDebris> debris_buf,
+											 BufferUInt tile_debris_counts,
+											 BufferUInt tile_debris_lists,
 											 ImageFloat out_depth,
 											 ImageUInt out_entity,
 											 ImageFloat out_normal_curv,
@@ -536,91 +566,217 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			};
 		};
 
-		// ---- Spike 3: 16x16 Tiled Dynamic SDF & Object-Local Brick Intersection ----
+		// ---- Spike 3 + 5: 16x16 Tiled Dynamic SDF (Deform / Shell-Peel / Split / Growth) + 512 GPU Debris ----
 		Bool dyn_hit = def(false);
+		Bool debris_hit = def(false);
 		Float t_best = def(ite(hit, t_hit, t_max));
 		UInt best_inst_idx = def(0u);
+		UInt best_debris_idx = def(0u);
 		Float3 best_local_p = def(make_float3(0.0f));
 		Float best_dyn_mat = def(float(HF_AMAT_LIVE_CLAY));
 
+		UInt tile_x = max(u.mark_offsets_cnt.x, 1u);
+		UInt tile_y = max(u.mark_offsets_cnt.y, 1u);
+		UInt tx = min(px.x >> 4u, tile_x - 1u);
+		UInt ty = min(px.y >> 4u, tile_y - 1u);
+		UInt t_idx = ty * tile_x + tx;
+
+		// Helper: evaluate one dynamic instance SDF in local space WITH Spike 5 bone-free deformation,
+		// Kintsugi split separation, SplineTube growth_t, and 64-chunk Voronoi shell peeling!
+		auto eval_inst_local_deformed = [&](Float3 lp_in,
+												const Var<HFGpuInstanceDeform> &df,
+												UInt brick_slot,
+												Float3 bp_min, Float3 bp_max,
+												UInt op_off, UInt op_cnt,
+												Float &r_s_corr) {
+			Float s_corr = def(1.0f);
+			Float3 q = deform_dsl::warp_local_point_deform(lp_in, df, s_corr);
+			UInt dflags = as<uint>(df.deform1.w);
+			Bool use_growth = ((dflags & kDeformFlagGrowthEnabled) != 0u) & (df.deform0.w < 0.998f);
+			Float growth_val = ite(use_growth, df.deform0.w, 1.0f);
+			Float split_off = df.deform0.z;
+
+			auto eval_raw = [&](Float3 pt) {
+				Float2 res_dm = def(make_float2(1e4f, float(HF_AMAT_LIVE_CLAY)));
+				$if (brick_slot != 0xFFFFFFFFu & !use_growth) {
+					res_dm = sample_lbrick_vis(pt, bp_min, bp_max, brick_slot, local_brick_sdf, local_brick_mat);
+				}
+				$else {
+					res_dm = eval_ir_vis(pt, scene_ops, op_off, op_cnt, growth_val);
+				};
+				return res_dm;
+			};
+
+			Float2 ir = def(make_float2(1e4f, float(HF_AMAT_LIVE_CLAY)));
+			$if (split_off > 0.002f) {
+				// SEM-05: Kintsugi severed halves separated along undulating fracture plane y_cut!
+				Float y_cut = 0.88f + 0.065f * sin(q.x * 5.2f + q.z * 4.4f);
+				Float2 dm_b = eval_raw(q);
+				Float d_bot = max(dm_b.x, q.y - y_cut);
+
+				Float3 qt_raw = q - make_float3(split_off * 0.22f, split_off, 0.0f);
+				Float tilt = split_off * 0.22f;
+				Float ct = cos(-tilt), st = sin(-tilt);
+				Float3 qt = make_float3(qt_raw.x * ct - (qt_raw.y - 0.9f) * st, qt_raw.x * st + (qt_raw.y - 0.9f) * ct + 0.9f, qt_raw.z);
+				Float y_cut_t = 0.88f + 0.065f * sin(qt.x * 5.2f + qt.z * 4.4f);
+				Float2 dm_t = eval_raw(qt);
+				Float d_top = max(dm_t.x, y_cut_t - qt.y);
+
+				$if (d_top < d_bot) {
+					ir = make_float2(d_top, dm_t.y);
+				}
+				$else {
+					ir = make_float2(d_bot, dm_b.y);
+				};
+				s_corr *= 0.86f;
+			}
+			$else {
+				ir = eval_raw(q);
+			};
+
+			// SEM-04: 64-chunk 3D Voronoi thick lacquer shell peeling!
+			UInt mask_lo = as<uint>(df.deform0.x);
+			UInt mask_hi = as<uint>(df.deform0.y);
+			Bool shell_cut = ((dflags & kDeformFlagShellVoronoi) != 0u) & ((mask_lo != 0xFFFFFFFFu) | (mask_hi != 0xFFFFFFFFu));
+			$if (shell_cut & ir.x < 0.14f) {
+				Float3 vor = deform_dsl::eval_voronoi_shell_chunk(q);
+				UInt cid = cast<uint>(floor(vor.x + 0.5f));
+				Bool intact = deform_dsl::is_shell_chunk_intact(cid, mask_lo, mask_hi);
+				$if (!intact) {
+					// Chunk peeled away -> push ray cleanly across gap to reveal scared clay core inside!
+					Float gap = max(0.032f, vor.y * 0.28f);
+					ir.x = max(ir.x, gap);
+					s_corr *= 0.85f;
+				};
+			};
+
+			ir.x *= s_corr;
+			r_s_corr = s_corr;
+			return ir;
+		};
+
 		UInt dyn_total_cnt = u.mark_offsets_cnt.z;
 		$if (dyn_total_cnt > 0u) {
-			UInt tile_x = max(u.mark_offsets_cnt.x, 1u);
-			UInt tile_y = max(u.mark_offsets_cnt.y, 1u);
-			UInt tx = min(px.x >> 4u, tile_x - 1u);
-			UInt ty = min(px.y >> 4u, tile_y - 1u);
-			UInt t_idx = ty * tile_x + tx;
 			UInt t_cnt = min(tile_counts.read(t_idx), kMaxInstancesPerTile);
 
 			$for (li, t_cnt) {
 				UInt idx = tile_lists.read(t_idx * kMaxInstancesPerTile + li);
 				Var<HFGpuDynamicInstance> inst = scene_insts.read(idx);
-				Float2 w_iv = ray_aabb(ro, inv_rd, inst.world_aabb_min.xyz(), inst.world_aabb_max.xyz());
-				Float wt0 = max(w_iv.x, 0.02f);
-				Float wt1 = min(w_iv.y, t_best);
-				$if (wt0 < wt1) {
-					Var<HFGpuBlueprintDesc> bp = scene_bps.read(inst.ids_meta.y);
-					Float3 l_ro = make_float3(
-							dot(inst.inv_row0.xyz(), ro) + inst.inv_row0.w,
-							dot(inst.inv_row1.xyz(), ro) + inst.inv_row1.w,
-							dot(inst.inv_row2.xyz(), ro) + inst.inv_row2.w);
-					Float3 l_rd_raw = make_float3(
-							dot(inst.inv_row0.xyz(), rd),
-							dot(inst.inv_row1.xyz(), rd),
-							dot(inst.inv_row2.xyz(), rd));
-					Float3 safe_lrd = make_float3(
-							ite(abs(l_rd_raw.x) < 1e-6f, ite(l_rd_raw.x >= 0.0f, 1e-6f, -1e-6f), l_rd_raw.x),
-							ite(abs(l_rd_raw.y) < 1e-6f, ite(l_rd_raw.y >= 0.0f, 1e-6f, -1e-6f), l_rd_raw.y),
-							ite(abs(l_rd_raw.z) < 1e-6f, ite(l_rd_raw.z >= 0.0f, 1e-6f, -1e-6f), l_rd_raw.z));
+				UInt eid_c = inst.ids_meta.x & 0xFFFu;
+				Var<HFGpuInstanceDeform> df = deform_buf.read(eid_c);
+				UInt dflags = as<uint>(df.deform1.w);
+				$if ((dflags & kDeformFlagHidden) == 0u) {
+					Float2 w_iv = ray_aabb(ro, inv_rd, inst.world_aabb_min.xyz(), inst.world_aabb_max.xyz());
+					Float wt0 = max(w_iv.x, 0.02f);
+					Float wt1 = min(w_iv.y, t_best);
+					$if (wt0 < wt1) {
+						Var<HFGpuBlueprintDesc> bp = scene_bps.read(inst.ids_meta.y);
+						Float3 l_ro = make_float3(
+								dot(inst.inv_row0.xyz(), ro) + inst.inv_row0.w,
+								dot(inst.inv_row1.xyz(), ro) + inst.inv_row1.w,
+								dot(inst.inv_row2.xyz(), ro) + inst.inv_row2.w);
+						Float3 l_rd_raw = make_float3(
+								dot(inst.inv_row0.xyz(), rd),
+								dot(inst.inv_row1.xyz(), rd),
+								dot(inst.inv_row2.xyz(), rd));
+						Float3 safe_lrd = make_float3(
+								ite(abs(l_rd_raw.x) < 1e-6f, ite(l_rd_raw.x >= 0.0f, 1e-6f, -1e-6f), l_rd_raw.x),
+								ite(abs(l_rd_raw.y) < 1e-6f, ite(l_rd_raw.y >= 0.0f, 1e-6f, -1e-6f), l_rd_raw.y),
+								ite(abs(l_rd_raw.z) < 1e-6f, ite(l_rd_raw.z >= 0.0f, 1e-6f, -1e-6f), l_rd_raw.z));
 
-					Float3 bp_min = bp.bmin_op_off.xyz();
-					Float3 bp_max = bp.bmax_op_cnt.xyz();
-					Float scale_u = inst.fwd_row0.w;
-					Float smin_k = inst.fwd_row1.w;
-					Float pad_loc = smin_k * inst.fwd_row2.w + 0.015f;
-					Float2 l_iv = ray_aabb(l_ro, 1.0f / safe_lrd, bp_min - pad_loc, bp_max + pad_loc);
-					Float ta = max(wt0, l_iv.x);
-					Float tb = min(wt1, l_iv.y);
+						Float3 bp_min = bp.bmin_op_off.xyz();
+						Float3 bp_max = bp.bmax_op_cnt.xyz();
+						Float scale_u = inst.fwd_row0.w;
+						// Rain softening clay slump dynamically increases ground smin_world_k (paused when freeze_locked!)
+						Float slump_smin = ite((dflags & kDeformFlagSlumpEnabled) != 0u, df.anim0.y * 0.24f, 0.0f);
+						Float smin_k = inst.fwd_row1.w + slump_smin;
+						Float deform_pad = max(df.deform0.z * 1.1f, abs(df.anim0.x - 1.0f) * 0.35f) + slump_smin;
+						Float pad_loc = (smin_k + deform_pad) * inst.fwd_row2.w + 0.025f;
+						Float2 l_iv = ray_aabb(l_ro, 1.0f / safe_lrd, bp_min - pad_loc, bp_max + pad_loc);
+						Float ta = max(wt0, l_iv.x);
+						Float tb = min(wt1, l_iv.y);
 
-					$if (ta < tb) {
-						UInt brick_slot = bp.brick_meta.x;
-						UInt op_off = as<uint>(bp.bmin_op_off.w);
-						UInt op_cnt = as<uint>(bp.bmax_op_cnt.w);
+						$if (ta < tb) {
+							UInt brick_slot = bp.brick_meta.x;
+							UInt op_off = as<uint>(bp.bmin_op_off.w);
+							UInt op_cnt = as<uint>(bp.bmax_op_cnt.w);
 
-						Float t_cur = def(ta);
-						$for (m_step, 48u) {
-							Float3 lp = l_ro + l_rd_raw * t_cur;
-							Float2 ir = def(make_float2(1e4f, float(HF_AMAT_LIVE_CLAY)));
-							$if (brick_slot != 0xFFFFFFFFu) {
-								ir = sample_lbrick_vis(lp, bp_min, bp_max, brick_slot, local_brick_sdf, local_brick_mat);
-							}
-							$else {
-								ir = eval_ir_vis(lp, scene_ops, op_off, op_cnt);
-							};
-							Float d_w = ir.x * scale_u;
-							$if (smin_k > 1e-4f & abs(d_w) < smin_k * 1.45f) {
-								Float3 wp = ro + rd * t_cur;
-								Float2 wd = sample_world_sdf_3c(wp, 0u, sdf_tex, ind_grid, u);
-								$if (wd.y > 0.5f) {
-									Float h_s = clamp(0.5f + 0.5f * (wd.x - d_w) / smin_k, 0.0f, 1.0f);
-									d_w = lerp(wd.x, d_w, h_s) - smin_k * h_s * (1.0f - h_s);
+							Float t_cur = def(ta);
+							$for (m_step, 48u) {
+								Float3 lp = l_ro + l_rd_raw * t_cur;
+								Float dummy_sc = def(1.0f);
+								Float2 ir = eval_inst_local_deformed(lp, df, brick_slot, bp_min, bp_max, op_off, op_cnt, dummy_sc);
+								Float d_w = ir.x * scale_u;
+								$if (smin_k > 1e-4f & abs(d_w) < smin_k * 1.45f) {
+									Float3 wp = ro + rd * t_cur;
+									Float2 wd = sample_world_sdf_3c(wp, 0u, sdf_tex, ind_grid, u);
+									$if (wd.y > 0.5f) {
+										Float h_s = clamp(0.5f + 0.5f * (wd.x - d_w) / smin_k, 0.0f, 1.0f);
+										d_w = lerp(wd.x, d_w, h_s) - smin_k * h_s * (1.0f - h_s);
+									};
+								};
+								total_steps += 1u;
+								Float eps = max(0.0016f, t_cur * pixel_cone * 0.75f);
+								$if (d_w < eps) {
+									Float t_snap = clamp(t_cur + clamp(d_w, -0.02f, 0.01f), ta, tb);
+									dyn_hit = true;
+									debris_hit = false;
+									t_best = t_snap;
+									best_inst_idx = idx;
+									best_local_p = l_ro + l_rd_raw * t_snap;
+									best_dyn_mat = ir.y;
+									$break;
+								};
+								t_cur += max(d_w * 0.88f, eps * 0.85f);
+								$if (t_cur > tb) {
+									$break;
 								};
 							};
-							total_steps += 1u;
-							Float eps = max(0.0016f, t_cur * pixel_cone * 0.75f);
-							$if (d_w < eps) {
-								Float t_snap = clamp(t_cur + clamp(d_w, -0.02f, 0.01f), ta, tb);
-								dyn_hit = true;
-								t_best = t_snap;
-								best_inst_idx = idx;
-								best_local_p = l_ro + l_rd_raw * t_snap;
-								best_dyn_mat = ir.y;
-								$break;
-							};
-							t_cur += max(d_w * 0.90f, eps * 0.85f);
-							$if (t_cur > tb) {
-								$break;
-							};
+						};
+					};
+				};
+			};
+		};
+
+		// ---- Spike 5: 16x16 Tiled 512-Slot GPU Physics SDF Debris Fragments Intersection! ----
+		UInt td_cnt = min(tile_debris_counts.read(t_idx), kMaxDebrisPerTile);
+		$for (di, td_cnt) {
+			UInt d_idx = tile_debris_lists.read(t_idx * kMaxDebrisPerTile + di);
+			Var<HFGpuDebris> deb = debris_buf.read(d_idx);
+			Float3 dp = deb.pos_age.xyz();
+			Float dsz = max(deb.vel_size.w, 0.025f);
+			Float br = dsz * 1.42f;
+			Float3 oc = ro - dp;
+			Float b_dot = dot(oc, rd);
+			Float c_dot = dot(oc, oc) - br * br;
+			Float disc = b_dot * b_dot - c_dot;
+			$if (disc > 0.0f) {
+				Float sq = sqrt(disc);
+				Float ta = max(-b_dot - sq, 0.02f);
+				Float tb = min(-b_dot + sq, t_best);
+				$if (ta < tb) {
+					Float3 drot = deb.rot_spin.xyz();
+					UInt dstyle = deb.meta.x;
+					Float dseed = cast<float>(deb.meta.w >> 1u) * 0.001f;
+					Float t_cur = def(ta);
+					$for (ds, 14u) {
+						Float3 wp = ro + rd * t_cur;
+						Float3 lp = rot_inv_euler_deb(wp - dp, drot);
+						Float dd = deform_dsl::eval_debris_sdf_local(lp, dstyle, dsz, dseed);
+						total_steps += 1u;
+						Float eps = max(0.0020f, t_cur * pixel_cone * 0.85f);
+						$if (dd < eps) {
+							Float t_snap = clamp(t_cur + clamp(dd, -0.015f, 0.008f), ta, tb);
+							debris_hit = true;
+							dyn_hit = false;
+							t_best = t_snap;
+							best_debris_idx = d_idx;
+							best_local_p = rot_inv_euler_deb((ro + rd * t_snap) - dp, drot);
+							$break;
+						};
+						t_cur += max(dd * 0.90f, eps * 0.90f);
+						$if (t_cur > tb) {
+							$break;
 						};
 					};
 				};
@@ -629,8 +785,53 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 
 		Float steps_norm = clamp(cast<float>(total_steps) / 96.0f, 0.0f, 1.0f);
 
-		$if (dyn_hit) {
+		$if (debris_hit) {
+			Var<HFGpuDebris> deb = debris_buf.read(best_debris_idx);
+			Float3 drot = deb.rot_spin.xyz();
+			UInt dstyle = deb.meta.x;
+			Float dsz = max(deb.vel_size.w, 0.025f);
+			Float dseed = cast<float>(deb.meta.w >> 1u) * 0.001f;
+			Float e_d = max(0.0025f, dsz * 0.04f);
+			Float3 k0 = make_float3(1.0f, -1.0f, -1.0f);
+			Float3 k1 = make_float3(-1.0f, -1.0f, 1.0f);
+			Float3 k2 = make_float3(-1.0f, 1.0f, -1.0f);
+			Float3 k3 = make_float3(1.0f, 1.0f, 1.0f);
+			Float d0 = deform_dsl::eval_debris_sdf_local(best_local_p + k0 * e_d, dstyle, dsz, dseed);
+			Float d1 = deform_dsl::eval_debris_sdf_local(best_local_p + k1 * e_d, dstyle, dsz, dseed);
+			Float d2 = deform_dsl::eval_debris_sdf_local(best_local_p + k2 * e_d, dstyle, dsz, dseed);
+			Float d3 = deform_dsl::eval_debris_sdf_local(best_local_p + k3 * e_d, dstyle, dsz, dseed);
+			Float3 g_loc = k0 * d0 + k1 * d1 + k2 * d2 + k3 * d3;
+			Float gl = length(g_loc);
+			Float3 n_loc = ite(gl > 1e-6f, g_loc / gl, make_float3(0.0f, 1.0f, 0.0f));
+			Float3 nor_w = normalize(rot_fwd_euler_deb(n_loc, drot));
+
+			UInt mat_id = deb.meta.y & 0xFFu;
+			UInt pal_idx = deb.meta.z & 0xFFu;
+			Bool is_dense = (mat_id == uint(HF_AMAT_PORCELAIN)) | (mat_id == uint(HF_AMAT_IRON_BRASS)) |
+					(mat_id == uint(HF_AMAT_GLOSS_LACQUER)) | (mat_id == uint(HF_AMAT_PRIMER_WHITE)) |
+					(mat_id == uint(HF_AMAT_EMISSIVE_LAMP)) | (mat_id == uint(HF_AMAT_GLASS_CONDUIT)) |
+					(mat_id == uint(HF_AMAT_TAR_BLACK));
+			UInt porous = ite(is_dense, 0u, 1u);
+			// Debris entity_id sits in reserved high range 0xFE000..0xFE1FF (part_id = 3)
+			UInt packed_entity = (0xFE000u | (best_debris_idx & 0x3FFu)) | (3u << 20u);
+			UInt packed_mat = (mat_id & 0xFFu) | ((porous & 0xFFu) << 8u) | (0u << 16u) | ((pal_idx & 0xFFu) << 20u) | (8u << 28u);
+			Float emissive_acc = ite(mat_id == uint(HF_AMAT_EMISSIVE_LAMP), 0.95f, 0.0f);
+			Float dry_sc = ite(dstyle == uint(HF_DEBRIS_BAKED_CRUST), 0.85f, 0.0f);
+			Float paint_c = ite(dstyle == uint(HF_DEBRIS_LACQUER_SHELL) & pal_idx > 0u, 0.82f, 0.0f);
+
+			out_depth.write(px, make_float4(t_best, 0.0f, 0.0f, 0.0f));
+			out_entity.write(px, make_uint4(packed_entity, 0u, 0u, 0u));
+			out_normal_curv.write(px, make_float4(nor_w, 0.62f));
+			out_local_pos.write(px, make_float4(best_local_p, steps_norm));
+			out_mat_id.write(px, make_uint4(packed_mat, 0u, 0u, 0u));
+			out_gbuf3a.write(px, make_float4(0.0f, 0.50f, 0.0f, dry_sc));
+			out_gbuf3b.write(px, make_float4(paint_c, 1.0f, 0.0f, emissive_acc));
+		}
+		$elif (dyn_hit) {
 			Var<HFGpuDynamicInstance> inst = scene_insts.read(best_inst_idx);
+			UInt eid_h = inst.ids_meta.x & 0xFFFu;
+			Var<HFGpuInstanceDeform> df = deform_buf.read(eid_h);
+			UInt dflags = as<uint>(df.deform1.w);
 			Var<HFGpuBlueprintDesc> bp = scene_bps.read(inst.ids_meta.y);
 			UInt brick_slot = bp.brick_meta.x;
 			UInt op_off = as<uint>(bp.bmin_op_off.w);
@@ -639,7 +840,8 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			Float3 bp_max = bp.bmax_op_cnt.xyz();
 			Float scale_u = inst.fwd_row0.w;
 			Float inv_scale = inst.fwd_row2.w;
-			Float smin_k = inst.fwd_row1.w;
+			Float slump_smin = ite((dflags & kDeformFlagSlumpEnabled) != 0u, df.anim0.y * 0.24f, 0.0f);
+			Float smin_k = inst.fwd_row1.w + slump_smin;
 
 			Float e_loc = max(0.0022f, t_best * pixel_cone * 0.72f * inv_scale);
 			$if (brick_slot != 0xFFFFFFFFu) {
@@ -648,13 +850,8 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			};
 
 			auto eval_dyn_d = [&](Float3 q_loc) {
-				Float2 r = def(make_float2(1e4f, 0.0f));
-				$if (brick_slot != 0xFFFFFFFFu) {
-					r = sample_lbrick_vis(q_loc, bp_min, bp_max, brick_slot, local_brick_sdf, local_brick_mat);
-				}
-				$else {
-					r = eval_ir_vis(q_loc, scene_ops, op_off, op_cnt);
-				};
+				Float dmy_sc = def(1.0f);
+				Float2 r = eval_inst_local_deformed(q_loc, df, brick_slot, bp_min, bp_max, op_off, op_cnt, dmy_sc);
 				Float dw = r.x * scale_u;
 				$if (smin_k > 1e-4f) {
 					Float3 wp_off = make_float3(
@@ -702,7 +899,8 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 					(mat_id == uint(HF_AMAT_GLASS_CONDUIT)) | (mat_id == uint(HF_AMAT_TAR_BLACK));
 			UInt porous = ite(is_dense, 0u, 1u);
 			UInt flags = 8u; // bit 3 = dynamic entity (tells Pass 2 local_pos is object-local!)
-			UInt packed_mat = (mat_id & 0xFFu) | ((porous & 0xFFu) << 8u) | (0u << 16u) | (0u << 20u) | ((flags & 0xFu) << 28u);
+			UInt ent_pal = cast<uint>(floor(df.coat_state.y + 0.5f)) & 0xFFu;
+			UInt packed_mat = (mat_id & 0xFFu) | ((porous & 0xFFu) << 8u) | (0u << 16u) | (ent_pal << 20u) | ((flags & 0xFu) << 28u);
 			Float emissive_acc = ite(mat_id == uint(HF_AMAT_EMISSIVE_LAMP), 0.92f, 0.0f);
 
 			out_depth.write(px, make_float4(t_best, 0.0f, 0.0f, 0.0f));
@@ -710,8 +908,8 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			out_normal_curv.write(px, make_float4(nor_w, curv));
 			out_local_pos.write(px, make_float4(best_local_p, steps_norm));
 			out_mat_id.write(px, make_uint4(packed_mat, 0u, 0u, 0u));
-			out_gbuf3a.write(px, make_float4(0.0f, 0.50f, 0.0f, 0.0f));
-			out_gbuf3b.write(px, make_float4(0.0f, 1.0f, 0.0f, emissive_acc));
+			out_gbuf3a.write(px, clamp(df.env_state, 0.0f, 1.0f));
+			out_gbuf3b.write(px, make_float4(clamp(df.coat_state.x, 0.0f, 1.0f), clamp(df.deform1.z, 0.0f, 1.0f), clamp(df.coat_state.z, 0.0f, 1.0f), emissive_acc));
 		}
 		$elif (hit) {
 			Float3 pos = ro + rd * t_hit;
@@ -976,10 +1174,14 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 
 	double la_ms = 0.0;
 	double pp_ms = 0.0;
+	double df_ms = 0.0;
 	if (!impl->lighting_atmo.initialize(p_device, &la_ms)) {
 		return false;
 	}
 	if (!impl->post_process.initialize(p_device, &pp_ms)) {
+		return false;
+	}
+	if (!impl->deformation_system.initialize(p_device, &df_ms)) {
 		return false;
 	}
 
@@ -1037,7 +1239,33 @@ void HFGBufferPipeline::dispatch_frame(
 		return;
 	}
 
-	HFSpike2Uniforms u = build_render_uniforms(p_params, p_width, p_height);
+	// ---- Spike 5: Semantic Event Bus + Dual-Track Bone-Free Rig & Hat-Brim Auto-Shelters (<= 1 frame latency!) ----
+	float dt = 1.0f / 60.0f;
+	if (impl->has_last_frame_time) {
+		float raw_dt = p_params.time_sec - impl->last_frame_time_sec;
+		dt = (raw_dt >= -1e-4f) ? std::clamp(raw_dt, 0.0f, 0.05f) : 0.0f;
+	}
+	impl->last_frame_time_sec = p_params.time_sec;
+	impl->has_last_frame_time = true;
+
+	impl->semantic_bus.step_frame(
+			dt, p_params.time_sec, p_frame_index,
+			p_scene, impl->deformation_system, p_field, impl->lighting_atmo,
+			impl->scratch_bus_vols);
+	impl->deformation_system.step_cpu(dt, p_params.time_sec, p_scene, impl->scratch_auto_vols);
+	for (const HFLocalEnvVolumePod &bv : impl->scratch_bus_vols) {
+		impl->scratch_auto_vols.push_back(bv);
+	}
+	impl->lighting_atmo.set_auto_env_volumes(impl->scratch_auto_vols);
+
+	HFSpike2Params cam_params = p_params;
+	HFDeformationStatsPod dstats = impl->deformation_system.get_stats();
+	if (std::fabs(dstats.camera_shake_x) > 1e-4f || std::fabs(dstats.camera_shake_y) > 1e-4f) {
+		cam_params.camera_target_x += dstats.camera_shake_x * 0.065f;
+		cam_params.camera_target_y += dstats.camera_shake_y * 0.055f;
+	}
+
+	HFSpike2Uniforms u = build_render_uniforms(cam_params, p_width, p_height);
 
 	const uint64_t h_cnt = p_field.get_counters_handle();
 	const size_t sz_cnt = p_field.get_counters_size_bytes();
@@ -1063,23 +1291,30 @@ void HFGBufferPipeline::dispatch_frame(
 
 	float night_exp = 1.0f;
 	HFPostParamsPod preset_post;
-	impl->lighting_atmo.get_resolved_atmosphere(p_params.time_sec, p_params.scene_variant, &night_exp, &preset_post);
+	impl->lighting_atmo.get_resolved_atmosphere(cam_params.time_sec, cam_params.scene_variant, &night_exp, &preset_post);
 
 	CommandList cmd_list;
 
 	// ---- PASS 0: DIRTY BRICK INCREMENTAL UPDATE ----
 	emit_begin(cmd_list, h_cnt, sz_cnt, h_sdf);
-	p_field.record_pass0_dirty_update(cmd_list, p_params, p_width, p_height, p_frame_index);
+	p_field.record_pass0_dirty_update(cmd_list, cam_params, p_width, p_height, p_frame_index);
 	emit_mark(cmd_list, 1u, h_cnt, sz_cnt, h_sdf); // MARK_AFTER_DIRTY
 
-	// ---- PASS 0.5: 16x16 TILE INSTANCE CULLING & 16x16 TILE LOCAL LIGHT CULLING ----
-	p_scene.sync_and_record_tile_cull(cmd_list, p_params, p_width, p_height);
+	// ---- PASS 0.5: TILE INSTANCE/LIGHT CULL + PASS 0B ENV PHYSICAL INTEGRATOR & 512 DEBRIS PHYSICS ----
+	p_scene.sync_and_record_tile_cull(cmd_list, cam_params, p_width, p_height);
 	HFSceneGpuView sv = p_scene.get_gpu_view();
 	u.mark_offsets_cnt = make_uint4(sv.tile_x, sv.tile_y, sv.instance_count, 0u);
-	impl->lighting_atmo.sync_and_record_light_cull(cmd_list, u, p_width, p_height, p_params.time_sec, p_params.scene_variant);
+	impl->lighting_atmo.sync_and_record_light_cull(cmd_list, u, p_width, p_height, cam_params.time_sec, cam_params.scene_variant);
+	if (Buffer<HFGpuEnvVolume> *ev_buf = impl->lighting_atmo.get_env_vols_buffer()) {
+		impl->deformation_system.sync_and_record_pass0b(
+				cmd_list, gv, sv, *ev_buf,
+				impl->lighting_atmo.get_cached_env_uniforms(),
+				u, dt, p_width, p_height);
+	}
+	HFDeformGpuView dv = impl->deformation_system.get_gpu_view();
 	emit_mark(cmd_list, 2u, h_cnt, sz_cnt, h_gbuf0); // MARK_AFTER_PRIMARY_PREP
 
-	// ---- PASS 1: SPARSE VOXEL + TILED DYNAMIC SDF VISIBILITY (-> UNIFIED 7-TARGET G-BUFFER) ----
+	// ---- PASS 1: SPARSE VOXEL + TILED DYNAMIC SDF (DEFORM/SHELL/SPLIT/GROW) + 512 DEBRIS VISIBILITY ----
 	cmd_list << (*impl->sh_visibility)(
 			*gv.sdf_atlas,
 			*gv.attr_a_atlas,
@@ -1095,6 +1330,10 @@ void HFGBufferPipeline::dispatch_frame(
 			*sv.tile_lists_buf,
 			*sv.local_brick_sdf,
 			*sv.local_brick_mat,
+			*dv.deform_buf,
+			*dv.debris_buf,
+			*dv.tile_debris_counts_buf,
+			*dv.tile_debris_lists_buf,
 			impl->gbuf0_depth,
 			impl->gbuf0_entity,
 			impl->gbuf1_normal_curv,
@@ -1111,7 +1350,7 @@ void HFGBufferPipeline::dispatch_frame(
 	impl->lighting_atmo.record_pass2a_half_shadow_ao(
 			cmd_list, gv, sv, impl->gbuf0_depth, impl->gbuf1_normal_curv, impl->gbuf2_mat_id, u, p_width, p_height);
 	impl->lighting_atmo.record_pass2b_deferred_pbr(
-			cmd_list, gv, sv,
+			cmd_list, gv, sv, dv,
 			impl->gbuf0_depth, impl->gbuf0_entity, impl->gbuf1_normal_curv,
 			impl->gbuf2_local_pos, impl->gbuf2_mat_id, impl->gbuf3a_env_moist, impl->gbuf3b_coat_shelter,
 			impl->lit_hdr, u, p_width, p_height);
@@ -1194,6 +1433,76 @@ void HFGBufferPipeline::set_lookdev_overrides(const HFLookDevOverridePod &p_ld) 
 	}
 }
 
+void HFGBufferPipeline::set_entity_pose_params(uint32_t p_entity_id, const HFEntityPoseParamsPod &p_params) {
+	if (impl) {
+		impl->deformation_system.set_entity_pose_params(p_entity_id, p_params);
+	}
+}
+
+void HFGBufferPipeline::emit_semantic_event(const HFSemanticEventPod &p_event) {
+	if (impl) {
+		impl->semantic_bus.emit_event(p_event);
+	}
+}
+
+void HFGBufferPipeline::set_semantic_presets(const HFSemanticPresetConfigPod &p_cfg) {
+	if (impl) {
+		impl->semantic_bus.set_presets(p_cfg);
+	}
+}
+
+uint32_t HFGBufferPipeline::spawn_debris_burst(const HFDebrisSpawnRequestPod &p_req) {
+	return impl ? impl->deformation_system.spawn_debris_burst(p_req) : 0u;
+}
+
+void HFGBufferPipeline::clear_debris() {
+	if (impl) {
+		impl->deformation_system.clear_debris();
+	}
+}
+
+void HFGBufferPipeline::clear_deformation_and_semantics() {
+	if (impl) {
+		impl->semantic_bus.clear_all();
+		impl->deformation_system.clear_all();
+		impl->has_last_frame_time = false;
+	}
+}
+
+HFEntityPhysicalStatePod HFGBufferPipeline::readback_entity_physical_state(Stream &p_stream, uint32_t p_entity_id) {
+	if (!impl) {
+		return {};
+	}
+	return impl->deformation_system.readback_entity_physical_state(p_stream, p_entity_id);
+}
+
+void HFGBufferPipeline::refresh_deform_counters(Stream &p_stream) {
+	if (impl) {
+		impl->deformation_system.refresh_gpu_counters(p_stream);
+	}
+}
+
+HFDeformationStatsPod HFGBufferPipeline::get_deformation_stats() const noexcept {
+	return impl ? impl->deformation_system.get_stats() : HFDeformationStatsPod{};
+}
+
+HFSemanticBusStatsPod HFGBufferPipeline::get_semantic_bus_stats() const noexcept {
+	return impl ? impl->semantic_bus.get_stats() : HFSemanticBusStatsPod{};
+}
+
+std::vector<HFRoiDiffResultPod> HFGBufferPipeline::measure_roi_frame_diff(
+		Device &p_device,
+		Stream &p_stream,
+		Image<float> &p_output,
+		const std::vector<HFRoiDiffBoxPod> &p_boxes,
+		const std::vector<uint32_t> &p_entity_filters,
+		bool p_reset_reference) {
+	if (!impl || !impl->ready || !impl->gbuf0_entity) {
+		return {};
+	}
+	return impl->post_process.measure_roi_frame_diff(p_device, p_stream, p_output, impl->gbuf0_entity, p_boxes, p_entity_filters, p_reset_reference);
+}
+
 HFHistogramReportPod HFGBufferPipeline::analyze_image_histogram(
 		Stream &p_stream,
 		Image<float> &p_output,
@@ -1219,9 +1528,10 @@ HFSurfaceSamplePod HFGBufferPipeline::sample_surface_state(
 		return {};
 	}
 	HFSceneGpuView sv = p_scene.get_gpu_view();
+	HFDeformGpuView dv = impl->deformation_system.get_gpu_view();
 	HFSpike2Uniforms u = build_render_uniforms(p_params, impl->screen_w, impl->screen_h);
 	return impl->lighting_atmo.sample_surface_uv(
-			p_stream, sv,
+			p_stream, sv, dv,
 			impl->gbuf0_depth, impl->gbuf0_entity, impl->gbuf1_normal_curv,
 			impl->gbuf2_local_pos, impl->gbuf2_mat_id, impl->gbuf3a_env_moist, impl->gbuf3b_coat_shelter,
 			p_output, p_u, p_v, u);
@@ -1383,6 +1693,8 @@ void HFGBufferPipeline::release() noexcept {
 	}
 	impl->lighting_atmo.release();
 	impl->post_process.release();
+	impl->deformation_system.release();
+	impl->semantic_bus.clear_all();
 
 	impl->sh_visibility.reset();
 	impl->sh_pick_pixel.reset();
@@ -1429,6 +1741,17 @@ void HFGBufferPipeline::set_atmosphere_params(const hf::HFAtmosphereParamsPod &)
 void HFGBufferPipeline::set_post_params(const hf::HFPostParamsPod &, bool) {}
 void HFGBufferPipeline::clear_post_override() {}
 void HFGBufferPipeline::set_lookdev_overrides(const hf::HFLookDevOverridePod &) {}
+void HFGBufferPipeline::set_entity_pose_params(uint32_t, const hf::HFEntityPoseParamsPod &) {}
+void HFGBufferPipeline::emit_semantic_event(const hf::HFSemanticEventPod &) {}
+void HFGBufferPipeline::set_semantic_presets(const hf::HFSemanticPresetConfigPod &) {}
+uint32_t HFGBufferPipeline::spawn_debris_burst(const hf::HFDebrisSpawnRequestPod &) { return 0u; }
+void HFGBufferPipeline::clear_debris() {}
+void HFGBufferPipeline::clear_deformation_and_semantics() {}
+hf::HFEntityPhysicalStatePod HFGBufferPipeline::readback_entity_physical_state(luisa::compute::Stream &, uint32_t) { return {}; }
+void HFGBufferPipeline::refresh_deform_counters(luisa::compute::Stream &) {}
+hf::HFDeformationStatsPod HFGBufferPipeline::get_deformation_stats() const noexcept { return {}; }
+hf::HFSemanticBusStatsPod HFGBufferPipeline::get_semantic_bus_stats() const noexcept { return {}; }
+std::vector<hf::HFRoiDiffResultPod> HFGBufferPipeline::measure_roi_frame_diff(luisa::compute::Device &, luisa::compute::Stream &, luisa::compute::Image<float> &, const std::vector<hf::HFRoiDiffBoxPod> &, const std::vector<uint32_t> &, bool) { return {}; }
 hf::HFPickResult HFGBufferPipeline::pick_screen_uv(luisa::compute::Stream &, float, float, const hf::HFSpike2Params &) { return {}; }
 hf::HFSeamContinuityReport HFGBufferPipeline::probe_seam_continuity(luisa::compute::Stream &, const hf::HFSpike2Params &) { return {}; }
 hf::HFSilhouetteAnalysisResult HFGBufferPipeline::analyze_silhouette_metrics(luisa::compute::Stream &, uint32_t, uint32_t) { return {}; }

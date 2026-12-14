@@ -1,10 +1,13 @@
 #pragma once
 
+#include "hf_deformation_system.h"
+#include "hf_deformation_types.h"
 #include "hf_lighting_atmosphere.h"
 #include "hf_lookdev_types.h"
 #include "hf_post_process.h"
 #include "hf_scene_manager.h"
 #include "hf_sdf_ir.h"
+#include "hf_semantic_bus.h"
 #include "hf_sparse_voxel_field.h"
 #include "hf_voxel_types.h"
 
@@ -71,6 +74,26 @@ public:
 	void set_post_params(const hf::HFPostParamsPod &p_params, bool p_override_preset = true);
 	void clear_post_override();
 	void set_lookdev_overrides(const hf::HFLookDevOverridePod &p_ld);
+
+	// ---- Spike 5 Deformation, Dual-Track Animation, Debris Pool & Semantic Bus API ----
+	void set_entity_pose_params(uint32_t p_entity_id, const hf::HFEntityPoseParamsPod &p_params);
+	void emit_semantic_event(const hf::HFSemanticEventPod &p_event);
+	void set_semantic_presets(const hf::HFSemanticPresetConfigPod &p_cfg);
+	uint32_t spawn_debris_burst(const hf::HFDebrisSpawnRequestPod &p_req);
+	void clear_debris();
+	void clear_deformation_and_semantics();
+	hf::HFEntityPhysicalStatePod readback_entity_physical_state(luisa::compute::Stream &p_stream, uint32_t p_entity_id);
+	void refresh_deform_counters(luisa::compute::Stream &p_stream);
+	hf::HFDeformationStatsPod get_deformation_stats() const noexcept;
+	hf::HFSemanticBusStatsPod get_semantic_bus_stats() const noexcept;
+
+	std::vector<hf::HFRoiDiffResultPod> measure_roi_frame_diff(
+			luisa::compute::Device &p_device,
+			luisa::compute::Stream &p_stream,
+			luisa::compute::Image<float> &p_output,
+			const std::vector<hf::HFRoiDiffBoxPod> &p_boxes,
+			const std::vector<uint32_t> &p_entity_filters,
+			bool p_reset_reference);
 
 	// ---- Diagnostics (Spike 2 Pick/Seam, Spike 3 Silhouette, Spike 4 Histogram/Surface Probe) ----
 	hf::HFPickResult pick_screen_uv(

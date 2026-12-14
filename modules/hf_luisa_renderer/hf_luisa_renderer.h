@@ -87,6 +87,9 @@ class HFLuisaRenderer : public Object {
 	Dictionary silhouette_result_cache;
 	Dictionary histogram_result_cache;
 	Dictionary surface_sample_cache;
+	Dictionary entity_phys_state_cache;
+	Dictionary deform_stats_cache;
+	Array roi_diff_result_cache;
 	hf::HFWorldStampPod pending_stamp_pod;
 
 	bool initialized = false;
@@ -124,6 +127,9 @@ private:
 	void _rt_analyze_silhouette_metrics(int p_body_entity_id, int p_hat_entity_id);
 	void _rt_analyze_image_histogram(const Rect2 &p_roi_uv, int p_target_entity_id);
 	void _rt_sample_surface_state(float p_u, float p_v);
+	void _rt_get_entity_physical_state(int p_entity_id);
+	void _rt_refresh_deform_stats();
+	void _rt_measure_roi_frame_diff(const Array &p_roi_rects, const Array &p_entity_filters, bool p_reset_reference);
 
 public:
 	static HFLuisaRenderer *get_singleton() { return singleton; }
@@ -193,6 +199,18 @@ public:
 	bool capture_screenshot_png(const String &p_path);
 	Dictionary analyze_image_histogram(const Rect2 &p_roi_uv = Rect2(0.0f, 0.0f, 1.0f, 1.0f), int p_target_entity_id = 0);
 	Dictionary sample_surface_state(const Vector2 &p_screen_uv);
+
+	// Spike 5 Deformation Stack, Dual-Track Clock, Debris Pool & Data-Driven Semantic Event Bus API
+	void set_entity_pose_params(int p_entity_id, const Dictionary &p_pose_dict);
+	void emit_semantic_event(const String &p_event_name, const Dictionary &p_payload = Dictionary());
+	void load_semantic_presets(const Dictionary &p_presets_dict);
+	int spawn_debris_burst(const Dictionary &p_req_dict);
+	void clear_debris();
+	void clear_semantics_and_deform();
+	Dictionary get_entity_physical_state(int p_entity_id);
+	Dictionary get_deformation_stats();
+	Dictionary get_semantic_bus_stats() const;
+	Array measure_roi_frame_diff(const Array &p_roi_rects, const Array &p_entity_filters = Array(), bool p_reset_reference = false);
 
 	// GPU Timestamp Profiler & Benchmark API
 	void reset_profiler();

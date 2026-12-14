@@ -1,10 +1,12 @@
 #pragma once
 
+#include "hf_deformation_types.h"
 #include "hf_lookdev_types.h"
 #include "hf_voxel_types.h"
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace luisa::compute {
 class CommandList;
@@ -73,6 +75,16 @@ public:
 			float p_u1,
 			float p_v1,
 			uint32_t p_target_entity_id = 0u);
+
+	// Spike 5 Automated 60fps Frame-to-Frame ROI Diff Analyzer (12fps Clay vs 120fps Gear/Rain Verification)
+	std::vector<hf::HFRoiDiffResultPod> measure_roi_frame_diff(
+			luisa::compute::Device &p_device,
+			luisa::compute::Stream &p_stream,
+			luisa::compute::Image<float> &p_output,
+			luisa::compute::Image<uint32_t> &p_gbuf0_entity,
+			const std::vector<hf::HFRoiDiffBoxPod> &p_boxes,
+			const std::vector<uint32_t> &p_entity_filters,
+			bool p_reset_reference);
 
 	uint32_t get_vram_mb() const noexcept;
 	double get_compile_ms() const noexcept;

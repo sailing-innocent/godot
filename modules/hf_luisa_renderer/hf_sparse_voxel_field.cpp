@@ -598,6 +598,62 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 			r_attr_b = make_float4(0.50f, 0.04f, 0.0f, 0.0f);
 			out_d = d;
 		}
+		$elif (scene_variant == 5u) {
+			// TS-05 Semantic Deformation & Water/Fire Skill Sandbox Theater (all 9 booths inside C0 +-12m @ 3.125cm!):
+			//   - Central Booth 9 (0, 0): Left shallow water basin (-2.5, 0) + Right kiln hearth pad (+2.5, 0)
+			//   - Booth 3 (7.2, 4.8): Wet bubbling mud sludge pit (ready for SEM-03 heat bake & crust shatter!)
+			//   - Outer ring R=8.5m: Clean plaza pads for Booths 1..8 + distant 75m Steam Factory & Babel silhouette
+			Float2 wb9 = abs(p.xz() - make_float2(-2.5f, 0.0f)) - make_float2(1.45f, 1.55f);
+			Float d_wb9 = max(wb9.x, wb9.y);
+			Float water_pit = 1.0f - smoothstep(-0.22f, 0.18f, d_wb9);
+
+			Float d_sludge_r = length(p.xz() - make_float2(7.2f, 4.8f));
+			Float sludge_pit = 1.0f - smoothstep(1.35f, 2.35f, d_sludge_r);
+			Float sludge_ripple = (0.045f * sin(p.x * 3.2f + p.z * 2.7f) + 0.03f * cos(p.x * 5.4f - p.z * 4.8f)) * sludge_pit;
+
+			Float floor_y = -0.38f * water_pit - 0.14f * sludge_pit + sludge_ripple;
+			Float d = def((p.y - floor_y) * 0.94f);
+			Float mat_id = def(float(HF_WMAT_WASTELAND_EARTH));
+
+			// Central Booth 9 shallow water basin brick curb
+			Float d_c9_out = sd_round_box(p - make_float3(-2.5f, 0.08f, 0.0f), make_float3(1.68f, 0.18f, 1.78f), 0.05f);
+			Float d_c9_in = sd_round_box(p - make_float3(-2.5f, 0.14f, 0.0f), make_float3(1.36f, 0.30f, 1.46f), 0.04f);
+			Float d_c9 = max(d_c9_out, -d_c9_in);
+			Float d_b1 = d;
+			d = smin(d, d_c9, 0.06f);
+			$if (d_c9 < d_b1 + 0.04f) {
+				mat_id = float(HF_WMAT_KILN_BRICK);
+			};
+
+			// Subtle kiln brick plaza curb ring around outer perimeter (R=11.4m)
+			Float ring_d = abs(length(p.xz()) - 11.4f) - 0.24f;
+			Float d_ring = max(ring_d, abs(p.y - 0.08f) - 0.14f);
+			Float d_b2 = d;
+			d = smin(d, d_ring, 0.06f);
+			$if (d_ring < d_b2 + 0.03f) {
+				mat_id = float(HF_WMAT_KILN_BRICK);
+			};
+
+			// Far 75m Steam Factory silhouette + Babel spire so 24h ToD & Starsea vistas look cinematic
+			Float d_wl = sd_round_box(p - make_float3(-44.0f, 8.5f, -74.0f), make_float3(26.0f, 10.0f, 4.5f), 0.7f);
+			Float d_wr = sd_round_box(p - make_float3(44.0f, 8.5f, -74.0f), make_float3(26.0f, 10.0f, 4.5f), 0.7f);
+			Float d_sl = sd_capped_cone(p - make_float3(-28.0f, 19.0f, -76.0f), 18.0f, 3.8f, 1.9f) - 0.35f;
+			Float d_sr = sd_capped_cone(p - make_float3(28.0f, 19.0f, -76.0f), 18.0f, 3.8f, 1.9f) - 0.35f;
+			Float d_b0 = sd_capped_cone(p - make_float3(0.0f, 12.0f, -80.0f), 13.0f, 9.2f, 4.6f) - 0.5f;
+			Float d_b_sp = sd_capped_cone(p - make_float3(0.0f, 26.5f, -80.0f), 10.5f, 5.0f, 1.5f) - 0.45f;
+			Float d_far = min(min(min(d_wl, d_wr), min(d_sl, d_sr)), smin(d_b0, d_b_sp, 1.4f));
+			Float d_b3 = d;
+			d = min(d, d_far);
+			$if (d_far < d_b3 + 0.45f) {
+				mat_id = float(HF_WMAT_FACTORY_STONE);
+			};
+
+			// Booth 3 mud sludge pit starts glossy wet (0.88), rest of plaza clean & dry (0.04)
+			Float wet0 = clamp(0.04f + sludge_pit * 0.84f + water_pit * 0.90f, 0.0f, 0.96f);
+			r_attr_a = make_float4(mat_id * (1.0f / 255.0f), wet0, 0.0f, 0.0f);
+			r_attr_b = make_float4(0.50f, 0.04f, 0.0f, 0.0f);
+			out_d = d;
+		}
 		$else {
 			// TS-02 Default: 160m x 160m 3-Scale Wasteland + Mud Pit + Broken Porcelain Slope + Drainage Trough + Far Factory
 			Float r_xz = length(p.xz());

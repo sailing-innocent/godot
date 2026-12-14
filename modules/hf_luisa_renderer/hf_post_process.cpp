@@ -49,6 +49,13 @@ struct HFPostProcess::Impl {
 	std::array<uint32_t, kBloomLevels> mip_h = {};
 
 	Buffer<uint> hist_buf; // [0..255]=luma bins, [256]=px_cnt, [257]=white_cnt, [258]=black_cnt, [259..262]=sum_rgba_q, [263]=max_luma_q, [264]=fg_cnt, [265]=fg_sum, [266]=bg_cnt, [267]=bg_sum
+	// Lazy-allocated previous-frame RGB snapshot & stats buffer for Spike 5 60fps ROI frame-diff verification (0 VRAM during normal play!)
+	Image<float> prev_output_snap;
+	uint32_t prev_snap_w = 0u;
+	uint32_t prev_snap_h = 0u;
+	Buffer<uint> roi_diff_stats; // kMaxRoiDiffBoxes * 4 uints: [0]=total_px, [1]=changed_px, [2]=sum_diff_q, [3]=max_diff_q
+	Buffer<uint4> roi_box_buf;   // kMaxRoiDiffBoxes uint4(x0, y0, x1, y1)
+	Buffer<uint> roi_ent_buf;    // kMaxRoiDiffBoxes optional entity_id filter (0 = all pixels in box)
 
 	uint32_t screen_w = 0u;
 	uint32_t screen_h = 0u;
@@ -71,6 +78,11 @@ struct HFPostProcess::Impl {
 			Image<float>, Image<uint>, Buffer<uint>,
 			uint, uint, uint, uint, uint>>
 			sh_analyze_histogram;
+	std::optional<Shader2D<
+			Image<float>, Image<float>, Image<uint>,
+			Buffer<uint4>, Buffer<uint>, Buffer<uint>,
+			uint, uint>>
+			sh_roi_diff_and_copy;
 
 	uint32_t vram_mb() const noexcept {
 		uint64_t bytes = 0ull;
@@ -97,6 +109,9 @@ bool HFPostProcess::initialize(Device &p_device, double *r_compile_ms) {
 	auto t0 = Clock::now();
 
 	impl->hist_buf = p_device.create_buffer<uint>(288u);
+	impl->roi_diff_stats = p_device.create_buffer<uint>(kMaxRoiDiffBoxes * 4u);
+	impl->roi_box_buf = p_device.create_buffer<uint4>(kMaxRoiDiffBoxes);
+	impl->roi_ent_buf = p_device.create_buffer<uint>(kMaxRoiDiffBoxes);
 
 	Callable luma_rgb = [](Float3 c) noexcept {
 		return dot(c, make_float3(0.2126f, 0.7152f, 0.0722f));
@@ -468,11 +483,50 @@ bool HFPostProcess::initialize(Device &p_device, double *r_compile_ms) {
 		};
 	};
 
+	// 7. Spike 5 Frame-to-Frame ROI Pixel Difference & Snapshot Update Kernel
+	Kernel2D k_roi_diff_and_copy = [&](ImageFloat cur_rgb,
+										   ImageFloat prev_rgb,
+										   ImageUInt cur_entity,
+										   BufferVar<uint4> boxes,
+										   BufferUInt ent_filters,
+										   BufferUInt stats,
+										   UInt box_count,
+										   UInt reset_only) noexcept {
+		set_block_size(16u, 16u, 1u);
+		UInt2 px = dispatch_id().xy();
+		Float3 c_now = clamp(cur_rgb.read(px).xyz(), 0.0f, 1.0f);
+		$if (reset_only == 0u) {
+			Float3 c_prev = clamp(prev_rgb.read(px).xyz(), 0.0f, 1.0f);
+			Float3 ad = abs(c_now - c_prev);
+			Float max_ch = max(ad.x, max(ad.y, ad.z));
+			UInt eid = cur_entity.read(px).x & 0xFFFFFu;
+			$for (bi, box_count) {
+				UInt4 bx = boxes.read(bi);
+				$if (px.x >= bx.x & px.y >= bx.y & px.x < bx.z & px.y < bx.w) {
+					UInt ef = ent_filters.read(bi);
+					$if (ef == 0u | eid == ef) {
+						UInt base = bi * 4u;
+						stats.atomic(base + 0u).fetch_add(1u);
+						// Count pixel as visibly changed if any channel differs by >= 3/255 (~0.0117)
+						$if (max_ch >= 0.0117f) {
+							stats.atomic(base + 1u).fetch_add(1u);
+						};
+						UInt qd = cast<uint>(max_ch * 1000.0f + 0.5f);
+						stats.atomic(base + 2u).fetch_add(qd);
+						stats.atomic(base + 3u).fetch_max(qd);
+					};
+				};
+			};
+		};
+		prev_rgb.write(px, make_float4(c_now, 1.0f));
+	};
+
 	impl->sh_bloom_prefilter.emplace(p_device.compile(k_bloom_prefilter));
 	impl->sh_bloom_downsample.emplace(p_device.compile(k_bloom_downsample));
 	impl->sh_bloom_upsample.emplace(p_device.compile(k_bloom_upsample));
 	impl->sh_post_composite.emplace(p_device.compile(k_post_composite));
 	impl->sh_analyze_histogram.emplace(p_device.compile(k_analyze_histogram));
+	impl->sh_roi_diff_and_copy.emplace(p_device.compile(k_roi_diff_and_copy));
 
 	auto t1 = Clock::now();
 	impl->compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -668,6 +722,74 @@ HFHistogramReportPod HFPostProcess::analyze_histogram(
 	return rep;
 }
 
+std::vector<HFRoiDiffResultPod> HFPostProcess::measure_roi_frame_diff(
+		Device &p_device,
+		Stream &p_stream,
+		Image<float> &p_output,
+		Image<uint32_t> &p_gbuf0_entity,
+		const std::vector<HFRoiDiffBoxPod> &p_boxes,
+		const std::vector<uint32_t> &p_entity_filters,
+		bool p_reset_reference) {
+	std::vector<HFRoiDiffResultPod> out;
+	if (!impl || !impl->ready || impl->screen_w == 0u || impl->screen_h == 0u) {
+		return out;
+	}
+	uint32_t n = static_cast<uint32_t>(std::min<size_t>(p_boxes.size(), kMaxRoiDiffBoxes));
+	out.resize(n);
+
+	bool need_alloc = (!impl->prev_output_snap || impl->prev_snap_w != impl->screen_w || impl->prev_snap_h != impl->screen_h);
+	if (need_alloc) {
+		impl->prev_output_snap = p_device.create_image<float>(PixelStorage::BYTE4, impl->screen_w, impl->screen_h);
+		impl->prev_snap_w = impl->screen_w;
+		impl->prev_snap_h = impl->screen_h;
+		p_reset_reference = true;
+	}
+
+	std::array<uint4, kMaxRoiDiffBoxes> host_boxes = {};
+	std::array<uint32_t, kMaxRoiDiffBoxes> host_ents = {};
+	for (uint32_t i = 0u; i < n; ++i) {
+		uint32_t x0 = static_cast<uint32_t>(std::clamp(int(std::floor(p_boxes[i].u0 * float(impl->screen_w))), 0, int(impl->screen_w) - 1));
+		uint32_t y0 = static_cast<uint32_t>(std::clamp(int(std::floor(p_boxes[i].v0 * float(impl->screen_h))), 0, int(impl->screen_h) - 1));
+		uint32_t x1 = static_cast<uint32_t>(std::clamp(int(std::ceil(p_boxes[i].u1 * float(impl->screen_w))), int(x0) + 1, int(impl->screen_w)));
+		uint32_t y1 = static_cast<uint32_t>(std::clamp(int(std::ceil(p_boxes[i].v1 * float(impl->screen_h))), int(y0) + 1, int(impl->screen_h)));
+		host_boxes[i] = make_uint4(x0, y0, x1, y1);
+		host_ents[i] = (i < p_entity_filters.size()) ? p_entity_filters[i] : 0u;
+	}
+
+	std::array<uint32_t, kMaxRoiDiffBoxes * 4u> zeros = {};
+	std::array<uint32_t, kMaxRoiDiffBoxes * 4u> raw = {};
+	p_stream
+			<< impl->roi_diff_stats.copy_from(zeros.data())
+			<< impl->roi_box_buf.copy_from(host_boxes.data())
+			<< impl->roi_ent_buf.copy_from(host_ents.data())
+			<< (*impl->sh_roi_diff_and_copy)(
+					   p_output,
+					   impl->prev_output_snap,
+					   p_gbuf0_entity,
+					   impl->roi_box_buf,
+					   impl->roi_ent_buf,
+					   impl->roi_diff_stats,
+					   n,
+					   p_reset_reference ? 1u : 0u)
+					   .dispatch(impl->screen_w, impl->screen_h)
+			<< impl->roi_diff_stats.copy_to(raw.data())
+			<< synchronize();
+
+	if (!p_reset_reference) {
+		for (uint32_t i = 0u; i < n; ++i) {
+			uint32_t base = i * 4u;
+			out[i].total_pixels = raw[base + 0u];
+			out[i].changed_pixels = raw[base + 1u];
+			if (out[i].total_pixels > 0u) {
+				out[i].changed_ratio = float(out[i].changed_pixels) / float(out[i].total_pixels);
+				out[i].mean_abs_diff = (float(raw[base + 2u]) / float(out[i].total_pixels)) * 0.001f;
+			}
+			out[i].max_abs_diff = float(raw[base + 3u]) * 0.001f;
+		}
+	}
+	return out;
+}
+
 uint32_t HFPostProcess::get_vram_mb() const noexcept {
 	return impl ? impl->vram_mb() : 0u;
 }
@@ -689,6 +811,7 @@ void HFPostProcess::release() noexcept {
 	impl->sh_bloom_upsample.reset();
 	impl->sh_post_composite.reset();
 	impl->sh_analyze_histogram.reset();
+	impl->sh_roi_diff_and_copy.reset();
 	for (uint32_t i = 0u; i < Impl::kBloomLevels; ++i) {
 		impl->bloom_down[i] = {};
 		if (i + 1u < Impl::kBloomLevels) {
@@ -696,6 +819,12 @@ void HFPostProcess::release() noexcept {
 		}
 	}
 	impl->hist_buf = {};
+	impl->prev_output_snap = {};
+	impl->roi_diff_stats = {};
+	impl->roi_box_buf = {};
+	impl->roi_ent_buf = {};
+	impl->prev_snap_w = 0u;
+	impl->prev_snap_h = 0u;
 	impl->screen_w = 0u;
 	impl->screen_h = 0u;
 	impl->ready = false;
@@ -715,6 +844,7 @@ void HFPostProcess::clear_post_override() {}
 hf::HFPostParamsPod HFPostProcess::get_post_params() const { return {}; }
 void HFPostProcess::record_pass3_post_and_present(luisa::compute::CommandList &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, const HFSpike2Uniforms &, const hf::HFPostParamsPod &, float, uint32_t, uint32_t) {}
 hf::HFHistogramReportPod HFPostProcess::analyze_histogram(luisa::compute::Stream &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, float, float, float, float, uint32_t) { return {}; }
+std::vector<hf::HFRoiDiffResultPod> HFPostProcess::measure_roi_frame_diff(luisa::compute::Device &, luisa::compute::Stream &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, const std::vector<hf::HFRoiDiffBoxPod> &, const std::vector<uint32_t> &, bool) { return {}; }
 uint32_t HFPostProcess::get_vram_mb() const noexcept { return 0u; }
 double HFPostProcess::get_compile_ms() const noexcept { return 0.0; }
 
