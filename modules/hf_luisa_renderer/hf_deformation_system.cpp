@@ -906,8 +906,19 @@ void HFDeformationSystem::set_entity_pose_params(uint32_t p_entity_id, const HFE
 	if (p_params.has_porosity) e.porosity = std::clamp(p_params.porosity, 0.0f, 1.0f);
 	if (p_params.has_base_smin_k) e.base_smin_k = std::max(p_params.base_smin_k, 0.0f);
 
-	// Immediately latch on explicit pose command so response latency is strictly <= 1 frame!
-	e.force_latch = true;
+	// Immediately latch on discrete pose/action commands so response latency is strictly <= 1 frame,
+	// without breaking the authentic 12fps stepped clay cadence on continuous move_vel updates!
+	const bool discrete_change =
+			p_params.has_squash_y || p_params.has_squash_impulse ||
+			p_params.has_arm_pose || p_params.has_hat_spring_impulse || p_params.has_hat_tilt ||
+			p_params.has_slump_amount || p_params.has_shell_voronoi || p_params.has_shell_mask ||
+			p_params.has_hollow_shell || p_params.has_split_offset ||
+			p_params.has_kintsugi_glow || p_params.has_kintsugi_wave_y ||
+			p_params.has_growth_t || p_params.has_env_override || p_params.has_paint_override ||
+			p_params.has_hidden || p_params.has_hitstop;
+	if (discrete_change) {
+		e.force_latch = true;
+	}
 }
 
 void HFDeformationSystem::remove_entity(uint32_t p_entity_id) {

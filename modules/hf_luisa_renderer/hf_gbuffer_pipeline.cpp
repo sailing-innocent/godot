@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -125,12 +126,15 @@ struct HFGBufferPipeline::Impl {
 	Image<float> lit_hdr;               // HALF4  (RGBA16F)    : Pass 2B opaque PBR HDR lighting + AO in alpha
 	Image<float> lit_hdr_atmo;          // HALF4  (RGBA16F)    : Pass 2C transparent glass/water + atmosphere HDR
 
-	// Spike 4 & 5 Modular Sub-Pipelines
+	// Spike 4, 5 & 6 Modular Sub-Pipelines
 	HFLightingAtmosphere lighting_atmo;
 	HFPostProcess post_process;
 	HFDeformationSystem deformation_system;
 	HFSemanticBus semantic_bus;
+	HFSpatialQuery spatial_query;
 
+	std::atomic<float> sim_time_scale{ 1.0f };
+	double sim_time_accum = 0.0;
 	float last_frame_time_sec = 0.0f;
 	bool has_last_frame_time = false;
 	std::vector<HFLocalEnvVolumePod> scratch_auto_vols;
@@ -178,7 +182,7 @@ struct HFGBufferPipeline::Impl {
 		// gbuf0(4+4) + gbuf1(8) + gbuf2(8+4) + gbuf3a(4) + gbuf3b(4) + lit_hdr(8) + lit_hdr_atmo(8) = 52 B/px
 		const uint64_t bytes = px * 52ull;
 		const uint32_t gb_mb = static_cast<uint32_t>((bytes + (1024ull * 1024ull - 1ull)) / (1024ull * 1024ull));
-		return gb_mb + lighting_atmo.get_vram_mb() + post_process.get_vram_mb() + deformation_system.get_stats().vram_deform_mb;
+		return gb_mb + lighting_atmo.get_vram_mb() + post_process.get_vram_mb() + deformation_system.get_stats().vram_deform_mb + spatial_query.get_stats().vram_query_mb;
 	}
 };
 
@@ -1175,6 +1179,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 	double la_ms = 0.0;
 	double pp_ms = 0.0;
 	double df_ms = 0.0;
+	double sq_ms = 0.0;
 	if (!impl->lighting_atmo.initialize(p_device, &la_ms)) {
 		return false;
 	}
@@ -1182,6 +1187,9 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 		return false;
 	}
 	if (!impl->deformation_system.initialize(p_device, &df_ms)) {
+		return false;
+	}
+	if (!impl->spatial_query.initialize(p_device, &sq_ms)) {
 		return false;
 	}
 
@@ -1229,7 +1237,8 @@ void HFGBufferPipeline::dispatch_frame(
 		const HFSpike2Params &p_params,
 		uint64_t p_frame_index,
 		const HFS2MarkerHooks *p_markers,
-		bool p_synchronize) {
+		bool p_synchronize,
+		std::atomic<bool> *p_output_write_active) {
 	if (!impl || !impl->ready || !p_field.is_ready() || !p_scene.is_ready() || !impl->gbuf0_depth || !impl->lit_hdr_atmo || p_width == 0u || p_height == 0u) {
 		return;
 	}
@@ -1239,26 +1248,40 @@ void HFGBufferPipeline::dispatch_frame(
 		return;
 	}
 
-	// ---- Spike 5: Semantic Event Bus + Dual-Track Bone-Free Rig & Hat-Brim Auto-Shelters (<= 1 frame latency!) ----
-	float dt = 1.0f / 60.0f;
+	// ---- Spike 5 & 6: Universal Simulation Clock Scaling + Semantic Bus + Bone-Free Rig & Hat-Brim Shelters ----
+	float raw_dt = 1.0f / 60.0f;
 	if (impl->has_last_frame_time) {
-		float raw_dt = p_params.time_sec - impl->last_frame_time_sec;
-		dt = (raw_dt >= -1e-4f) ? std::clamp(raw_dt, 0.0f, 0.05f) : 0.0f;
+		float d_raw = p_params.time_sec - impl->last_frame_time_sec;
+		if (d_raw < -1e-4f) {
+			// Time rewound / scene reset: align sim accumulator cleanly
+			raw_dt = 0.0f;
+			impl->sim_time_accum = double(p_params.time_sec);
+		} else {
+			raw_dt = std::clamp(d_raw, 0.0f, 0.05f);
+		}
+	} else {
+		impl->sim_time_accum = double(p_params.time_sec);
 	}
 	impl->last_frame_time_sec = p_params.time_sec;
 	impl->has_last_frame_time = true;
 
+	const float t_scale = std::clamp(impl->sim_time_scale.load(std::memory_order_acquire), 0.0f, 4.0f);
+	const float sim_dt = raw_dt * t_scale;
+	impl->sim_time_accum += double(sim_dt);
+	const float sim_time_sec = static_cast<float>(impl->sim_time_accum);
+
 	impl->semantic_bus.step_frame(
-			dt, p_params.time_sec, p_frame_index,
+			sim_dt, sim_time_sec, p_frame_index,
 			p_scene, impl->deformation_system, p_field, impl->lighting_atmo,
 			impl->scratch_bus_vols);
-	impl->deformation_system.step_cpu(dt, p_params.time_sec, p_scene, impl->scratch_auto_vols);
+	impl->deformation_system.step_cpu(sim_dt, sim_time_sec, p_scene, impl->scratch_auto_vols);
 	for (const HFLocalEnvVolumePod &bv : impl->scratch_bus_vols) {
 		impl->scratch_auto_vols.push_back(bv);
 	}
 	impl->lighting_atmo.set_auto_env_volumes(impl->scratch_auto_vols);
 
 	HFSpike2Params cam_params = p_params;
+	cam_params.time_sec = sim_time_sec;
 	HFDeformationStatsPod dstats = impl->deformation_system.get_stats();
 	if (std::fabs(dstats.camera_shake_x) > 1e-4f || std::fabs(dstats.camera_shake_y) > 1e-4f) {
 		cam_params.camera_target_x += dstats.camera_shake_x * 0.065f;
@@ -1309,7 +1332,7 @@ void HFGBufferPipeline::dispatch_frame(
 		impl->deformation_system.sync_and_record_pass0b(
 				cmd_list, gv, sv, *ev_buf,
 				impl->lighting_atmo.get_cached_env_uniforms(),
-				u, dt, p_width, p_height);
+				u, sim_dt, p_width, p_height);
 	}
 	HFDeformGpuView dv = impl->deformation_system.get_gpu_view();
 	emit_mark(cmd_list, 2u, h_cnt, sz_cnt, h_gbuf0); // MARK_AFTER_PRIMARY_PREP
@@ -1366,10 +1389,45 @@ void HFGBufferPipeline::dispatch_frame(
 			p_output, u, preset_post, night_exp, p_width, p_height);
 	emit_mark(cmd_list, 6u, 0u, 0u, h_out); // MARK_AFTER_PRESENT
 
-	if (p_synchronize) {
-		p_stream << cmd_list.commit() << synchronize();
-	} else {
+	// ---- PASS Q: SPATIAL QUERY & AREA REDUCTION (Zero-Stall 8-Slot Ring Async Readback) ----
+	if (impl->spatial_query.has_pending_queries()) {
+		// Commit render passes through MARK_AFTER_PRESENT first (with output_write_pass_active=true),
+		// then turn OFF output_write_pass_active before submitting Pass Q so Luisa never injects
+		// spurious output_image layout barriers on cmd_q!
+		CommandList cmd_q;
+		bool ran_query = false;
+		if (Buffer<HFGpuEnvVolume> *ev_buf = impl->lighting_atmo.get_env_vols_buffer()) {
+			ran_query = impl->spatial_query.record_pass_q(
+					cmd_q, gv, sv, dv,
+					*ev_buf, impl->lighting_atmo.get_cached_env_uniforms(),
+					impl->gbuf0_depth, impl->gbuf0_entity, impl->gbuf1_normal_curv,
+					impl->gbuf2_mat_id, impl->gbuf3a_env_moist, impl->gbuf3b_coat_shelter,
+					u, p_width, p_height);
+		}
+		if (ran_query) {
+			emit_mark(cmd_q, 7u, impl->spatial_query.get_dep_buffer_handle(), impl->spatial_query.get_dep_buffer_size_bytes(), 0u);
+		} else {
+			emit_mark(cmd_q, 7u, 0u, 0u, h_out);
+		}
 		p_stream << cmd_list.commit();
+		if (p_output_write_active) {
+			p_output_write_active->store(false, std::memory_order_release);
+		}
+		if (p_synchronize) {
+			p_stream << cmd_q.commit() << synchronize();
+		} else {
+			p_stream << cmd_q.commit();
+		}
+	} else {
+		emit_mark(cmd_list, 7u, 0u, 0u, h_out); // MARK_AFTER_QUERY (0ms when idle)
+		if (p_synchronize) {
+			p_stream << cmd_list.commit() << synchronize();
+		} else {
+			p_stream << cmd_list.commit();
+		}
+		if (p_output_write_active) {
+			p_output_write_active->store(false, std::memory_order_release);
+		}
 	}
 }
 
@@ -1465,8 +1523,69 @@ void HFGBufferPipeline::clear_deformation_and_semantics() {
 	if (impl) {
 		impl->semantic_bus.clear_all();
 		impl->deformation_system.clear_all();
+		impl->spatial_query.clear_all();
+		impl->sim_time_scale.store(1.0f, std::memory_order_release);
+		impl->sim_time_accum = 0.0;
 		impl->has_last_frame_time = false;
 	}
+}
+
+void HFGBufferPipeline::set_sim_time_scale(float p_scale) {
+	if (impl) {
+		impl->sim_time_scale.store(std::clamp(p_scale, 0.0f, 4.0f), std::memory_order_release);
+	}
+}
+
+float HFGBufferPipeline::get_sim_time_scale() const noexcept {
+	return impl ? impl->sim_time_scale.load(std::memory_order_acquire) : 1.0f;
+}
+
+void HFGBufferPipeline::request_screen_picks(const std::vector<HFScreenPickReqPod> &p_reqs) {
+	if (impl) impl->spatial_query.request_screen_picks(p_reqs);
+}
+
+void HFGBufferPipeline::request_raycasts(const std::vector<HFRaycastReqPod> &p_reqs) {
+	if (impl) impl->spatial_query.request_raycasts(p_reqs);
+}
+
+void HFGBufferPipeline::request_surface_probes(const std::vector<HFSurfaceProbeReqPod> &p_reqs) {
+	if (impl) impl->spatial_query.request_surface_probes(p_reqs);
+}
+
+void HFGBufferPipeline::request_capsule_moves(const std::vector<HFCapsuleMoveReqPod> &p_reqs) {
+	if (impl) impl->spatial_query.request_capsule_moves(p_reqs);
+}
+
+void HFGBufferPipeline::request_area_coverage(const std::vector<HFAreaCoverageReqPod> &p_reqs) {
+	if (impl) impl->spatial_query.request_area_coverage(p_reqs);
+}
+
+std::vector<HFScreenPickOutPod> HFGBufferPipeline::consume_screen_pick_results(uint64_t *r_seq) {
+	return impl ? impl->spatial_query.consume_screen_pick_results(r_seq) : std::vector<HFScreenPickOutPod>{};
+}
+
+std::vector<HFRaycastOutPod> HFGBufferPipeline::consume_raycast_results(uint64_t *r_seq) {
+	return impl ? impl->spatial_query.consume_raycast_results(r_seq) : std::vector<HFRaycastOutPod>{};
+}
+
+std::vector<HFSurfaceProbeOutPod> HFGBufferPipeline::consume_surface_probe_results(uint64_t *r_seq) {
+	return impl ? impl->spatial_query.consume_surface_probe_results(r_seq) : std::vector<HFSurfaceProbeOutPod>{};
+}
+
+std::vector<HFCapsuleMoveOutPod> HFGBufferPipeline::consume_capsule_move_results(uint64_t *r_seq) {
+	return impl ? impl->spatial_query.consume_capsule_move_results(r_seq) : std::vector<HFCapsuleMoveOutPod>{};
+}
+
+std::vector<HFAreaCoverageOutPod> HFGBufferPipeline::consume_area_coverage_results(uint64_t *r_seq) {
+	return impl ? impl->spatial_query.consume_area_coverage_results(r_seq) : std::vector<HFAreaCoverageOutPod>{};
+}
+
+void HFGBufferPipeline::clear_spatial_queries() {
+	if (impl) impl->spatial_query.clear_all();
+}
+
+HFSpatialQueryStatsPod HFGBufferPipeline::get_spatial_query_stats() const noexcept {
+	return impl ? impl->spatial_query.get_stats() : HFSpatialQueryStatsPod{};
 }
 
 HFEntityPhysicalStatePod HFGBufferPipeline::readback_entity_physical_state(Stream &p_stream, uint32_t p_entity_id) {
@@ -1695,6 +1814,7 @@ void HFGBufferPipeline::release() noexcept {
 	impl->post_process.release();
 	impl->deformation_system.release();
 	impl->semantic_bus.clear_all();
+	impl->spatial_query.release();
 
 	impl->sh_visibility.reset();
 	impl->sh_pick_pixel.reset();
@@ -1752,6 +1872,20 @@ void HFGBufferPipeline::refresh_deform_counters(luisa::compute::Stream &) {}
 hf::HFDeformationStatsPod HFGBufferPipeline::get_deformation_stats() const noexcept { return {}; }
 hf::HFSemanticBusStatsPod HFGBufferPipeline::get_semantic_bus_stats() const noexcept { return {}; }
 std::vector<hf::HFRoiDiffResultPod> HFGBufferPipeline::measure_roi_frame_diff(luisa::compute::Device &, luisa::compute::Stream &, luisa::compute::Image<float> &, const std::vector<hf::HFRoiDiffBoxPod> &, const std::vector<uint32_t> &, bool) { return {}; }
+void HFGBufferPipeline::set_sim_time_scale(float) {}
+float HFGBufferPipeline::get_sim_time_scale() const noexcept { return 1.0f; }
+void HFGBufferPipeline::request_screen_picks(const std::vector<hf::HFScreenPickReqPod> &) {}
+void HFGBufferPipeline::request_raycasts(const std::vector<hf::HFRaycastReqPod> &) {}
+void HFGBufferPipeline::request_surface_probes(const std::vector<hf::HFSurfaceProbeReqPod> &) {}
+void HFGBufferPipeline::request_capsule_moves(const std::vector<hf::HFCapsuleMoveReqPod> &) {}
+void HFGBufferPipeline::request_area_coverage(const std::vector<hf::HFAreaCoverageReqPod> &) {}
+std::vector<hf::HFScreenPickOutPod> HFGBufferPipeline::consume_screen_pick_results(uint64_t *r_seq) { if (r_seq) *r_seq = 0u; return {}; }
+std::vector<hf::HFRaycastOutPod> HFGBufferPipeline::consume_raycast_results(uint64_t *r_seq) { if (r_seq) *r_seq = 0u; return {}; }
+std::vector<hf::HFSurfaceProbeOutPod> HFGBufferPipeline::consume_surface_probe_results(uint64_t *r_seq) { if (r_seq) *r_seq = 0u; return {}; }
+std::vector<hf::HFCapsuleMoveOutPod> HFGBufferPipeline::consume_capsule_move_results(uint64_t *r_seq) { if (r_seq) *r_seq = 0u; return {}; }
+std::vector<hf::HFAreaCoverageOutPod> HFGBufferPipeline::consume_area_coverage_results(uint64_t *r_seq) { if (r_seq) *r_seq = 0u; return {}; }
+void HFGBufferPipeline::clear_spatial_queries() {}
+hf::HFSpatialQueryStatsPod HFGBufferPipeline::get_spatial_query_stats() const noexcept { return {}; }
 hf::HFPickResult HFGBufferPipeline::pick_screen_uv(luisa::compute::Stream &, float, float, const hf::HFSpike2Params &) { return {}; }
 hf::HFSeamContinuityReport HFGBufferPipeline::probe_seam_continuity(luisa::compute::Stream &, const hf::HFSpike2Params &) { return {}; }
 hf::HFSilhouetteAnalysisResult HFGBufferPipeline::analyze_silhouette_metrics(luisa::compute::Stream &, uint32_t, uint32_t) { return {}; }

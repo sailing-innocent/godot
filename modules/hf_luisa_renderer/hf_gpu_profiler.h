@@ -20,7 +20,7 @@
 class HFGpuProfiler {
 public:
 	static constexpr uint32_t RING_SIZE = 4u;
-	static constexpr uint32_t QUERY_COUNT = 7u;
+	static constexpr uint32_t QUERY_COUNT = 8u;
 	static constexpr size_t MAX_HISTORY = 1024u;
 
 	enum TimestampMark : uint32_t {
@@ -31,6 +31,7 @@ public:
 		MARK_AFTER_PRIMARY_RESOLVE = 4u,
 		MARK_AFTER_SHADING = 5u,
 		MARK_AFTER_PRESENT = 6u,
+		MARK_AFTER_QUERY = 7u,
 	};
 
 	struct FrameMetadata {
@@ -43,6 +44,7 @@ public:
 		uint32_t dirty_bricks = 0u;
 		uint32_t visible_bricks = 0u;
 		uint32_t vram_total_mb = 0u;
+		uint32_t expected_queries = 7u; // 7 for Spike 1, 8 for Spike 2..6 (includes Pass Q MARK_AFTER_QUERY)
 	};
 
 	struct FrameSample {
@@ -55,6 +57,7 @@ public:
 		double base_shading_ms = 0.0;
 		double debug_present_ms = 0.0;
 		double shading_present_ms = 0.0; // base_shading + debug_present (Spike 1 compat)
+		double spatial_query_ms = 0.0;   // Spike 6 Pass Q · SpatialQueryAndReduction
 		double total_gpu_ms = 0.0;
 	};
 
@@ -87,6 +90,7 @@ public:
 		StatSummary base_shading_ms;
 		StatSummary debug_present_ms;
 		StatSummary shading_present_ms;
+		StatSummary spatial_query_ms;
 		FrameSample latest;
 	};
 

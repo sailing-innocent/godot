@@ -654,6 +654,96 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 			r_attr_b = make_float4(0.50f, 0.04f, 0.0f, 0.0f);
 			out_d = d;
 		}
+		$elif (scene_variant == 6u) {
+			// TS-06 Playable Bridge Arena & Combat v2.0 Feel Sandbox (all core zones inside C0 +-12m @ 3.125cm!):
+			//   - Central Courtyard (0, 0, +1.5): clean ground for hats, pure-white primer coverage & combat relay
+			//   - NW Broken Porcelain Climbable Slope (x in [-9.2..-3.0], z in [-7.2..-1.2]): smooth ramp to y=1.55m terrace!
+			//   - SW Dynamic Wet Mud Sludge Basin (center (-5.2, 0, +4.8), r=3.0m): wet porous mud for dig/pile/bake
+			//   - SE Shallow Water Clay-Replenish Pool (center (+5.2, 0, +4.5), floor y=-0.40m, open W entry ramp!)
+			//   - NE Sheltered Old Brick Kiln (center (+5.8, 0, -5.2), roof y=2.35m, hearth inside!)
+			//   - N-Center Recessed Gear Pit (center (0.0, 0, -6.4), r=3.5m, floor y=-0.20m) hosting 120fps brass gear!
+
+			// 1. NW Climbable Porcelain Slope rising gently (~20 deg) from BOTH East (x=-2.4..-7.2) and South (z=+0.6..-3.2) to y=1.55m terrace!
+			Float ramp_u = smoothstep(-2.4f, -7.2f, p.x);
+			Float ramp_z_mask = smoothstep(-8.2f, -6.2f, p.z) * smoothstep(0.6f, -3.2f, p.z);
+			Float ramp_x_mask = smoothstep(-10.4f, -8.8f, p.x) * smoothstep(-2.0f, -3.4f, p.x);
+			Float slope_y = 1.55f * ramp_u * ramp_z_mask * ramp_x_mask;
+
+			// 2. SW Wet Mud Sludge Pit
+			Float d_mud_r = length(p.xz() - make_float2(-5.2f, 4.8f));
+			Float mud_mask = 1.0f - smoothstep(1.8f, 3.1f, d_mud_r);
+			Float mud_y = -0.10f * mud_mask + (0.025f * sin(p.x * 2.8f + p.z * 2.4f)) * mud_mask;
+
+			// 3. SE Shallow Water Pool (center +5.2, +4.5, inner 3.2m x 3.2m, floor y=-0.40m, gentle W ramp!)
+			Float2 wp_d = abs(p.xz() - make_float2(5.2f, 4.5f)) - make_float2(1.55f, 1.55f);
+			Float pool_mask = 1.0f - smoothstep(-0.28f, 0.28f, max(wp_d.x, wp_d.y));
+			Float pool_y = -0.40f * pool_mask;
+
+			// 4. N-Center Shallow Gear Pit (center 0, -6.4, r=3.45m, recessed -0.18m so gear deck sits at y=+0.12m)
+			Float d_gear_r = length(p.xz() - make_float2(0.0f, -6.4f));
+			Float gear_pit = 1.0f - smoothstep(2.95f, 3.65f, d_gear_r);
+			Float gear_pit_y = -0.18f * gear_pit;
+
+			Float floor_y = slope_y + mud_y + pool_y + gear_pit_y;
+			Float d = def((p.y - floor_y) * 0.88f);
+			Float mat_id = def(float(HF_WMAT_WASTELAND_EARTH));
+			$if (slope_y > 0.10f) {
+				mat_id = float(HF_WMAT_PORCELAIN_SHARD);
+			};
+
+			// SE Water Pool Brick Curb on N, E, S sides ONLY (West side open for smooth walk-in entry!)
+			Float d_pc_out = sd_round_box(p - make_float3(5.2f, 0.08f, 4.5f), make_float3(1.88f, 0.16f, 1.88f), 0.05f);
+			Float d_pc_in = sd_round_box(p - make_float3(5.2f, 0.14f, 4.5f), make_float3(1.52f, 0.30f, 1.52f), 0.04f);
+			Float d_pc_gap = sd_round_box(p - make_float3(3.45f, 0.10f, 4.5f), make_float3(0.45f, 0.36f, 1.15f), 0.04f);
+			Float d_pcurb = max(max(d_pc_out, -d_pc_in), -d_pc_gap);
+			Float d_b1 = d;
+			d = smin(d, d_pcurb, 0.06f);
+			$if (d_pcurb < d_b1 + 0.04f) {
+				mat_id = float(HF_WMAT_KILN_BRICK);
+			};
+
+			// NE Sheltered Old Brick Kiln (center +5.8, -5.2; clear 2.2m interior height, open SW front!)
+			Float3 kp = p - make_float3(5.8f, 0.0f, -5.2f);
+			Float d_k_roof = sd_round_box(kp - make_float3(0.0f, 2.38f, 0.0f), make_float3(2.15f, 0.16f, 2.05f), 0.06f);
+			Float d_k_back = sd_round_box(kp - make_float3(0.0f, 1.18f, -1.88f), make_float3(2.05f, 1.22f, 0.18f), 0.06f);
+			Float d_k_east = sd_round_box(kp - make_float3(1.92f, 1.18f, -0.15f), make_float3(0.18f, 1.22f, 1.72f), 0.06f);
+			Float d_k_pl = sd_round_box(kp - make_float3(-1.90f, 1.18f, 1.68f), make_float3(0.20f, 1.22f, 0.20f), 0.05f);
+			Float d_k_pr = sd_round_box(kp - make_float3(1.90f, 1.18f, 1.68f), make_float3(0.20f, 1.22f, 0.20f), 0.05f);
+			Float d_kiln = min(min(d_k_roof, d_k_back), min(d_k_east, min(d_k_pl, d_k_pr)));
+			Float d_b2 = d;
+			d = min(d, d_kiln);
+			$if (d_kiln < d_b2 + 0.04f) {
+				mat_id = float(HF_WMAT_KILN_BRICK);
+			};
+
+			// Outer Arena Perimeter Brick Curb (R = 11.4m, height 0.42m acts as crisp arena wall!)
+			Float ring_d = abs(length(p.xz()) - 11.4f) - 0.26f;
+			Float d_ring = max(ring_d, abs(p.y - 0.22f) - 0.28f);
+			Float d_b3 = d;
+			d = smin(d, d_ring, 0.06f);
+			$if (d_ring < d_b3 + 0.03f) {
+				mat_id = float(HF_WMAT_KILN_BRICK);
+			};
+
+			// Distant 75m Steam Factory & Babel Tower Silhouette
+			Float d_wl = sd_round_box(p - make_float3(-44.0f, 8.5f, -74.0f), make_float3(26.0f, 10.0f, 4.5f), 0.7f);
+			Float d_wr = sd_round_box(p - make_float3(44.0f, 8.5f, -74.0f), make_float3(26.0f, 10.0f, 4.5f), 0.7f);
+			Float d_sl = sd_capped_cone(p - make_float3(-28.0f, 19.0f, -76.0f), 18.0f, 3.8f, 1.9f) - 0.35f;
+			Float d_sr = sd_capped_cone(p - make_float3(28.0f, 19.0f, -76.0f), 18.0f, 3.8f, 1.9f) - 0.35f;
+			Float d_b0 = sd_capped_cone(p - make_float3(0.0f, 12.0f, -80.0f), 13.0f, 9.2f, 4.6f) - 0.5f;
+			Float d_b_sp = sd_capped_cone(p - make_float3(0.0f, 26.5f, -80.0f), 10.5f, 5.0f, 1.5f) - 0.45f;
+			Float d_far = min(min(min(d_wl, d_wr), min(d_sl, d_sr)), smin(d_b0, d_b_sp, 1.4f));
+			Float d_b4 = d;
+			d = min(d, d_far);
+			$if (d_far < d_b4 + 0.45f) {
+				mat_id = float(HF_WMAT_FACTORY_STONE);
+			};
+
+			Float wet0 = clamp(0.04f + mud_mask * 0.76f + pool_mask * 0.92f, 0.0f, 0.96f);
+			r_attr_a = make_float4(mat_id * (1.0f / 255.0f), wet0, 0.0f, 0.0f);
+			r_attr_b = make_float4(0.50f, 0.04f, 0.0f, 0.0f);
+			out_d = d;
+		}
 		$else {
 			// TS-02 Default: 160m x 160m 3-Scale Wasteland + Mud Pit + Broken Porcelain Slope + Drainage Trough + Far Factory
 			Float r_xz = length(p.xz());

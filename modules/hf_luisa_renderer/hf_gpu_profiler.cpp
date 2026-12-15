@@ -256,6 +256,7 @@ bool HFGpuProfiler::_harvest_slot(uint32_t p_slot, bool p_wait) {
 		return false;
 	}
 
+	const uint32_t q_cnt = std::clamp(st.meta.expected_queries, 7u, QUERY_COUNT);
 	std::array<uint64_t, QUERY_COUNT * 2u> raw = {};
 	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
 	if (p_wait) {
@@ -265,7 +266,7 @@ bool HFGpuProfiler::_harvest_slot(uint32_t p_slot, bool p_wait) {
 			device,
 			st.pool,
 			0u,
-			QUERY_COUNT,
+			q_cnt,
 			sizeof(raw),
 			raw.data(),
 			sizeof(uint64_t) * 2u,
@@ -274,7 +275,7 @@ bool HFGpuProfiler::_harvest_slot(uint32_t p_slot, bool p_wait) {
 		return false;
 	}
 
-	for (uint32_t i = 0u; i < QUERY_COUNT; ++i) {
+	for (uint32_t i = 0u; i < q_cnt; ++i) {
 		if (raw[i * 2u + 1u] == 0u) {
 			return false;
 		}
@@ -298,7 +299,8 @@ bool HFGpuProfiler::_harvest_slot(uint32_t p_slot, bool p_wait) {
 	sample.base_shading_ms = delta_ms(MARK_AFTER_PRIMARY_RESOLVE, MARK_AFTER_SHADING);
 	sample.debug_present_ms = delta_ms(MARK_AFTER_SHADING, MARK_AFTER_PRESENT);
 	sample.shading_present_ms = delta_ms(MARK_AFTER_PRIMARY_RESOLVE, MARK_AFTER_PRESENT);
-	sample.total_gpu_ms = delta_ms(MARK_FRAME_BEGIN, MARK_AFTER_PRESENT);
+	sample.spatial_query_ms = (q_cnt >= 8u) ? delta_ms(MARK_AFTER_PRESENT, MARK_AFTER_QUERY) : 0.0;
+	sample.total_gpu_ms = delta_ms(MARK_FRAME_BEGIN, (q_cnt >= 8u) ? MARK_AFTER_QUERY : MARK_AFTER_PRESENT);
 
 	latest_sample = sample;
 	has_latest = true;
@@ -435,7 +437,7 @@ HFGpuProfiler::AggregatedReport HFGpuProfiler::build_report() const {
 	r.visible_bricks = ref.meta.visible_bricks;
 	r.vram_total_mb = ref.meta.vram_total_mb;
 
-	std::vector<double> v_total, v_dirty, v_prep, v_core, v_resolve, v_primary, v_base_shade, v_present, v_shading;
+	std::vector<double> v_total, v_dirty, v_prep, v_core, v_resolve, v_primary, v_base_shade, v_present, v_shading, v_query;
 	v_total.reserve(history.size());
 	v_dirty.reserve(history.size());
 	v_prep.reserve(history.size());
@@ -445,6 +447,7 @@ HFGpuProfiler::AggregatedReport HFGpuProfiler::build_report() const {
 	v_base_shade.reserve(history.size());
 	v_present.reserve(history.size());
 	v_shading.reserve(history.size());
+	v_query.reserve(history.size());
 	for (const FrameSample &f : history) {
 		v_total.push_back(f.total_gpu_ms);
 		v_dirty.push_back(f.dirty_brick_rebuild_ms);
@@ -455,6 +458,7 @@ HFGpuProfiler::AggregatedReport HFGpuProfiler::build_report() const {
 		v_base_shade.push_back(f.base_shading_ms);
 		v_present.push_back(f.debug_present_ms);
 		v_shading.push_back(f.shading_present_ms);
+		v_query.push_back(f.spatial_query_ms);
 	}
 	r.total_gpu_ms = _compute_summary(v_total);
 	r.dirty_brick_rebuild_ms = _compute_summary(v_dirty);
@@ -465,6 +469,7 @@ HFGpuProfiler::AggregatedReport HFGpuProfiler::build_report() const {
 	r.base_shading_ms = _compute_summary(v_base_shade);
 	r.debug_present_ms = _compute_summary(v_present);
 	r.shading_present_ms = _compute_summary(v_shading);
+	r.spatial_query_ms = _compute_summary(v_query);
 	return r;
 }
 
@@ -516,7 +521,9 @@ bool HFGpuProfiler::export_json(const std::string &p_path, const ExportExtraInfo
 	ofs << "    \"debug_overlay_present\": " << r.debug_present_ms.avg << ",\n";
 	ofs << "    \"debug_overlay_present_p99\": " << r.debug_present_ms.p99 << ",\n";
 	ofs << "    \"shading_ao_shadow_agx\": " << r.shading_present_ms.avg << ",\n";
-	ofs << "    \"shading_ao_shadow_agx_p99\": " << r.shading_present_ms.p99 << "\n";
+	ofs << "    \"shading_ao_shadow_agx_p99\": " << r.shading_present_ms.p99 << ",\n";
+	ofs << "    \"spatial_query\": " << r.spatial_query_ms.avg << ",\n";
+	ofs << "    \"spatial_query_p99\": " << r.spatial_query_ms.p99 << "\n";
 	ofs << "  },\n";
 	ofs << "  \"vram_mb\": {\n";
 	ofs << "    \"brick_pool\": " << p_extra.vram_brick_pool_mb << ",\n";
@@ -536,7 +543,7 @@ bool HFGpuProfiler::export_csv(const std::string &p_path) const {
 	if (!ofs.is_open()) {
 		return false;
 	}
-	ofs << "frame_index,scene_mode,render_mode,width,height,dirty_brick_rebuild_ms,primary_prep_ms,primary_core_ms,primary_resolve_ms,primary_visibility_ms,base_shading_ms,debug_present_ms,shading_present_ms,total_gpu_ms,active_bricks,dirty_bricks,visible_bricks,vram_total_mb\n";
+	ofs << "frame_index,scene_mode,render_mode,width,height,dirty_brick_rebuild_ms,primary_prep_ms,primary_core_ms,primary_resolve_ms,primary_visibility_ms,base_shading_ms,debug_present_ms,shading_present_ms,spatial_query_ms,total_gpu_ms,active_bricks,dirty_bricks,visible_bricks,vram_total_mb\n";
 	ofs << std::fixed << std::setprecision(4);
 	for (const FrameSample &f : history) {
 		ofs << f.meta.frame_index << ","
@@ -552,6 +559,7 @@ bool HFGpuProfiler::export_csv(const std::string &p_path) const {
 			<< f.base_shading_ms << ","
 			<< f.debug_present_ms << ","
 			<< f.shading_present_ms << ","
+			<< f.spatial_query_ms << ","
 			<< f.total_gpu_ms << ","
 			<< f.meta.active_bricks << ","
 			<< f.meta.dirty_bricks << ","

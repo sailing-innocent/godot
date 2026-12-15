@@ -325,6 +325,74 @@
 			<param index="2" name="reset_reference" type="bool" default="false" />
 			<description>Compares current rendered output against the previous frame snapshot across up to 8 UV ROI boxes (with optional entity_id filters) for automated 12fps-vs-120fps dual-track verification.</description>
 		</method>
+		<method name="request_screen_pick">
+			<return type="void" />
+			<param index="0" name="coords" type="Array" />
+			<param index="1" name="normalized_uv" type="bool" default="false" />
+			<description>Queues up to 16 screen coordinates (pixel XY by default, or normalized UV when normalized_uv=true) for zero-stall G-Buffer world position, entity/part ID, material, and live environmental state picking in Pass Q.</description>
+		</method>
+		<method name="consume_screen_pick_results">
+			<return type="Array" />
+			<description>Non-blocking (0.0 ms GPU wait) readback of the latest completed screen pick results from the 3-frame staging ring.</description>
+		</method>
+		<method name="request_raycasts">
+			<return type="void" />
+			<param index="0" name="rays" type="Array" />
+			<description>Queues up to 256 unified SDF raycasts (origin, dir, max_dist, ignore_entity_id, layer_mask) evaluated against 3-cascade WorldBrickField and dynamic instances in Pass Q.</description>
+		</method>
+		<method name="consume_raycast_results">
+			<return type="Array" />
+			<description>Non-blocking readback of the latest completed batch raycast results from the 3-frame staging ring.</description>
+		</method>
+		<method name="request_surface_probes">
+			<return type="void" />
+			<param index="0" name="probes" type="Array" />
+			<description>Queues up to 512 world-point SDF and environmental probes returning sdf_dist, grad_normal, mat_id, wetness, thermal, snow_frost, dry_crack_scorch, paint_cover, water_depth, shelter_factor, and nearest_entity_id.</description>
+		</method>
+		<method name="consume_surface_probe_results">
+			<return type="Array" />
+			<description>Non-blocking readback of the latest completed surface probe results from the 3-frame staging ring.</description>
+		</method>
+		<method name="request_capsule_moves">
+			<return type="void" />
+			<param index="0" name="capsules" type="Array" />
+			<description>Queues up to 128 character/effigy capsule slide-and-collide requests (pos, delta_move, radius, height, max_slope_deg, ignore_entity_id, prev_standing_entity_id, layer_mask) with automatic moving/rotating platform carry and foot/head environment state readback.</description>
+		</method>
+		<method name="consume_capsule_move_results">
+			<return type="Array" />
+			<description>Non-blocking readback of the latest completed capsule move results from the 3-frame staging ring.</description>
+		</method>
+		<method name="request_area_coverage">
+			<return type="void" />
+			<param index="0" name="regions" type="Array" />
+			<description>Queues up to 8 circular or AABB world regions for parallel GPU reduction of paint_cover_ratio, scorch_crust_ratio, mean_wetness, mean_thermal, mean_snow_frost, and material breakdown.</description>
+		</method>
+		<method name="consume_area_coverage_results">
+			<return type="Array" />
+			<description>Non-blocking readback of the latest completed area coverage reduction results.</description>
+		</method>
+		<method name="submit_gameplay_brush">
+			<return type="void" />
+			<param index="0" name="brush_dict" type="Dictionary" />
+			<description>Submits a gameplay-driven SDF sculpting or environmental attribute brush (supporting type aliases primer/dig/pile/heat/water/freeze/revert alongside full voxel brush parameters).</description>
+		</method>
+		<method name="set_sim_time_scale">
+			<return type="void" />
+			<param index="0" name="scale" type="float" />
+			<description>Sets the universal simulation clock scale (clamped to [0.0, 4.0], default 1.0) slowing world animation, gears, rain/snow, and semantic timelines while keeping camera and Pass Q spatial queries at native framerate.</description>
+		</method>
+		<method name="get_sim_time_scale" qualifiers="const">
+			<return type="float" />
+			<description>Returns the current universal simulation clock scale.</description>
+		</method>
+		<method name="clear_spatial_queries">
+			<return type="void" />
+			<description>Clears pending spatial query requests and cached completed ring results.</description>
+		</method>
+		<method name="get_spatial_query_stats" qualifiers="const">
+			<return type="Dictionary" />
+			<description>Returns Pass Q sequence counters, last batch sizes, CPU consume wait time (0.0 ms), VRAM footprint, and shader compile time.</description>
+		</method>
 		<method name="submit_clay_brush">
 			<return type="void" />
 			<param index="0" name="pos" type="Vector3" />

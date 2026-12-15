@@ -57,6 +57,15 @@ struct HFGpuStampDesc {
 	luisa::uint4 op_meta;         // x=op_offset, y=op_count, z=combine_op, w=mat_override_enc | (revert_only<<16)
 };
 
+// Spike 6 · 64-byte per-entity rigid frame-to-frame motion delta (indexed by entity_id 0..4095)
+// Encodes M_delta = M_curr * inv(M_prev) so moving/rotating SDF platforms carry capsules with zero slip!
+struct HFGpuInstanceMotion {
+	luisa::float4 delta_row0;  // xyz=linear row 0, w=tx
+	luisa::float4 delta_row1;  // xyz=linear row 1, w=ty
+	luisa::float4 delta_row2;  // xyz=linear row 2, w=tz
+	luisa::float4 motion_meta; // x=delta_yaw_rad, y=has_motion(0/1), z=0, w=0
+};
+
 LUISA_STRUCT(HFGpuSdfOp, p0, p1, p2, meta) {};
 LUISA_STRUCT(HFGpuBlueprintDesc, bmin_op_off, bmax_op_cnt, brick_meta) {};
 LUISA_STRUCT(HFGpuDynamicInstance,
@@ -65,6 +74,7 @@ LUISA_STRUCT(HFGpuDynamicInstance,
 		world_aabb_min, world_aabb_max, ids_meta) {};
 LUISA_STRUCT(HFGpuProjectedInst, tile_rect, inst_idx) {};
 LUISA_STRUCT(HFGpuStampDesc, inv_row0, inv_row1, inv_row2, aabb_min_scale, aabb_max_k, op_meta) {};
+LUISA_STRUCT(HFGpuInstanceMotion, delta_row0, delta_row1, delta_row2, motion_meta) {};
 
 namespace hf {
 
@@ -73,6 +83,7 @@ struct HFSceneGpuView {
 	luisa::compute::Buffer<HFGpuBlueprintDesc> *blueprints_buf = nullptr;
 	luisa::compute::Buffer<HFGpuDynamicInstance> *instances_buf = nullptr;
 	luisa::compute::Buffer<uint> *inst_id_to_idx_buf = nullptr;
+	luisa::compute::Buffer<HFGpuInstanceMotion> *instance_motion_buf = nullptr;
 	luisa::compute::Buffer<uint> *tile_counts_buf = nullptr;
 	luisa::compute::Buffer<uint> *tile_lists_buf = nullptr;
 	luisa::compute::Volume<float> *local_brick_sdf = nullptr;

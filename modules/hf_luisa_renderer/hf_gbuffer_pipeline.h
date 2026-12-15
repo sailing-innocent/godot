@@ -9,8 +9,11 @@
 #include "hf_sdf_ir.h"
 #include "hf_semantic_bus.h"
 #include "hf_sparse_voxel_field.h"
+#include "hf_spatial_query.h"
+#include "hf_spatial_query_types.h"
 #include "hf_voxel_types.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -61,7 +64,8 @@ public:
 			const hf::HFSpike2Params &p_params,
 			uint64_t p_frame_index,
 			const HFS2MarkerHooks *p_markers = nullptr,
-			bool p_synchronize = false);
+			bool p_synchronize = false,
+			std::atomic<bool> *p_output_write_active = nullptr);
 
 	// ---- Spike 4 Materials, Lights, Env Volumes, Atmosphere & Post Configuration ----
 	void set_material_desc(uint32_t p_mat_id, const hf::HFMaterialDescPod &p_desc);
@@ -94,6 +98,22 @@ public:
 			const std::vector<hf::HFRoiDiffBoxPod> &p_boxes,
 			const std::vector<uint32_t> &p_entity_filters,
 			bool p_reset_reference);
+
+	// ---- Spike 6 Spatial Queries, Zero-Stall 3-Frame Ring & Universal Simulation Clock Scale ----
+	void set_sim_time_scale(float p_scale);
+	float get_sim_time_scale() const noexcept;
+	void request_screen_picks(const std::vector<hf::HFScreenPickReqPod> &p_reqs);
+	void request_raycasts(const std::vector<hf::HFRaycastReqPod> &p_reqs);
+	void request_surface_probes(const std::vector<hf::HFSurfaceProbeReqPod> &p_reqs);
+	void request_capsule_moves(const std::vector<hf::HFCapsuleMoveReqPod> &p_reqs);
+	void request_area_coverage(const std::vector<hf::HFAreaCoverageReqPod> &p_reqs);
+	std::vector<hf::HFScreenPickOutPod> consume_screen_pick_results(uint64_t *r_seq = nullptr);
+	std::vector<hf::HFRaycastOutPod> consume_raycast_results(uint64_t *r_seq = nullptr);
+	std::vector<hf::HFSurfaceProbeOutPod> consume_surface_probe_results(uint64_t *r_seq = nullptr);
+	std::vector<hf::HFCapsuleMoveOutPod> consume_capsule_move_results(uint64_t *r_seq = nullptr);
+	std::vector<hf::HFAreaCoverageOutPod> consume_area_coverage_results(uint64_t *r_seq = nullptr);
+	void clear_spatial_queries();
+	hf::HFSpatialQueryStatsPod get_spatial_query_stats() const noexcept;
 
 	// ---- Diagnostics (Spike 2 Pick/Seam, Spike 3 Silhouette, Spike 4 Histogram/Surface Probe) ----
 	hf::HFPickResult pick_screen_uv(

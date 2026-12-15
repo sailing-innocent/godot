@@ -160,7 +160,10 @@ struct InstanceSlot {
 	HFInstanceDescPod desc;
 	uint32_t bp_gpu_index = 0u;
 	uint32_t depth = 0u;
+	uint32_t root_entity_id = 0u;
 	Mat34 world_xform;
+	Mat34 prev_world_xform;
+	bool has_prev_world_xform = false;
 	// Spike 5 additive runtime pose offset (applied on top of desc without overwriting user base transform!)
 	float pose_pos_off[3] = { 0.0f, 0.0f, 0.0f };
 	float pose_rot_off[3] = { 0.0f, 0.0f, 0.0f };
@@ -177,6 +180,7 @@ struct HFSceneManager::Impl {
 	Buffer<HFGpuBlueprintDesc> blueprints_buf;
 	Buffer<HFGpuDynamicInstance> instances_buf;
 	Buffer<uint> inst_id_to_idx_buf;
+	Buffer<HFGpuInstanceMotion> instance_motion_buf;
 	Buffer<HFGpuProjectedInst> projected_buf;
 	Buffer<uint> tile_counts_buf;
 	Buffer<uint> tile_lists_buf;
@@ -207,6 +211,9 @@ struct HFSceneManager::Impl {
 	std::vector<HFGpuBlueprintDesc> host_blueprints;
 	std::vector<HFGpuDynamicInstance> host_instances;
 	std::array<uint32_t, kMaxDynamicInstances> host_id_to_idx = {};
+	std::vector<HFGpuInstanceMotion> host_motion;
+	bool motion_had_nonzero = false;
+	bool motion_reset_pending = false;
 
 	mutable std::mutex scene_mtx;
 	std::unordered_map<std::string, uint32_t> bp_name_to_idx;
@@ -296,15 +303,18 @@ struct HFSceneManager::Impl {
 
 			uint32_t d = 0u;
 			uint32_t cur_parent = slot.desc.parent_id;
+			uint32_t root_id = slot.desc.instance_id;
 			while (cur_parent != 0u && d < 4u) {
 				auto pit = id_to_slot.find(cur_parent);
 				if (pit == id_to_slot.end() || !instance_slots[pit->second].alive) {
 					break;
 				}
+				root_id = cur_parent;
 				cur_parent = instance_slots[pit->second].desc.parent_id;
 				++d;
 			}
 			slot.depth = std::min(d, 3u);
+			slot.root_entity_id = root_id;
 		}
 
 		// 2. Solve transforms level-by-level (0 -> 1 -> 2 -> 3) supporting 4-level socket nesting!
@@ -375,7 +385,7 @@ struct HFSceneManager::Impl {
 				gi.fwd_row0 = make_float4(fwd_u[0][0], fwd_u[0][1], fwd_u[0][2], slot.world_xform.scale);
 				gi.fwd_row1 = make_float4(fwd_u[1][0], fwd_u[1][1], fwd_u[1][2], std::max(slot.desc.smin_world_k, 0.0f));
 				gi.fwd_row2 = make_float4(fwd_u[2][0], fwd_u[2][1], fwd_u[2][2], 1.0f / std::max(slot.world_xform.scale, 1e-4f));
-				gi.world_aabb_min = make_float4(wmin[0], wmin[1], wmin[2], 0.0f);
+				gi.world_aabb_min = make_float4(wmin[0], wmin[1], wmin[2], uint_to_float_bits(slot.root_entity_id));
 				gi.world_aabb_max = make_float4(wmax[0], wmax[1], wmax[2], 0.0f);
 
 				uint32_t mat_enc = (slot.desc.material_override >= 0) ? (uint32_t(slot.desc.material_override) + 1u) : 0u;
@@ -415,6 +425,7 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 	impl->blueprints_buf = p_device.create_buffer<HFGpuBlueprintDesc>(kMaxBlueprints);
 	impl->instances_buf = p_device.create_buffer<HFGpuDynamicInstance>(kMaxDynamicInstances);
 	impl->inst_id_to_idx_buf = p_device.create_buffer<uint>(kMaxDynamicInstances);
+	impl->instance_motion_buf = p_device.create_buffer<HFGpuInstanceMotion>(kMaxDynamicInstances);
 	impl->projected_buf = p_device.create_buffer<HFGpuProjectedInst>(kMaxDynamicInstances);
 
 	const uint32_t max_tiles = kMaxTileX * kMaxTileY;
@@ -430,6 +441,14 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 	impl->host_blueprints.resize(kMaxBlueprints);
 	impl->host_instances.resize(kMaxDynamicInstances);
 	impl->host_id_to_idx.fill(0xFFFFFFFFu);
+	impl->host_motion.resize(kMaxDynamicInstances);
+	for (HFGpuInstanceMotion &hm : impl->host_motion) {
+		hm.delta_row0 = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+		hm.delta_row1 = make_float4(0.0f, 1.0f, 0.0f, 0.0f);
+		hm.delta_row2 = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
+		hm.motion_meta = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+	}
+	impl->motion_had_nonzero = true; // Ensure identity motion buffer is uploaded on first frame!
 
 	// Shared HF-DSL v1 evaluator callable for Object-Local Brick baking
 	auto eval_ir = dsl_ir::make_eval_sdf_ir_callable();
@@ -729,6 +748,8 @@ void HFSceneManager::clear_instances() {
 	impl->instance_slots.clear();
 	impl->id_to_slot.clear();
 	impl->active_instance_count = 0u;
+	impl->motion_reset_pending = true;
+	impl->motion_had_nonzero = true;
 	impl->instances_dirty = true;
 }
 
@@ -996,6 +1017,8 @@ bool HFSceneManager::sync_and_record_tile_cull(
 	bool upload_ops = false;
 	bool upload_bps = false;
 	bool upload_insts = false;
+	bool upload_motion = false;
+	uint32_t motion_upload_count = 0u;
 	uint32_t inst_cnt = 0u;
 
 	struct PendingBake {
@@ -1034,6 +1057,77 @@ bool HFSceneManager::sync_and_record_tile_cull(
 			upload_insts = true;
 		}
 		inst_cnt = impl->active_instance_count;
+
+		// Spike 6: Compute exact per-instance rigid frame-to-frame motion delta M_curr * inv(M_prev)
+		// once per rendered frame so rotating gears & moving platforms carry capsules with zero slip!
+		if (impl->motion_reset_pending) {
+			for (HFGpuInstanceMotion &hm : impl->host_motion) {
+				hm.delta_row0 = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+				hm.delta_row1 = make_float4(0.0f, 1.0f, 0.0f, 0.0f);
+				hm.delta_row2 = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
+				hm.motion_meta = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+			}
+			impl->motion_reset_pending = false;
+		}
+		bool any_motion = false;
+		uint32_t max_eid = 0u;
+		for (InstanceSlot &slot : impl->instance_slots) {
+			if (!slot.alive || slot.desc.instance_id >= kMaxDynamicInstances) {
+				continue;
+			}
+			const uint32_t eid = slot.desc.instance_id;
+			if (eid > max_eid) {
+				max_eid = eid;
+			}
+			HFGpuInstanceMotion hm = {};
+			hm.delta_row0 = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+			hm.delta_row1 = make_float4(0.0f, 1.0f, 0.0f, 0.0f);
+			hm.delta_row2 = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
+			hm.motion_meta = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+			if (slot.has_prev_world_xform) {
+				float inv_p[3][4];
+				float fwd_p[3][3];
+				invert_mat34_uniform(slot.prev_world_xform, inv_p, fwd_p);
+
+				float dm[3][4] = {};
+				for (int r = 0; r < 3; ++r) {
+					for (int c = 0; c < 3; ++c) {
+						dm[r][c] = slot.world_xform.m[r][0] * inv_p[0][c] +
+								slot.world_xform.m[r][1] * inv_p[1][c] +
+								slot.world_xform.m[r][2] * inv_p[2][c];
+					}
+					dm[r][3] = slot.world_xform.m[r][0] * inv_p[0][3] +
+							slot.world_xform.m[r][1] * inv_p[1][3] +
+							slot.world_xform.m[r][2] * inv_p[2][3] +
+							slot.world_xform.t[r];
+				}
+				const float dyaw = std::atan2(dm[0][2], dm[0][0]);
+				const float dx = slot.world_xform.t[0] - slot.prev_world_xform.t[0];
+				const float dy = slot.world_xform.t[1] - slot.prev_world_xform.t[1];
+				const float dz = slot.world_xform.t[2] - slot.prev_world_xform.t[2];
+				const float move_mag = std::fabs(dyaw) + std::fabs(dx) + std::fabs(dy) + std::fabs(dz);
+				if (move_mag > 1e-6f) {
+					hm.delta_row0 = make_float4(dm[0][0], dm[0][1], dm[0][2], dm[0][3]);
+					hm.delta_row1 = make_float4(dm[1][0], dm[1][1], dm[1][2], dm[1][3]);
+					hm.delta_row2 = make_float4(dm[2][0], dm[2][1], dm[2][2], dm[2][3]);
+					hm.motion_meta = make_float4(dyaw, 1.0f, std::sqrt(dx * dx + dy * dy + dz * dz), 0.0f);
+					any_motion = true;
+				}
+			}
+			impl->host_motion[eid] = hm;
+			slot.prev_world_xform = slot.world_xform;
+			slot.has_prev_world_xform = true;
+		}
+		if (any_motion || impl->motion_had_nonzero) {
+			upload_motion = true;
+			motion_upload_count = std::min(std::max(max_eid + 1u, 1u), kMaxDynamicInstances);
+			if (impl->motion_had_nonzero && !any_motion) {
+				// Clear full range once when all motion stops (or after clear_instances)
+				motion_upload_count = kMaxDynamicInstances;
+			}
+		}
+		impl->motion_had_nonzero = any_motion;
 	}
 
 	if (upload_ops) {
@@ -1059,6 +1153,9 @@ bool HFSceneManager::sync_and_record_tile_cull(
 			p_cmd_list << impl->instances_buf.view(0u, inst_cnt).copy_from(impl->host_instances.data());
 		}
 		p_cmd_list << impl->inst_id_to_idx_buf.copy_from(impl->host_id_to_idx.data());
+	}
+	if (upload_motion && motion_upload_count > 0u) {
+		p_cmd_list << impl->instance_motion_buf.view(0u, motion_upload_count).copy_from(impl->host_motion.data());
 	}
 
 	// Always clear screen tile counts (cost ~0.004ms) so Pass 1 safely sees 0 when inst_cnt == 0.
@@ -1106,6 +1203,7 @@ HFSceneGpuView HFSceneManager::get_gpu_view() const noexcept {
 		v.blueprints_buf = &impl->blueprints_buf;
 		v.instances_buf = &impl->instances_buf;
 		v.inst_id_to_idx_buf = &impl->inst_id_to_idx_buf;
+		v.instance_motion_buf = &impl->instance_motion_buf;
 		v.tile_counts_buf = &impl->tile_counts_buf;
 		v.tile_lists_buf = &impl->tile_lists_buf;
 		v.local_brick_sdf = &impl->local_brick_sdf;
@@ -1174,6 +1272,7 @@ void HFSceneManager::release() noexcept {
 	impl->blueprints_buf = {};
 	impl->instances_buf = {};
 	impl->inst_id_to_idx_buf = {};
+	impl->instance_motion_buf = {};
 	impl->projected_buf = {};
 	impl->tile_counts_buf = {};
 	impl->tile_lists_buf = {};

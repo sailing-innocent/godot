@@ -831,6 +831,7 @@ void HFLuisaRenderer::_dispatch_frame_rt(float p_time_sec, bool p_synchronize) {
 			meta.dirty_bricks = ws.dirty_bricks_last;
 			meta.visible_bricks = ws.active_bricks_total;
 			meta.vram_total_mb = ws.vram_total_mb + gbuffer_pipeline.get_vram_gbuffer_mb() + scene_manager.get_stats().vram_scene_mb;
+			meta.expected_queries = 8u;
 			markers.user = &gpu_profiler;
 			markers.slot = gpu_profiler.begin_frame(meta);
 			markers.begin_cmd = &hf_profiler_begin_cb;
@@ -848,7 +849,8 @@ void HFLuisaRenderer::_dispatch_frame_rt(float p_time_sec, bool p_synchronize) {
 				s2_snap,
 				f_idx,
 				marker_ptr,
-				p_synchronize);
+				p_synchronize,
+				&shared_output_state.output_write_pass_active);
 		shared_output_state.output_write_pass_active.store(false, std::memory_order_release);
 		if (p_synchronize && gpu_profiler.is_valid()) {
 			gpu_profiler.harvest_ready(true);
@@ -1039,7 +1041,10 @@ void HFLuisaRenderer::_rt_export_json(const String &p_path) {
 			MutexLock lock(params_mtx);
 			svar = spike2_params.scene_variant;
 		}
-		if (svar == 5u) {
+		if (svar == 6u) {
+			extra.spike_id = "spike-06";
+			extra.scene_id = "ts_06_playable_bridge_arena";
+		} else if (svar == 5u) {
 			extra.spike_id = "spike-05";
 			extra.scene_id = "ts_05_semantic_deformation_theater";
 		} else if (svar == 3u || svar == 4u) {
@@ -1628,12 +1633,14 @@ Dictionary HFLuisaRenderer::_build_perf_dict_locked() const {
 	d["base_shading_ms"] = stat_summary_to_dict(r.base_shading_ms);
 	d["debug_present_ms"] = stat_summary_to_dict(r.debug_present_ms);
 	d["shading_present_ms"] = stat_summary_to_dict(r.shading_present_ms);
+	d["spatial_query_ms"] = stat_summary_to_dict(r.spatial_query_ms);
 	d["latest_gpu_ms"] = r.latest.total_gpu_ms;
 	d["latest_dirty_ms"] = r.latest.dirty_brick_rebuild_ms;
 	d["latest_primary_ms"] = r.latest.primary_visibility_ms;
 	d["latest_base_shading_ms"] = r.latest.base_shading_ms;
 	d["latest_present_ms"] = r.latest.debug_present_ms;
 	d["latest_shading_ms"] = r.latest.shading_present_ms;
+	d["latest_query_ms"] = r.latest.spatial_query_ms;
 	d["rtx3060_1080p_est_ms"] = r.total_gpu_ms.p95 * 1.35;
 	return d;
 }
@@ -1967,7 +1974,7 @@ Dictionary HFLuisaRenderer::probe_seam_continuity() {
 
 void HFLuisaRenderer::set_world_variant(int p_variant) {
 	MutexLock lock(params_mtx);
-	spike2_params.scene_variant = static_cast<uint32_t>(CLAMP(p_variant, 0, 5));
+	spike2_params.scene_variant = static_cast<uint32_t>(CLAMP(p_variant, 0, 6));
 }
 
 bool HFLuisaRenderer::register_blueprint(const String &p_id, const Dictionary &p_ir_dict) {
@@ -2827,6 +2834,328 @@ Array HFLuisaRenderer::measure_roi_frame_diff(const Array &p_roi_rects, const Ar
 	return roi_diff_result_cache;
 }
 
+// ---- Spike 6 · Bidirectional Spatial Queries, Zero-Stall Ring & Universal sim_time_scale ----
+
+void HFLuisaRenderer::request_screen_pick(const Array &p_coords, bool p_normalized_uv) {
+	std::vector<hf::HFScreenPickReqPod> reqs;
+	const int n = MIN(p_coords.size(), int(hf::kMaxScreenPicks));
+	reqs.reserve(static_cast<size_t>(n));
+	for (int i = 0; i < n; ++i) {
+		hf::HFScreenPickReqPod r;
+		r.normalized_uv = p_normalized_uv;
+		Variant v = p_coords[i];
+		if (v.get_type() == Variant::VECTOR2 || v.get_type() == Variant::VECTOR2I) {
+			Vector2 pt = v;
+			r.x = pt.x;
+			r.y = pt.y;
+		} else if (v.get_type() == Variant::DICTIONARY) {
+			Dictionary d = v;
+			if (d.has("pos")) {
+				Vector2 pt = d["pos"];
+				r.x = pt.x;
+				r.y = pt.y;
+			} else if (d.has("uv")) {
+				Vector2 pt = d["uv"];
+				r.x = pt.x;
+				r.y = pt.y;
+				r.normalized_uv = true;
+			} else {
+				r.x = float(d.get("x", 0.0f));
+				r.y = float(d.get("y", 0.0f));
+			}
+			if (d.has("normalized_uv")) {
+				r.normalized_uv = bool(d["normalized_uv"]);
+			}
+		} else if (v.get_type() == Variant::ARRAY) {
+			Array a = v;
+			if (a.size() >= 2) {
+				r.x = float(a[0]);
+				r.y = float(a[1]);
+			}
+		}
+		reqs.push_back(r);
+	}
+	gbuffer_pipeline.request_screen_picks(reqs);
+}
+
+Array HFLuisaRenderer::consume_screen_pick_results() {
+	uint64_t seq = 0u;
+	std::vector<hf::HFScreenPickOutPod> res = gbuffer_pipeline.consume_screen_pick_results(&seq);
+	Array arr;
+	arr.resize(static_cast<int>(res.size()));
+	for (size_t i = 0; i < res.size(); ++i) {
+		const hf::HFScreenPickOutPod &r = res[i];
+		Dictionary d;
+		d["hit"] = r.hit;
+		d["depth"] = r.depth;
+		d["world_pos"] = Vector3(r.world_pos[0], r.world_pos[1], r.world_pos[2]);
+		d["normal"] = Vector3(r.normal[0], r.normal[1], r.normal[2]);
+		d["entity_id"] = static_cast<int>(r.entity_id);
+		d["part_id"] = static_cast<int>(r.part_id);
+		d["mat_id"] = static_cast<int>(r.mat_id);
+		d["wetness"] = r.wetness;
+		d["thermal"] = r.thermal;
+		d["snow_frost"] = r.snow_frost;
+		d["paint_cover"] = r.paint_cover;
+		d["shelter_factor"] = r.shelter_factor;
+		d["seq"] = static_cast<int64_t>(seq);
+		arr[static_cast<int>(i)] = d;
+	}
+	return arr;
+}
+
+void HFLuisaRenderer::request_raycasts(const Array &p_rays) {
+	std::vector<hf::HFRaycastReqPod> reqs;
+	const int n = MIN(p_rays.size(), int(hf::kMaxRaycasts));
+	reqs.reserve(static_cast<size_t>(n));
+	for (int i = 0; i < n; ++i) {
+		if (p_rays[i].get_type() != Variant::DICTIONARY) {
+			continue;
+		}
+		Dictionary d = p_rays[i];
+		hf::HFRaycastReqPod r;
+		if (d.has("origin")) extract_vec3(d["origin"], r.origin, 0.0f, 1.0f, 0.0f);
+		if (d.has("dir")) extract_vec3(d["dir"], r.dir, 0.0f, -1.0f, 0.0f);
+		if (d.has("max_dist")) r.max_dist = MAX(float(d["max_dist"]), 0.05f);
+		if (d.has("ignore_entity_id")) r.ignore_entity_id = static_cast<uint32_t>(MAX(int(d["ignore_entity_id"]), 0));
+		if (d.has("layer_mask")) r.layer_mask = static_cast<uint32_t>(MAX(int(d["layer_mask"]), 0));
+		reqs.push_back(r);
+	}
+	gbuffer_pipeline.request_raycasts(reqs);
+}
+
+Array HFLuisaRenderer::consume_raycast_results() {
+	uint64_t seq = 0u;
+	std::vector<hf::HFRaycastOutPod> res = gbuffer_pipeline.consume_raycast_results(&seq);
+	Array arr;
+	arr.resize(static_cast<int>(res.size()));
+	for (size_t i = 0; i < res.size(); ++i) {
+		const hf::HFRaycastOutPod &r = res[i];
+		Dictionary d;
+		d["hit"] = r.hit;
+		d["t"] = r.t;
+		d["world_pos"] = Vector3(r.world_pos[0], r.world_pos[1], r.world_pos[2]);
+		d["normal"] = Vector3(r.normal[0], r.normal[1], r.normal[2]);
+		d["entity_id"] = static_cast<int>(r.entity_id);
+		d["part_id"] = static_cast<int>(r.part_id);
+		d["mat_id"] = static_cast<int>(r.mat_id);
+		d["seq"] = static_cast<int64_t>(seq);
+		arr[static_cast<int>(i)] = d;
+	}
+	return arr;
+}
+
+void HFLuisaRenderer::request_surface_probes(const Array &p_probes) {
+	std::vector<hf::HFSurfaceProbeReqPod> reqs;
+	const int n = MIN(p_probes.size(), int(hf::kMaxSurfaceProbes));
+	reqs.reserve(static_cast<size_t>(n));
+	for (int i = 0; i < n; ++i) {
+		hf::HFSurfaceProbeReqPod r;
+		Variant v = p_probes[i];
+		if (v.get_type() == Variant::DICTIONARY) {
+			Dictionary d = v;
+			if (d.has("world_pos")) extract_vec3(d["world_pos"], r.world_pos);
+			else if (d.has("pos")) extract_vec3(d["pos"], r.world_pos);
+			if (d.has("ignore_entity_id")) r.ignore_entity_id = static_cast<uint32_t>(MAX(int(d["ignore_entity_id"]), 0));
+			if (d.has("layer_mask")) r.layer_mask = static_cast<uint32_t>(MAX(int(d["layer_mask"]), 0));
+		} else {
+			extract_vec3(v, r.world_pos);
+		}
+		reqs.push_back(r);
+	}
+	gbuffer_pipeline.request_surface_probes(reqs);
+}
+
+Array HFLuisaRenderer::consume_surface_probe_results() {
+	uint64_t seq = 0u;
+	std::vector<hf::HFSurfaceProbeOutPod> res = gbuffer_pipeline.consume_surface_probe_results(&seq);
+	Array arr;
+	arr.resize(static_cast<int>(res.size()));
+	for (size_t i = 0; i < res.size(); ++i) {
+		const hf::HFSurfaceProbeOutPod &r = res[i];
+		Dictionary d;
+		d["sdf_dist"] = r.sdf_dist;
+		d["grad_normal"] = Vector3(r.grad_normal[0], r.grad_normal[1], r.grad_normal[2]);
+		d["mat_id"] = static_cast<int>(r.mat_id);
+		d["wetness"] = r.wetness;
+		d["thermal"] = r.thermal;
+		d["snow_frost"] = r.snow_frost;
+		d["dry_crack_scorch"] = r.dry_crack_scorch;
+		d["paint_cover"] = r.paint_cover;
+		d["water_depth"] = r.water_depth;
+		d["shelter_factor"] = r.shelter_factor;
+		d["nearest_entity_id"] = static_cast<int>(r.nearest_entity_id);
+		d["part_id"] = static_cast<int>(r.part_id);
+		d["seq"] = static_cast<int64_t>(seq);
+		arr[static_cast<int>(i)] = d;
+	}
+	return arr;
+}
+
+void HFLuisaRenderer::request_capsule_moves(const Array &p_capsules) {
+	std::vector<hf::HFCapsuleMoveReqPod> reqs;
+	const int n = MIN(p_capsules.size(), int(hf::kMaxCapsuleMoves));
+	reqs.reserve(static_cast<size_t>(n));
+	for (int i = 0; i < n; ++i) {
+		if (p_capsules[i].get_type() != Variant::DICTIONARY) {
+			continue;
+		}
+		Dictionary d = p_capsules[i];
+		hf::HFCapsuleMoveReqPod r;
+		if (d.has("pos")) extract_vec3(d["pos"], r.pos);
+		if (d.has("delta_move")) extract_vec3(d["delta_move"], r.delta_move);
+		if (d.has("radius")) r.radius = float(d["radius"]);
+		if (d.has("height")) r.height = float(d["height"]);
+		if (d.has("max_slope_deg")) r.max_slope_deg = float(d["max_slope_deg"]);
+		if (d.has("ignore_entity_id")) r.ignore_entity_id = static_cast<uint32_t>(MAX(int(d["ignore_entity_id"]), 0));
+		if (d.has("prev_standing_entity_id")) r.prev_standing_entity_id = static_cast<uint32_t>(MAX(int(d["prev_standing_entity_id"]), 0));
+		if (d.has("layer_mask")) r.layer_mask = static_cast<uint32_t>(MAX(int(d["layer_mask"]), 0));
+		if (d.has("req_tag")) r.req_tag = static_cast<uint32_t>(MAX(int(d["req_tag"]), 0));
+		reqs.push_back(r);
+	}
+	gbuffer_pipeline.request_capsule_moves(reqs);
+}
+
+Array HFLuisaRenderer::consume_capsule_move_results() {
+	uint64_t seq = 0u;
+	std::vector<hf::HFCapsuleMoveOutPod> res = gbuffer_pipeline.consume_capsule_move_results(&seq);
+	Array arr;
+	arr.resize(static_cast<int>(res.size()));
+	for (size_t i = 0; i < res.size(); ++i) {
+		const hf::HFCapsuleMoveOutPod &r = res[i];
+		Dictionary d;
+		d["resolved_pos"] = Vector3(r.resolved_pos[0], r.resolved_pos[1], r.resolved_pos[2]);
+		d["velocity_out"] = Vector3(r.velocity_out[0], r.velocity_out[1], r.velocity_out[2]);
+		d["grounded"] = r.grounded;
+		d["ground_normal"] = Vector3(r.ground_normal[0], r.ground_normal[1], r.ground_normal[2]);
+		d["standing_entity_id"] = static_cast<int>(r.standing_entity_id);
+		d["platform_delta_pos"] = Vector3(r.platform_delta_pos[0], r.platform_delta_pos[1], r.platform_delta_pos[2]);
+		d["platform_delta_yaw"] = r.platform_delta_yaw;
+		d["foot_mat_id"] = static_cast<int>(r.foot_mat_id);
+		d["foot_wetness"] = r.foot_wetness;
+		d["foot_thermal"] = r.foot_thermal;
+		d["foot_snow_frost"] = r.foot_snow_frost;
+		d["water_depth"] = r.water_depth;
+		d["foot_paint_cover"] = r.foot_paint_cover;
+		d["head_shelter_factor"] = r.head_shelter_factor;
+		d["req_tag"] = static_cast<int>(r.req_tag);
+		d["seq"] = static_cast<int64_t>(seq);
+		arr[static_cast<int>(i)] = d;
+	}
+	return arr;
+}
+
+void HFLuisaRenderer::request_area_coverage(const Array &p_regions) {
+	std::vector<hf::HFAreaCoverageReqPod> reqs;
+	const int n = MIN(p_regions.size(), int(hf::kMaxAreaRegions));
+	reqs.reserve(static_cast<size_t>(n));
+	for (int i = 0; i < n; ++i) {
+		if (p_regions[i].get_type() != Variant::DICTIONARY) {
+			continue;
+		}
+		Dictionary d = p_regions[i];
+		hf::HFAreaCoverageReqPod r;
+		if (d.has("center")) extract_vec3(d["center"], r.center);
+		if (d.has("radius")) r.radius_or_half_x = float(d["radius"]);
+		else if (d.has("half_x")) r.radius_or_half_x = float(d["half_x"]);
+		if (d.has("half_z")) r.half_z = float(d["half_z"]);
+		else r.half_z = r.radius_or_half_x;
+		if (d.has("step_m")) r.step_m = float(d["step_m"]);
+		if (d.has("y_band_half")) r.y_band_half = float(d["y_band_half"]);
+		if (d.has("shape")) {
+			Variant sv = d["shape"];
+			if (sv.get_type() == Variant::STRING || sv.get_type() == Variant::STRING_NAME) {
+				String s = String(sv).to_lower();
+				r.shape = (s == "aabb" || s == "box" || s == "rect") ? hf::HF_AREA_SHAPE_AABB : hf::HF_AREA_SHAPE_CIRCLE;
+			} else {
+				r.shape = static_cast<uint32_t>(CLAMP(int(sv), 0, 1));
+			}
+		}
+		reqs.push_back(r);
+	}
+	gbuffer_pipeline.request_area_coverage(reqs);
+}
+
+Array HFLuisaRenderer::consume_area_coverage_results() {
+	uint64_t seq = 0u;
+	std::vector<hf::HFAreaCoverageOutPod> res = gbuffer_pipeline.consume_area_coverage_results(&seq);
+	Array arr;
+	arr.resize(static_cast<int>(res.size()));
+	for (size_t i = 0; i < res.size(); ++i) {
+		const hf::HFAreaCoverageOutPod &r = res[i];
+		Dictionary d;
+		d["sample_count"] = static_cast<int>(r.sample_count);
+		d["paint_cover_ratio"] = r.paint_cover_ratio;
+		d["scorch_crust_ratio"] = r.scorch_crust_ratio;
+		d["mean_wetness"] = r.mean_wetness;
+		d["mean_thermal"] = r.mean_thermal;
+		d["mean_snow_frost"] = r.mean_snow_frost;
+		Dictionary mr;
+		mr["wasteland_earth"] = r.mat_ratios[0];
+		mr["live_clay"] = r.mat_ratios[1];
+		mr["porcelain"] = r.mat_ratios[2];
+		mr["kiln_brick"] = r.mat_ratios[3];
+		mr["iron_brass"] = r.mat_ratios[4];
+		mr["other"] = r.mat_ratios[5];
+		d["mat_ratios"] = mr;
+		d["seq"] = static_cast<int64_t>(seq);
+		arr[static_cast<int>(i)] = d;
+	}
+	return arr;
+}
+
+void HFLuisaRenderer::submit_gameplay_brush(const Dictionary &p_brush_dict) {
+	Dictionary mapped = p_brush_dict.duplicate();
+	if (mapped.has("type") && !mapped.has("op")) {
+		String t = String(mapped["type"]).to_lower();
+		if (t == "primer" || t == "paint" || t == "white_primer") {
+			mapped["op"] = "paint";
+			if (!mapped.has("paint_palette_idx")) mapped["paint_palette_idx"] = 0;
+		} else if (t == "dig" || t == "carve" || t == "sub") {
+			mapped["op"] = "sub";
+		} else if (t == "pile" || t == "mud" || t == "add" || t == "smin") {
+			mapped["op"] = "smin";
+		} else if (t == "heat" || t == "bake" || t == "fire") {
+			mapped["op"] = "heat";
+		} else if (t == "water" || t == "wet") {
+			mapped["op"] = "water";
+		} else if (t == "freeze" || t == "snow") {
+			mapped["op"] = "freeze";
+		} else if (t == "revert") {
+			mapped["op"] = "revert";
+		}
+	}
+	submit_voxel_brush(mapped);
+}
+
+void HFLuisaRenderer::set_sim_time_scale(float p_scale) {
+	gbuffer_pipeline.set_sim_time_scale(p_scale);
+}
+
+float HFLuisaRenderer::get_sim_time_scale() const {
+	return gbuffer_pipeline.get_sim_time_scale();
+}
+
+void HFLuisaRenderer::clear_spatial_queries() {
+	gbuffer_pipeline.clear_spatial_queries();
+}
+
+Dictionary HFLuisaRenderer::get_spatial_query_stats() const {
+	hf::HFSpatialQueryStatsPod s = gbuffer_pipeline.get_spatial_query_stats();
+	Dictionary d;
+	d["submitted_seq"] = static_cast<int64_t>(s.submitted_seq);
+	d["completed_seq"] = static_cast<int64_t>(s.completed_seq);
+	d["last_pick_count"] = static_cast<int>(s.last_pick_count);
+	d["last_ray_count"] = static_cast<int>(s.last_ray_count);
+	d["last_probe_count"] = static_cast<int>(s.last_probe_count);
+	d["last_capsule_count"] = static_cast<int>(s.last_capsule_count);
+	d["last_area_count"] = static_cast<int>(s.last_area_count);
+	d["last_cpu_consume_wait_ms"] = s.last_cpu_consume_wait_ms;
+	d["vram_query_mb"] = static_cast<int>(s.vram_query_mb);
+	d["compile_ms"] = s.compile_ms;
+	return d;
+}
+
 void HFLuisaRenderer::reset_profiler() {
 	if (!initialized) {
 		return;
@@ -2890,6 +3219,8 @@ Dictionary HFLuisaRenderer::get_stats() const {
 	d["gpu_base_shading_ms"] = r.latest.base_shading_ms;
 	d["gpu_present_ms"] = r.latest.debug_present_ms;
 	d["gpu_shading_ms"] = r.latest.shading_present_ms;
+	d["gpu_query_ms"] = r.latest.spatial_query_ms;
+	d["gpu_query_p99_ms"] = r.spatial_query_ms.p99;
 	d["gpu_frame_avg_ms"] = r.total_gpu_ms.avg;
 	d["gpu_frame_p95_ms"] = r.total_gpu_ms.p95;
 	d["gpu_frame_p99_ms"] = r.total_gpu_ms.p99;
@@ -3053,6 +3384,22 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_deformation_stats"), &HFLuisaRenderer::get_deformation_stats);
 	ClassDB::bind_method(D_METHOD("get_semantic_bus_stats"), &HFLuisaRenderer::get_semantic_bus_stats);
 	ClassDB::bind_method(D_METHOD("measure_roi_frame_diff", "roi_rects", "entity_filters", "reset_reference"), &HFLuisaRenderer::measure_roi_frame_diff, DEFVAL(Array()), DEFVAL(false));
+
+	ClassDB::bind_method(D_METHOD("request_screen_pick", "coords", "normalized_uv"), &HFLuisaRenderer::request_screen_pick, DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("consume_screen_pick_results"), &HFLuisaRenderer::consume_screen_pick_results);
+	ClassDB::bind_method(D_METHOD("request_raycasts", "rays"), &HFLuisaRenderer::request_raycasts);
+	ClassDB::bind_method(D_METHOD("consume_raycast_results"), &HFLuisaRenderer::consume_raycast_results);
+	ClassDB::bind_method(D_METHOD("request_surface_probes", "probes"), &HFLuisaRenderer::request_surface_probes);
+	ClassDB::bind_method(D_METHOD("consume_surface_probe_results"), &HFLuisaRenderer::consume_surface_probe_results);
+	ClassDB::bind_method(D_METHOD("request_capsule_moves", "capsules"), &HFLuisaRenderer::request_capsule_moves);
+	ClassDB::bind_method(D_METHOD("consume_capsule_move_results"), &HFLuisaRenderer::consume_capsule_move_results);
+	ClassDB::bind_method(D_METHOD("request_area_coverage", "regions"), &HFLuisaRenderer::request_area_coverage);
+	ClassDB::bind_method(D_METHOD("consume_area_coverage_results"), &HFLuisaRenderer::consume_area_coverage_results);
+	ClassDB::bind_method(D_METHOD("submit_gameplay_brush", "brush_dict"), &HFLuisaRenderer::submit_gameplay_brush);
+	ClassDB::bind_method(D_METHOD("set_sim_time_scale", "scale"), &HFLuisaRenderer::set_sim_time_scale);
+	ClassDB::bind_method(D_METHOD("get_sim_time_scale"), &HFLuisaRenderer::get_sim_time_scale);
+	ClassDB::bind_method(D_METHOD("clear_spatial_queries"), &HFLuisaRenderer::clear_spatial_queries);
+	ClassDB::bind_method(D_METHOD("get_spatial_query_stats"), &HFLuisaRenderer::get_spatial_query_stats);
 
 	ClassDB::bind_method(D_METHOD("reset_profiler"), &HFLuisaRenderer::reset_profiler);
 	ClassDB::bind_method(D_METHOD("get_stats"), &HFLuisaRenderer::get_stats);

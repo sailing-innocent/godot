@@ -212,6 +212,23 @@ public:
 	Dictionary get_semantic_bus_stats() const;
 	Array measure_roi_frame_diff(const Array &p_roi_rects, const Array &p_entity_filters = Array(), bool p_reset_reference = false);
 
+	// Spike 6 GPU<->GDScript Bidirectional Spatial Queries, Zero-Stall Ring & Universal Simulation Time Scale API
+	void request_screen_pick(const Array &p_coords, bool p_normalized_uv = false);
+	Array consume_screen_pick_results();
+	void request_raycasts(const Array &p_rays);
+	Array consume_raycast_results();
+	void request_surface_probes(const Array &p_probes);
+	Array consume_surface_probe_results();
+	void request_capsule_moves(const Array &p_capsules);
+	Array consume_capsule_move_results();
+	void request_area_coverage(const Array &p_regions);
+	Array consume_area_coverage_results();
+	void submit_gameplay_brush(const Dictionary &p_brush_dict);
+	void set_sim_time_scale(float p_scale);
+	float get_sim_time_scale() const;
+	void clear_spatial_queries();
+	Dictionary get_spatial_query_stats() const;
+
 	// GPU Timestamp Profiler & Benchmark API
 	void reset_profiler();
 	Dictionary get_stats() const;
