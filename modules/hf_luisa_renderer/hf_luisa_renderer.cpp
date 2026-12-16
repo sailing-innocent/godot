@@ -4,6 +4,7 @@
 
 #include "core/config/engine.h"
 #include "core/error/error_macros.h"
+#include "core/io/dir_access.h"
 #include "core/io/image.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
@@ -540,6 +541,20 @@ bool HFLuisaRenderer::_ensure_device_rt() {
 		ERR_FAIL_V_MSG(false, vformat("HFLuisaRenderer: Vulkan instance API version %d.%d.%d is below 1.3 (required by LuisaCompute).", VK_API_VERSION_MAJOR(negotiated_api_version), VK_API_VERSION_MINOR(negotiated_api_version), VK_API_VERSION_PATCH(negotiated_api_version)));
 	}
 
+	// Query real physical device Vulkan 1.2/1.3 features instead of hardcoding true (safe on non-NV GPUs/drivers).
+	VkPhysicalDeviceVulkan13Features vk13_feats = {};
+	vk13_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+	VkPhysicalDeviceVulkan12Features vk12_feats = {};
+	vk12_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+	vk12_feats.pNext = &vk13_feats;
+	VkPhysicalDeviceFeatures2 vk2_feats = {};
+	vk2_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+	vk2_feats.pNext = &vk12_feats;
+	vkGetPhysicalDeviceFeatures2(vk_physical_device, &vk2_feats);
+
+	ERR_FAIL_COND_V_MSG(vk13_feats.synchronization2 == VK_FALSE || vk12_feats.timelineSemaphore == VK_FALSE, false,
+			"HFLuisaRenderer: GPU/driver lacks mandatory Vulkan 1.3 synchronization2 or timelineSemaphore features.");
+
 	HFLuisaVulkanConfigExt::GodotVulkanHandles handles;
 	handles.instance = vk_instance;
 	handles.api_version = negotiated_api_version;
@@ -551,13 +566,26 @@ bool HFLuisaRenderer::_ensure_device_rt() {
 	handles.graphics_queue_family_index = queue_family;
 	handles.compute_queue_family_index = queue_family;
 	handles.copy_queue_family_index = queue_family;
-	handles.synchronization2 = true;
-	handles.timeline_semaphore = true;
-	handles.shader_storage_image_read_without_format = true;
-	handles.shader_storage_image_write_without_format = true;
+	handles.synchronization2 = (vk13_feats.synchronization2 == VK_TRUE);
+	handles.timeline_semaphore = (vk12_feats.timelineSemaphore == VK_TRUE);
+	handles.shader_storage_image_read_without_format = (vk2_feats.features.shaderStorageImageReadWithoutFormat == VK_TRUE);
+	handles.shader_storage_image_write_without_format = (vk2_feats.features.shaderStorageImageWriteWithoutFormat == VK_TRUE);
 
-	CharString exe_dir = OS::get_singleton()->get_executable_path().get_base_dir().utf8();
-	luisa_context = new Context(exe_dir.get_data());
+	// Keep runtime DLL search anchored at exe_dir, but route mutable Strict-XIR .cache/ to writable user data dir
+	// so read-only install folders (e.g. Steam Program Files) never fail cache writes or cold-recompile every boot.
+	String exe_dir_str = OS::get_singleton()->get_executable_path().get_base_dir();
+	String cache_dir_str = OS::get_singleton()->get_user_data_dir().path_join("luisa_cache");
+	if (DirAccess::make_dir_recursive_absolute(cache_dir_str) != OK || !DirAccess::dir_exists_absolute(cache_dir_str)) {
+		cache_dir_str = OS::get_singleton()->get_cache_path().path_join("HatFactory").path_join("luisa_cache");
+		DirAccess::make_dir_recursive_absolute(cache_dir_str);
+	}
+	CharString exe_dir = exe_dir_str.utf8();
+	CharString cache_dir = cache_dir_str.utf8();
+	if (DirAccess::dir_exists_absolute(cache_dir_str)) {
+		luisa_context = new Context(luisa::string_view(exe_dir.get_data()), luisa::string_view(cache_dir.get_data()));
+	} else {
+		luisa_context = new Context(exe_dir.get_data());
+	}
 
 	HFLuisaVulkanConfigExt *ext = new HFLuisaVulkanConfigExt(handles, &shared_output_state);
 	DeviceConfig config;

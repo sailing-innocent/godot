@@ -1479,11 +1479,12 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 			freeze_r = df.coat_state.w;
 		};
 
+		Float pixel_cone = clamp(t_hit / max(u.cam_ro_focal.w * f_res.y, 1.0f), 0.0f, 0.25f);
 		mat_lib::HFSurfaceBRDF surf = mat_lib::evaluate_material_brdf(
 				mat_id, pos, local_p, geom_nor, curv, is_dyn,
 				fwd_r0, fwd_r1, fwd_r2, eff_time,
 				dry_in, shell_in, kint_glow, g3a.y, sm_12fps, mat_buf,
-				ent_fp_phase, kint_wave, ck0, ck1, ck_cnt, freeze_r);
+				ent_fp_phase, kint_wave, ck0, ck1, ck_cnt, freeze_r, pixel_cone);
 
 		mat_lib::apply_env_material_modifier(
 				pos, geom_nor, view_dir, eff_time,
@@ -2125,23 +2126,59 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 		Float4 vol_s = lerp(lerp(v00, v10, qfr.x), lerp(v01, v11, qfr.x), qfr.y);
 		col = col * (1.0f - vol_s.w * 0.55f) + vol_s.xyz();
 
-		// 4. GPU Procedural Heavy Rain Slant Streaks (3D parallax layers!)
+		// 4. Depth-aware 3-Layer Rain Streaks + Exposed Wet Ground Splash Ripples
 		$if (rain > 0.05f) {
-			Float wind_x = eu.wind_csea_str.x * 0.18f + 0.14f;
+			Float wind_x = eu.wind_csea_str.x * 0.16f + 0.11f;
 			Float rain_acc = def(0.0f);
-			$for (rl, 2u) {
-				Float sc = ite(rl == 0u, 28.0f, 52.0f);
-				Float spd = ite(rl == 0u, 3.6f, 2.4f);
-				Float2 ruv = make_float2((uv.x + uv.y * wind_x) * sc * u.cam_right_aspect.w, uv.y * (sc * 0.18f) - t_sec * spd);
+			Float scene_d = ite(t_hit > 0.0f, t_scene, 140.0f);
+			$for (rl, 3u) {
+				Float layer_d = ite(rl == 0u, 5.5f, ite(rl == 1u, 14.0f, 30.0f));
+				Float depth_vis = smoothstep(layer_d * 0.55f, layer_d * 1.15f, scene_d);
+				Float sc = ite(rl == 0u, 22.0f, ite(rl == 1u, 42.0f, 72.0f));
+				Float spd = ite(rl == 0u, 3.8f, ite(rl == 1u, 2.7f, 1.9f));
+				Float2 ruv = make_float2((uv.x + uv.y * wind_x) * sc * u.cam_right_aspect.w, uv.y * (sc * 0.16f) - t_sec * spd);
 				Float2 cid = floor(ruv);
 				Float2 cf = fract(ruv);
 				Float h = mat_lib::hash31_f(make_float3(cid.x, cid.y, cast<float>(rl) * 13.7f));
-				Float x_line = 1.0f - smoothstep(0.0f, 0.07f, abs(cf.x - (0.2f + 0.6f * h)));
-				Float y_fade = smoothstep(0.0f, 0.25f, cf.y) * smoothstep(1.0f, 0.35f, cf.y);
-				rain_acc += x_line * y_fade * smoothstep(0.55f, 0.96f, h) * ite(rl == 0u, 0.55f, 0.35f);
+				Float x_line = 1.0f - smoothstep(0.0f, 0.045f, abs(cf.x - (0.2f + 0.6f * h)));
+				Float y_fade = smoothstep(0.0f, 0.22f, cf.y) * smoothstep(1.0f, 0.30f, cf.y);
+				Float w_l = ite(rl == 0u, 0.42f, ite(rl == 1u, 0.28f, 0.16f));
+				rain_acc += x_line * y_fade * smoothstep(0.62f, 0.97f, h) * w_l * depth_vis;
 			};
-			Float3 rain_col = lerp(eu.sky_hor_ao.xyz(), make_float3(0.75f, 0.84f, 0.92f), 0.55f);
-			col += rain_col * (rain_acc * rain * 0.38f);
+			Float3 rain_col = lerp(eu.sky_hor_ao.xyz(), make_float3(0.75f, 0.84f, 0.92f), 0.50f);
+			col += rain_col * (rain_acc * rain * 0.32f);
+
+			// World-space expanding raindrop splash rings on exposed horizontal ground
+			// (reconstruct surface normal cheaply from neighboring depth samples so Pass 2C ABI stays untouched)
+			$if (t_hit > 0.0f & t_scene < 32.0f) {
+				Float3 hit_p = ro + rd * t_scene;
+				UInt2 px_r = make_uint2(min(px.x + 1u, res.x - 1u), px.y);
+				UInt2 px_d = make_uint2(px.x, min(px.y + 1u, res.y - 1u));
+				Float t_r = in_depth.read(px_r).x;
+				Float t_d = in_depth.read(px_d).x;
+				Float2 uv_r = (make_float2(px_r) + 0.5f) / f_res;
+				Float2 ndc_r = make_float2((uv_r.x * 2.0f - 1.0f) * u.cam_right_aspect.w, 1.0f - uv_r.y * 2.0f);
+				Float3 rd_r = normalize(ndc_r.x * u.cam_right_aspect.xyz() + ndc_r.y * u.cam_up_tmax.xyz() + u.cam_ro_focal.w * u.cam_fwd_time.xyz());
+				Float2 uv_d = (make_float2(px_d) + 0.5f) / f_res;
+				Float2 ndc_d = make_float2((uv_d.x * 2.0f - 1.0f) * u.cam_right_aspect.w, 1.0f - uv_d.y * 2.0f);
+				Float3 rd_d = normalize(ndc_d.x * u.cam_right_aspect.xyz() + ndc_d.y * u.cam_up_tmax.xyz() + u.cam_ro_focal.w * u.cam_fwd_time.xyz());
+				Float3 p_r = ro + rd_r * ite(t_r > 0.0f, t_r, t_scene);
+				Float3 p_d = ro + rd_d * ite(t_d > 0.0f, t_d, t_scene);
+				Float3 cr = cross(p_d - hit_p, p_r - hit_p);
+				Float cr_len = length(cr);
+				Float up_dot = ite(cr_len > 1e-6f, abs(cr.y) / cr_len, 0.0f);
+				Float ground_mask = smoothstep(0.76f, 0.94f, up_dot) * smoothstep(32.0f, 10.0f, t_scene);
+				$if (ground_mask > 0.02f) {
+					Float2 rp = hit_p.xz() * 1.45f;
+					Float2 rc = floor(rp);
+					Float2 rf = fract(rp) - 0.5f;
+					Float rh = mat_lib::hash31_f(make_float3(rc.x, rc.y, 17.3f));
+					Float ph = fract(t_sec * (1.25f + 0.5f * rh) + rh);
+					Float r_dist = length(rf - (make_float2(rh, fract(rh * 7.13f)) - 0.5f) * 0.45f);
+					Float ring = smoothstep(0.045f, 0.0f, abs(r_dist - ph * 0.42f)) * (1.0f - ph) * smoothstep(0.0f, 0.12f, ph);
+					col += make_float3(0.55f, 0.64f, 0.72f) * (ring * ground_mask * rain * 0.26f);
+				};
+			};
 		};
 
 		// 5. GPU Procedural Falling Snowflakes (2 soft depth layers!)

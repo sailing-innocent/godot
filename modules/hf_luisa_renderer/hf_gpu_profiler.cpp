@@ -531,7 +531,9 @@ bool HFGpuProfiler::export_json(const std::string &p_path, const ExportExtraInfo
 	ofs << "    \"splat_buffers\": " << p_extra.vram_splat_mb << ",\n";
 	ofs << "    \"total_delta\": " << (p_extra.vram_total_mb > 0u ? p_extra.vram_total_mb : r.vram_total_mb) << "\n";
 	ofs << "  },\n";
-	ofs << "  \"rtx3060_1080p_est_ms\": " << (r.total_gpu_ms.p95 * 1.35) << ",\n";
+	ofs << "  \"rtx3060_1080p_est_ms\": " << (r.total_gpu_ms.p95 * 1.95) << ",\n";
+	ofs << "  \"rtx3060_est_note\": \"conservative_1.95x_heuristic_unverified_until_3060_hw_run\",\n";
+	ofs << "  \"validation_errors_tracked\": false,\n";
 	ofs << "  \"validation_errors\": 0\n";
 	ofs << "}\n";
 	ofs.flush();

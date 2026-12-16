@@ -205,26 +205,26 @@ inline luisa::compute::Float3 perturb_normal_from_grad(
 inline luisa::compute::Float eval_clay_fingerprint_height(
 		luisa::compute::Float3 lp,
 		luisa::compute::Float phase_seed,
-		luisa::compute::Float detail_scale) noexcept {
+		luisa::compute::Float detail_scale,
+		luisa::compute::Float hf_att = 1.0f) noexcept {
 	using namespace luisa::compute;
 	Float3 p = lp * detail_scale + make_float3(phase_seed * 1.73f, phase_seed * 0.91f, -phase_seed * 1.37f);
 
-	// 1. Macro hand-pinched clay waviness (breaks mathematical smoothness)
-	Float macro = (noise3_f(p * 11.5f) - 0.5f) * 0.55f;
+	// 1. Macro hand-pinched clay waviness (dominant handmade sculptural unevenness, low aliasing)
+	Float macro = (noise3_f(p * 8.5f) - 0.5f) * 0.68f;
 
-	// 2. Patchy thumb-pressed spiral fingerprints (3-5mm ridge rhythm)
-	Float3 cell = floor(p * 7.5f);
+	// 2. Patchy thumb-pressed organic ridges (softened & frequency-attenuated so closeups don't shimmer or look tattooed)
+	Float3 cell = floor(p * 6.5f);
 	Float3 cell_c = cell + 0.5f + (hash33_f(cell) - 0.5f) * 0.45f;
-	Float3 d_cell = p * 7.5f - cell_c;
+	Float3 d_cell = p * 6.5f - cell_c;
 	Float r_swirl = length(d_cell);
 	Float ang_swirl = atan2(d_cell.z + 0.35f * d_cell.y, d_cell.x + 1e-4f);
-	Float patch_mask = smoothstep(0.62f, 0.12f, r_swirl);
-	// Spiral ridge: sin(radial * 42 + angle + noise warp)
-	Float warp = noise3_f(p * 18.0f) * 2.2f;
-	Float ridge = sin(r_swirl * 38.0f + ang_swirl * 1.0f + warp) * patch_mask * 0.32f;
+	Float patch_mask = smoothstep(0.56f, 0.14f, r_swirl);
+	Float warp = noise3_f(p * 14.0f) * 2.4f;
+	Float ridge = sin(r_swirl * 26.0f + ang_swirl * 1.0f + warp) * patch_mask * (0.17f * hf_att);
 
-	// 3. Fine terracotta sand grog speckles
-	Float grog = (noise3_f(p * 62.0f) - 0.5f) * 0.24f;
+	// 3. Fine terracotta sand grog speckles (strongly band-limited by pixel_cone)
+	Float grog = (noise3_f(p * 48.0f) - 0.5f) * (0.18f * hf_att * hf_att);
 	return macro + ridge + grog;
 }
 
@@ -237,15 +237,17 @@ inline luisa::compute::Float3 proc_fingerprint_normal(
 		luisa::compute::Float3 fwd_r0,
 		luisa::compute::Float3 fwd_r1,
 		luisa::compute::Float3 fwd_r2,
-		luisa::compute::Bool is_dyn) noexcept {
+		luisa::compute::Bool is_dyn,
+		luisa::compute::Float pixel_cone = 0.0f) noexcept {
 	using namespace luisa::compute;
-	Float e = 0.0024f / max(detail_scale, 0.25f);
-	Float h0 = eval_clay_fingerprint_height(lp, phase_seed, detail_scale);
-	Float hx = eval_clay_fingerprint_height(lp + make_float3(e, 0.0f, 0.0f), phase_seed, detail_scale);
-	Float hy = eval_clay_fingerprint_height(lp + make_float3(0.0f, e, 0.0f), phase_seed, detail_scale);
-	Float hz = eval_clay_fingerprint_height(lp + make_float3(0.0f, 0.0f, e), phase_seed, detail_scale);
+	Float hf_att = 1.0f / (1.0f + pow(max(pixel_cone, 0.0f) * 95.0f, 1.75f));
+	Float e = max(0.0032f / max(detail_scale, 0.25f), pixel_cone * 0.72f);
+	Float h0 = eval_clay_fingerprint_height(lp, phase_seed, detail_scale, hf_att);
+	Float hx = eval_clay_fingerprint_height(lp + make_float3(e, 0.0f, 0.0f), phase_seed, detail_scale, hf_att);
+	Float hy = eval_clay_fingerprint_height(lp + make_float3(0.0f, e, 0.0f), phase_seed, detail_scale, hf_att);
+	Float hz = eval_clay_fingerprint_height(lp + make_float3(0.0f, 0.0f, e), phase_seed, detail_scale, hf_att);
 	Float3 grad = make_float3(hx - h0, hy - h0, hz - h0) / max(e, 1e-5f);
-	return perturb_normal_from_grad(nor_w, grad * 0.0045f, fwd_r0, fwd_r1, fwd_r2, is_dyn, strength);
+	return perturb_normal_from_grad(nor_w, grad * 0.0042f, fwd_r0, fwd_r1, fwd_r2, is_dyn, strength * (0.35f + 0.65f * hf_att));
 }
 
 // `proc_kintsugi_veins`: 3D Voronoi F2-F1 recessed fracture seams filled with warm kiln gold.
@@ -315,7 +317,8 @@ inline void proc_lacquer_coat(
 		luisa::compute::Float &io_metal,
 		luisa::compute::Float &io_cc,
 		luisa::compute::Float &io_cc_r,
-		luisa::compute::Float &io_porosity) noexcept {
+		luisa::compute::Float &io_porosity,
+		luisa::compute::Float pixel_cone = 0.0f) noexcept {
 	using namespace luisa::compute;
 
 	// Bold Paint-Guild layered splatter bands (Crimson #D92B2B / Fake Gold #F0B913 / Cobalt #1D63D4)
@@ -330,22 +333,28 @@ inline void proc_lacquer_coat(
 	Float3 paint_col = lerp(col_red, col_gold, m_gold);
 	paint_col = lerp(paint_col, col_blue, m_blue);
 
-	// Orange-peel micro undulation + gravity drip streaks (amplified by heat blistering!)
+	// Distinct thick cheap-paint texture: band-limited orange-peel + sluggish gravity drip ridges
+	// Intentionally broader, oilier sheen than crisp glass-glazed porcelain!
+	Float hf_att = 1.0f / (1.0f + pow(max(pixel_cone, 0.0f) * 85.0f, 1.75f));
 	Float heat_blister = 1.0f + smoothstep(0.62f, 0.95f, thermal) * 2.4f;
-	Float3 op_p = make_float3(lp.x * 28.0f, lp.y * 16.0f, lp.z * 28.0f);
-	Float e = 0.03f;
-	Float h0 = noise3_f(op_p) * 0.65f + sin(lp.x * 34.0f + noise3_f(lp * 12.0f) * 3.0f) * 0.25f;
-	Float hx = noise3_f(op_p + make_float3(e, 0.0f, 0.0f)) * 0.65f + sin((lp.x + 0.002f) * 34.0f + noise3_f(lp * 12.0f) * 3.0f) * 0.25f;
-	Float hy = noise3_f(op_p + make_float3(0.0f, e, 0.0f)) * 0.65f + sin(lp.x * 34.0f + noise3_f(lp * 12.0f) * 3.0f) * 0.25f;
-	Float hz = noise3_f(op_p + make_float3(0.0f, 0.0f, e)) * 0.65f + sin(lp.x * 34.0f + noise3_f(lp * 12.0f) * 3.0f) * 0.25f;
-	Float3 g_op = make_float3(hx - h0, hy - h0, hz - h0) * (3.2f * heat_blister);
+	Float3 op_p = make_float3(lp.x * 22.0f, lp.y * 13.0f, lp.z * 22.0f);
+	Float e = max(0.035f, pixel_cone * 12.0f);
+	Float drip_wave = sin(lp.x * 24.0f + noise3_f(lp * 10.0f) * 3.0f);
+	Float h0 = noise3_f(op_p) * 0.70f + drip_wave * (0.28f * hf_att);
+	Float hx = noise3_f(op_p + make_float3(e, 0.0f, 0.0f)) * 0.70f + sin((lp.x + 0.003f) * 24.0f + noise3_f(lp * 10.0f) * 3.0f) * (0.28f * hf_att);
+	Float hy = noise3_f(op_p + make_float3(0.0f, e, 0.0f)) * 0.70f + drip_wave * (0.28f * hf_att);
+	Float hz = noise3_f(op_p + make_float3(0.0f, 0.0f, e)) * 0.70f + drip_wave * (0.28f * hf_att);
+	Float3 g_op = make_float3(hx - h0, hy - h0, hz - h0) * (3.6f * heat_blister * (0.4f + 0.6f * hf_att));
 
-	io_albedo = paint_col;
-	io_nor = perturb_normal_from_grad(nor_w, g_op, fwd_r0, fwd_r1, fwd_r2, is_dyn, 0.28f);
-	io_rough = lerp(0.20f, 0.26f, m_gold);
-	io_metal = lerp(0.05f, 0.55f, m_gold);
-	io_cc = 1.0f;
-	io_cc_r = 0.058f;
+	// Thick paint-pooling tint darkening at color-band boundaries
+	Float band_lip = smoothstep(0.05f, 0.0f, abs(band_n - 0.59f)) + smoothstep(0.05f, 0.0f, abs(band_n - 0.29f));
+	io_albedo = paint_col * (1.0f - clamp(band_lip, 0.0f, 1.0f) * 0.16f);
+	io_nor = perturb_normal_from_grad(nor_w, g_op, fwd_r0, fwd_r1, fwd_r2, is_dyn, 0.38f);
+	// Clearly separate cheap thick lacquer (gummy 0.30..0.38 base + broad 0.135 clearcoat) from hard crisp porcelain glaze!
+	io_rough = clamp(lerp(0.30f, 0.38f, m_gold) + (1.0f - hf_att) * 0.10f, 0.24f, 0.58f);
+	io_metal = lerp(0.02f, 0.62f, m_gold);
+	io_cc = 0.94f;
+	io_cc_r = clamp(0.135f + (1.0f - hf_att) * 0.08f, 0.11f, 0.28f);
 	io_porosity = 0.0f;
 
 	// Chipped thick paint shell when shell_integrity < 0.99: reveals dark thick cross-section rim + dull raw grey clay core!
@@ -455,7 +464,8 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 		luisa::compute::Float4 crack0 = luisa::make_float4(0.0f),
 		luisa::compute::Float4 crack1 = luisa::make_float4(0.0f),
 		luisa::compute::UInt crack_count = 0u,
-		luisa::compute::Float freeze_ratio = 0.0f) noexcept {
+		luisa::compute::Float freeze_ratio = 0.0f,
+		luisa::compute::Float pixel_cone = 0.0f) noexcept {
 	using namespace luisa::compute;
 
 	UInt mid = min(mat_id, kMaxMaterials - 1u);
@@ -517,14 +527,15 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 		};
 	}
 	$elif (mid == uint(HF_AMAT_LIVE_CLAY)) {
-		// MAT_LIVE_CLAY: 3-scale handcrafted fingerprints + grog speckles + warm edge wear + optional Voronoi dry cracks
-		s.normal = proc_fingerprint_normal(geom_nor, sp, phase_seed, det_scale, 0.85f * det_str, fwd_r0, fwd_r1, fwd_r2, is_dyn);
-		Float grog_var = noise3_f(sp * (28.0f * det_scale));
+		// MAT_LIVE_CLAY: 3-scale handcrafted fingerprints (pixel_cone AA) + grog speckles + warm edge wear
+		Float clay_hf_att = 1.0f / (1.0f + pow(max(pixel_cone, 0.0f) * 90.0f, 1.75f));
+		s.normal = proc_fingerprint_normal(geom_nor, sp, phase_seed, det_scale, 0.85f * det_str, fwd_r0, fwd_r1, fwd_r2, is_dyn, pixel_cone);
+		Float grog_var = lerp(0.5f, noise3_f(sp * (28.0f * det_scale)), clay_hf_att);
 		Float clay_tone = fbm2_f(sp * (3.5f * det_scale));
 		// Subtle terracotta warmth & lighter ridge wear from finger handling
 		s.albedo = lerp(s.albedo * 0.90f, s.albedo * 1.12f, clay_tone) * (0.91f + 0.18f * curv);
 		s.albedo = lerp(s.albedo, s.albedo * 0.78f, smoothstep(0.76f, 0.92f, grog_var) * 0.45f);
-		s.roughness = clamp(s.roughness + (grog_var - 0.5f) * 0.12f, 0.18f, 0.95f);
+		s.roughness = clamp(s.roughness + (grog_var - 0.5f) * 0.12f + (1.0f - clay_hf_att) * 0.06f, 0.18f, 0.96f);
 
 		// Dry craze cracks & pale chalky edges when dry_crack > 0.02
 		$if (dry_crack_in > 0.02f) {
@@ -639,7 +650,7 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 		// MAT_KINTSUGI_CLAY: Aged terracotta clay + 3D Voronoi F2-F1 recessed warm kiln gold veins!
 		Float4 kv = proc_kintsugi_veins(sp, det_scale);
 		Float gold_m = kv.x;
-		Float3 clay_n = proc_fingerprint_normal(geom_nor, sp, phase_seed, det_scale * 0.9f, 0.55f * det_str, fwd_r0, fwd_r1, fwd_r2, is_dyn);
+		Float3 clay_n = proc_fingerprint_normal(geom_nor, sp, phase_seed, det_scale * 0.9f, 0.55f * det_str, fwd_r0, fwd_r1, fwd_r2, is_dyn, pixel_cone);
 		Float3 vein_n = perturb_normal_from_grad(clay_n, kv.yzw() * 0.12f, fwd_r0, fwd_r1, fwd_r2, is_dyn, 1.0f);
 
 		Float clay_var = fbm2_f(sp * (4.0f * det_scale));
@@ -665,7 +676,7 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 	$elif (mid == uint(HF_AMAT_GLOSS_LACQUER)) {
 		// MAT_GLOSS_LACQUER: Paint Guild garish thick lacquer + orange-peel + chipped shell cross-section!
 		proc_lacquer_coat(sp, shell_integrity_in, thermal_in, geom_nor, fwd_r0, fwd_r1, fwd_r2, is_dyn,
-				s.albedo, s.normal, s.roughness, s.metallic, s.clearcoat, s.clearcoat_rough, s.porosity);
+				s.albedo, s.normal, s.roughness, s.metallic, s.clearcoat, s.clearcoat_rough, s.porosity, pixel_cone);
 	}
 	$elif (mid == uint(HF_AMAT_BOTANICAL_GLAZE)) {
 		// MAT_BOTANICAL_GLAZE: Lush translucent green sprouts + ceramic wildflower petals & kiln-gold tips!
