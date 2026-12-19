@@ -5,7 +5,9 @@
 #include "core/config/engine.h"
 #include "core/error/error_macros.h"
 #include "core/io/dir_access.h"
+#include "core/io/file_access.h"
 #include "core/io/image.h"
+#include "core/io/json.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
@@ -204,6 +206,17 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 
 	if (p_dict.has("category")) {
 		r_bp.category = std::string(String(p_dict["category"]).utf8().get_data());
+	}
+	if (p_dict.has("bounds_local") && p_dict["bounds_local"].get_type() == Variant::ARRAY) {
+		Array bl = p_dict["bounds_local"];
+		if (bl.size() >= 6) {
+			r_bp.bounds_min[0] = float(bl[0]);
+			r_bp.bounds_min[1] = float(bl[1]);
+			r_bp.bounds_min[2] = float(bl[2]);
+			r_bp.bounds_max[0] = float(bl[3]);
+			r_bp.bounds_max[1] = float(bl[4]);
+			r_bp.bounds_max[2] = float(bl[5]);
+		}
 	}
 	if (p_dict.has("bounds_min")) {
 		extract_vec3(p_dict["bounds_min"], r_bp.bounds_min, -1.0f, -1.0f, -1.0f);
@@ -2017,14 +2030,20 @@ bool HFLuisaRenderer::register_blueprint(const String &p_id, const Dictionary &p
 		ERR_PRINT(vformat("HFLuisaRenderer::register_blueprint('%s') failed: %s", p_id, String::utf8(reg_err.c_str())));
 		return false;
 	}
+	String resolved_id = String::utf8(bp.blueprint_id.c_str());
+	blueprint_ir_cache[resolved_id] = p_ir_dict.duplicate(true);
 	return true;
 }
 
 Dictionary HFLuisaRenderer::reload_blueprint(const String &p_id, const Dictionary &p_ir_dict) {
+	uint64_t t0 = Time::get_singleton() ? Time::get_singleton()->get_ticks_usec() : 0u;
 	Dictionary out;
 	out["ok"] = false;
 	out["affected_instances"] = 0;
 	out["reload_ms"] = 0.0;
+	out["static_restamp_ms"] = 0.0;
+	out["total_hot_reload_ms"] = 0.0;
+	out["blueprint_id"] = p_id;
 	out["error"] = "";
 
 	hf::HFBlueprintPod bp;
@@ -2034,6 +2053,9 @@ Dictionary HFLuisaRenderer::reload_blueprint(const String &p_id, const Dictionar
 		ERR_PRINT(vformat("HFLuisaRenderer::reload_blueprint('%s') parse error: %s", p_id, parse_err));
 		return out;
 	}
+	String resolved_id = String::utf8(bp.blueprint_id.c_str());
+	out["blueprint_id"] = resolved_id;
+
 	uint32_t affected = 0u;
 	double ms = 0.0;
 	std::string reg_err;
@@ -2043,8 +2065,245 @@ Dictionary HFLuisaRenderer::reload_blueprint(const String &p_id, const Dictionar
 	out["reload_ms"] = ms;
 	if (!ok) {
 		out["error"] = String::utf8(reg_err.c_str());
+		return out;
 	}
+
+	blueprint_ir_cache[resolved_id] = p_ir_dict.duplicate(true);
+	double static_ms = _restamp_affected_static(resolved_id);
+	out["static_restamp_ms"] = static_ms;
+	if (Time::get_singleton()) {
+		out["total_hot_reload_ms"] = double(Time::get_singleton()->get_ticks_usec() - t0) / 1000.0;
+	} else {
+		out["total_hot_reload_ms"] = ms + static_ms;
+	}
+	last_reload_summary = out.duplicate(true);
 	return out;
+}
+
+void HFLuisaRenderer::_collect_hf_json_recursive(const String &p_dir_path, Vector<String> &r_paths) const {
+	Ref<DirAccess> dir = DirAccess::open(p_dir_path);
+	if (dir.is_null()) {
+		return;
+	}
+	dir->list_dir_begin();
+	String fname = dir->get_next();
+	while (!fname.is_empty()) {
+		if (!fname.begins_with(".")) {
+			String full = p_dir_path.path_join(fname);
+			if (dir->current_is_dir()) {
+				_collect_hf_json_recursive(full, r_paths);
+			} else if (fname.ends_with(".hf.json")) {
+				r_paths.push_back(full);
+			}
+		}
+		fname = dir->get_next();
+	}
+	dir->list_dir_end();
+}
+
+Dictionary HFLuisaRenderer::_load_blueprint_json_file(const String &p_res_path, String &r_err) const {
+	if (!FileAccess::exists(p_res_path)) {
+		r_err = vformat("file not found: %s", p_res_path);
+		return Dictionary();
+	}
+	Error err = OK;
+	String txt = FileAccess::get_file_as_string(p_res_path, &err);
+	if (err != OK) {
+		r_err = vformat("failed to read %s (err=%d)", p_res_path, int(err));
+		return Dictionary();
+	}
+	Ref<JSON> json;
+	json.instantiate();
+	if (json->parse(txt) != OK) {
+		r_err = vformat("JSON parse error in %s line %d: %s", p_res_path, json->get_error_line(), json->get_error_message());
+		return Dictionary();
+	}
+	Variant parsed = json->get_data();
+	if (parsed.get_type() != Variant::DICTIONARY) {
+		r_err = vformat("root JSON value is not a Dictionary in %s", p_res_path);
+		return Dictionary();
+	}
+	Dictionary d = parsed;
+	if (d.has("bounds_local") && d["bounds_local"].get_type() == Variant::ARRAY) {
+		Array bl = d["bounds_local"];
+		if (bl.size() >= 6) {
+			Array bmin;
+			bmin.push_back(float(bl[0]));
+			bmin.push_back(float(bl[1]));
+			bmin.push_back(float(bl[2]));
+			Array bmax;
+			bmax.push_back(float(bl[3]));
+			bmax.push_back(float(bl[4]));
+			bmax.push_back(float(bl[5]));
+			d["bounds_min"] = bmin;
+			d["bounds_max"] = bmax;
+		}
+	}
+	return d;
+}
+
+Dictionary HFLuisaRenderer::load_blueprint_file(const String &p_res_path, bool p_is_reload) {
+	Dictionary out;
+	out["ok"] = false;
+	out["path"] = p_res_path;
+	out["blueprint_id"] = "";
+	out["error"] = "";
+
+	String err;
+	Dictionary bp = _load_blueprint_json_file(p_res_path, err);
+	if (bp.is_empty()) {
+		out["error"] = err;
+		ERR_PRINT(vformat("HFLuisaRenderer::load_blueprint_file('%s'): %s", p_res_path, err));
+		return out;
+	}
+	String bp_id = String(bp.get("blueprint_id", ""));
+	if (bp_id.is_empty()) {
+		out["error"] = "missing blueprint_id";
+		ERR_PRINT(vformat("HFLuisaRenderer::load_blueprint_file('%s'): missing blueprint_id", p_res_path));
+		return out;
+	}
+
+	uint64_t mtime = FileAccess::get_modified_time(p_res_path);
+	blueprint_file_mtimes[p_res_path] = static_cast<int64_t>(mtime);
+	blueprint_path_to_id[p_res_path] = bp_id;
+	blueprint_id_to_path[bp_id] = p_res_path;
+
+	if (p_is_reload) {
+		Dictionary res = reload_blueprint(bp_id, bp);
+		res["path"] = p_res_path;
+		return res;
+	}
+	bool ok = register_blueprint(bp_id, bp);
+	out["ok"] = ok;
+	out["blueprint_id"] = bp_id;
+	return out;
+}
+
+Dictionary HFLuisaRenderer::load_blueprints_dir(const String &p_dir_path) {
+	Dictionary out;
+	Array ids;
+	int loaded = 0;
+	int failed = 0;
+
+	Ref<DirAccess> dir = DirAccess::open(p_dir_path);
+	if (dir.is_null()) {
+		ERR_PRINT(vformat("HFLuisaRenderer::load_blueprints_dir: cannot open %s", p_dir_path));
+		out["loaded"] = 0;
+		out["failed"] = 1;
+		out["ids"] = ids;
+		return out;
+	}
+
+	Vector<String> paths;
+	_collect_hf_json_recursive(p_dir_path, paths);
+	paths.sort();
+
+	for (int i = 0; i < paths.size(); ++i) {
+		Dictionary r = load_blueprint_file(paths[i], false);
+		if (bool(r.get("ok", false))) {
+			loaded++;
+			ids.push_back(String(r.get("blueprint_id", "")));
+		} else {
+			failed++;
+		}
+	}
+	out["loaded"] = loaded;
+	out["failed"] = failed;
+	out["ids"] = ids;
+	return out;
+}
+
+Array HFLuisaRenderer::poll_blueprint_hot_reload() {
+	Array reloaded;
+	Array keys = blueprint_file_mtimes.keys();
+	for (int i = 0; i < keys.size(); ++i) {
+		String path = String(keys[i]);
+		if (!FileAccess::exists(path)) {
+			continue;
+		}
+		int64_t cur_mtime = static_cast<int64_t>(FileAccess::get_modified_time(path));
+		if (cur_mtime != int64_t(blueprint_file_mtimes[path])) {
+			Dictionary r = load_blueprint_file(path, true);
+			if (bool(r.get("ok", false))) {
+				reloaded.push_back(r);
+			}
+		}
+	}
+	return reloaded;
+}
+
+Dictionary HFLuisaRenderer::reload_all_blueprints() {
+	uint64_t t0 = Time::get_singleton() ? Time::get_singleton()->get_ticks_usec() : 0u;
+	int count = 0;
+	Array keys = blueprint_file_mtimes.keys();
+	for (int i = 0; i < keys.size(); ++i) {
+		String path = String(keys[i]);
+		if (FileAccess::exists(path)) {
+			Dictionary r = load_blueprint_file(path, true);
+			if (bool(r.get("ok", false))) {
+				count++;
+			}
+		}
+	}
+	Dictionary out;
+	out["reloaded_count"] = count;
+	out["total_ms"] = Time::get_singleton() ? (double(Time::get_singleton()->get_ticks_usec() - t0) / 1000.0) : 0.0;
+	return out;
+}
+
+bool HFLuisaRenderer::has_blueprint(const String &p_id) const {
+	return scene_manager.has_blueprint(std::string(p_id.utf8().get_data()));
+}
+
+Array HFLuisaRenderer::list_blueprint_ids() const {
+	Array ids = blueprint_ir_cache.keys();
+	ids.sort();
+	return ids;
+}
+
+Dictionary HFLuisaRenderer::get_blueprint_dict(const String &p_id) const {
+	if (blueprint_ir_cache.has(p_id)) {
+		Dictionary d = blueprint_ir_cache[p_id];
+		return d.duplicate(true);
+	}
+	return Dictionary();
+}
+
+Dictionary HFLuisaRenderer::get_last_reload_summary() const {
+	return last_reload_summary.duplicate(true);
+}
+
+void HFLuisaRenderer::clear_static_stamps() {
+	static_stamp_records.clear();
+}
+
+double HFLuisaRenderer::_restamp_affected_static(const String &p_blueprint_id) {
+	if (!initialized || static_stamp_records.is_empty()) {
+		return 0.0;
+	}
+	Vector<StaticStampRecord> affected;
+	for (int i = 0; i < static_stamp_records.size(); ++i) {
+		if (static_stamp_records[i].blueprint_id == p_blueprint_id) {
+			affected.push_back(static_stamp_records[i]);
+		}
+	}
+	if (affected.is_empty()) {
+		return 0.0;
+	}
+	double total_ms = 0.0;
+	// Pass 1: revert affected footprints back to clean base terrain
+	for (int i = 0; i < affected.size(); ++i) {
+		const StaticStampRecord &s = affected[i];
+		Dictionary r1 = _stamp_blueprint_to_world_internal(s.blueprint_id, s.pos, s.rot_deg, s.scale, s.combine_op, s.smooth_k, s.mat_override, true, false);
+		total_ms += double(r1.get("stamp_ms", 0.0));
+	}
+	// Pass 2: re-stamp updated blueprint IR into those footprints
+	for (int i = 0; i < affected.size(); ++i) {
+		const StaticStampRecord &s = affected[i];
+		Dictionary r2 = _stamp_blueprint_to_world_internal(s.blueprint_id, s.pos, s.rot_deg, s.scale, s.combine_op, s.smooth_k, s.mat_override, false, false);
+		total_ms += double(r2.get("stamp_ms", 0.0));
+	}
+	return total_ms;
 }
 
 int HFLuisaRenderer::spawn_instance(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg, float p_scale, int p_parent_id, const String &p_socket_name, int p_mat_override, int p_part_id, float p_smin_world_k) {
@@ -2102,7 +2361,7 @@ bool HFLuisaRenderer::attach_to_socket(int p_instance_id, int p_parent_id, const
 			MAX(p_scale, 0.01f));
 }
 
-Dictionary HFLuisaRenderer::stamp_blueprint_to_world(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg, float p_scale, const String &p_combine_op, float p_smooth_k, int p_mat_override, bool p_revert_only) {
+Dictionary HFLuisaRenderer::_stamp_blueprint_to_world_internal(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg, float p_scale, const String &p_combine_op, float p_smooth_k, int p_mat_override, bool p_revert_only, bool p_record_stamp) {
 	if (!initialized) {
 		Dictionary d;
 		d["ok"] = false;
@@ -2133,8 +2392,27 @@ Dictionary HFLuisaRenderer::stamp_blueprint_to_world(const String &p_blueprint_i
 	} else {
 		_rt_stamp_blueprint_to_world();
 	}
-	MutexLock lock(params_mtx);
-	return stamp_result_cache;
+	Dictionary res;
+	{
+		MutexLock lock(params_mtx);
+		res = stamp_result_cache.duplicate(true);
+	}
+	if (p_record_stamp && !p_revert_only && bool(res.get("ok", false))) {
+		StaticStampRecord rec;
+		rec.blueprint_id = p_blueprint_id;
+		rec.pos = p_pos;
+		rec.rot_deg = p_rot_deg;
+		rec.scale = p_scale;
+		rec.combine_op = p_combine_op;
+		rec.smooth_k = p_smooth_k;
+		rec.mat_override = p_mat_override;
+		static_stamp_records.push_back(rec);
+	}
+	return res;
+}
+
+Dictionary HFLuisaRenderer::stamp_blueprint_to_world(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg, float p_scale, const String &p_combine_op, float p_smooth_k, int p_mat_override, bool p_revert_only) {
+	return _stamp_blueprint_to_world_internal(p_blueprint_id, p_pos, p_rot_deg, p_scale, p_combine_op, p_smooth_k, p_mat_override, p_revert_only, !p_revert_only);
 }
 
 Dictionary HFLuisaRenderer::analyze_silhouette_metrics(int p_body_entity_id, int p_hat_entity_id) {
@@ -2778,6 +3056,46 @@ void HFLuisaRenderer::load_semantic_presets(const Dictionary &p_presets_dict) {
 	if (p_presets_dict.has("gear_jam_spark_count")) cfg.gear_jam_spark_count = static_cast<uint32_t>(CLAMP(int(p_presets_dict["gear_jam_spark_count"]), 1, 128));
 	if (p_presets_dict.has("plant_default_duration")) cfg.plant_default_duration = float(p_presets_dict["plant_default_duration"]);
 	gbuffer_pipeline.set_semantic_presets(cfg);
+	semantic_presets_cache = p_presets_dict.duplicate(true);
+}
+
+Dictionary HFLuisaRenderer::load_semantic_presets_file(const String &p_res_path) {
+	if (!FileAccess::exists(p_res_path)) {
+		ERR_PRINT(vformat("HFLuisaRenderer::load_semantic_presets_file: missing %s", p_res_path));
+		return Dictionary();
+	}
+	Error err = OK;
+	String txt = FileAccess::get_file_as_string(p_res_path, &err);
+	if (err != OK) {
+		ERR_PRINT(vformat("HFLuisaRenderer::load_semantic_presets_file: read error %d for %s", int(err), p_res_path));
+		return Dictionary();
+	}
+	Ref<JSON> json;
+	json.instantiate();
+	if (json->parse(txt) != OK || json->get_data().get_type() != Variant::DICTIONARY) {
+		ERR_PRINT(vformat("HFLuisaRenderer::load_semantic_presets_file: invalid JSON dictionary in %s", p_res_path));
+		return Dictionary();
+	}
+	semantic_presets_path = p_res_path;
+	semantic_presets_mtime = FileAccess::get_modified_time(p_res_path);
+	Dictionary parsed = json->get_data();
+	load_semantic_presets(parsed);
+	return semantic_presets_cache.duplicate(true);
+}
+
+bool HFLuisaRenderer::poll_semantic_presets_hot_reload() {
+	if (semantic_presets_path.is_empty() || !FileAccess::exists(semantic_presets_path)) {
+		return false;
+	}
+	uint64_t mtime = FileAccess::get_modified_time(semantic_presets_path);
+	if (mtime != semantic_presets_mtime) {
+		return !load_semantic_presets_file(semantic_presets_path).is_empty();
+	}
+	return false;
+}
+
+Dictionary HFLuisaRenderer::get_semantic_presets() const {
+	return semantic_presets_cache.duplicate(true);
 }
 
 int HFLuisaRenderer::spawn_debris_burst(const Dictionary &p_req_dict) {
@@ -3184,6 +3502,69 @@ Dictionary HFLuisaRenderer::get_spatial_query_stats() const {
 	return d;
 }
 
+Dictionary HFLuisaRenderer::project_world_to_screen_camera(const Vector3 &p_world_pos, const Vector3 &p_cam_target, float p_cam_yaw, float p_cam_pitch_deg, float p_cam_dist, const Vector2 &p_screen_size) const {
+	const float pitch_rad = CLAMP(p_cam_pitch_deg, 6.0f, 84.0f) * kDeg2Rad;
+	const float dist = CLAMP(p_cam_dist, 2.0f, 135.0f);
+	const float cp = std::cos(pitch_rad);
+	const float sp = std::sin(pitch_rad);
+	const float sy = std::sin(p_cam_yaw);
+	const float cy = std::cos(p_cam_yaw);
+
+	const Vector3 ro(
+			p_cam_target.x + sy * cp * dist,
+			p_cam_target.y + sp * dist,
+			p_cam_target.z + cy * cp * dist);
+	const Vector3 ww = (p_cam_target - ro).normalized();
+	Vector3 uu(-ww.z, 0.0f, ww.x);
+	if (uu.length_squared() < 1e-6f) {
+		uu = Vector3(1.0f, 0.0f, 0.0f);
+	} else {
+		uu.normalize();
+	}
+	const Vector3 vv = uu.cross(ww);
+	const Vector3 rel = p_world_pos - ro;
+	const float rz = rel.dot(ww);
+
+	Dictionary out;
+	if (rz <= 0.1f) {
+		out["visible"] = false;
+		out["pos"] = Vector2(-1000.0f, -1000.0f);
+		out["depth"] = rz;
+		return out;
+	}
+	const float sw = MAX(p_screen_size.x, 1.0f);
+	const float sh = MAX(p_screen_size.y, 1.0f);
+	const float aspect = sw / sh;
+	constexpr float focal = 1.85f;
+	const float ndc_x = (rel.dot(uu) * (focal / rz)) / aspect;
+	const float ndc_y = rel.dot(vv) * (focal / rz);
+	const float sx = (ndc_x * 0.5f + 0.5f) * sw;
+	const float sy_px = (0.5f - ndc_y * 0.5f) * sh;
+	out["visible"] = (sx >= -80.0f && sx <= sw + 80.0f && sy_px >= -80.0f && sy_px <= sh + 80.0f);
+	out["pos"] = Vector2(sx, sy_px);
+	out["depth"] = rz;
+	return out;
+}
+
+Dictionary HFLuisaRenderer::project_world_to_screen(const Vector3 &p_world_pos, const Vector2 &p_screen_size) const {
+	Vector3 cam_target;
+	float cam_yaw = 0.0f;
+	float cam_pitch_deg = 55.0f;
+	float cam_dist = 18.0f;
+	Vector2 scr = p_screen_size;
+	{
+		MutexLock lock(params_mtx);
+		cam_target = Vector3(spike2_params.camera_target_x, spike2_params.camera_target_y, spike2_params.camera_target_z);
+		cam_yaw = spike2_params.camera_yaw;
+		cam_pitch_deg = spike2_params.camera_pitch_deg;
+		cam_dist = spike2_params.camera_dist;
+		if (scr.x <= 0.0f || scr.y <= 0.0f) {
+			scr = Vector2(float(MAX(output_width, 1u)), float(MAX(output_height, 1u)));
+		}
+	}
+	return project_world_to_screen_camera(p_world_pos, cam_target, cam_yaw, cam_pitch_deg, cam_dist, scr);
+}
+
 void HFLuisaRenderer::reset_profiler() {
 	if (!initialized) {
 		return;
@@ -3379,6 +3760,15 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_world_variant", "variant"), &HFLuisaRenderer::set_world_variant);
 	ClassDB::bind_method(D_METHOD("register_blueprint", "id", "ir_dict"), &HFLuisaRenderer::register_blueprint);
 	ClassDB::bind_method(D_METHOD("reload_blueprint", "id", "ir_dict"), &HFLuisaRenderer::reload_blueprint);
+	ClassDB::bind_method(D_METHOD("load_blueprint_file", "res_path", "is_reload"), &HFLuisaRenderer::load_blueprint_file, DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("load_blueprints_dir", "dir_path"), &HFLuisaRenderer::load_blueprints_dir, DEFVAL(String("res://assets/dsl")));
+	ClassDB::bind_method(D_METHOD("poll_blueprint_hot_reload"), &HFLuisaRenderer::poll_blueprint_hot_reload);
+	ClassDB::bind_method(D_METHOD("reload_all_blueprints"), &HFLuisaRenderer::reload_all_blueprints);
+	ClassDB::bind_method(D_METHOD("has_blueprint", "id"), &HFLuisaRenderer::has_blueprint);
+	ClassDB::bind_method(D_METHOD("list_blueprint_ids"), &HFLuisaRenderer::list_blueprint_ids);
+	ClassDB::bind_method(D_METHOD("get_blueprint_dict", "id"), &HFLuisaRenderer::get_blueprint_dict);
+	ClassDB::bind_method(D_METHOD("get_last_reload_summary"), &HFLuisaRenderer::get_last_reload_summary);
+	ClassDB::bind_method(D_METHOD("clear_static_stamps"), &HFLuisaRenderer::clear_static_stamps);
 	ClassDB::bind_method(D_METHOD("spawn_instance", "blueprint_id", "pos", "rot_deg", "scale", "parent_id", "socket_name", "mat_override", "part_id", "smin_world_k"), &HFLuisaRenderer::spawn_instance, DEFVAL(Vector3()), DEFVAL(1.0f), DEFVAL(0), DEFVAL(String()), DEFVAL(-1), DEFVAL(0), DEFVAL(0.0f));
 	ClassDB::bind_method(D_METHOD("remove_instance", "instance_id"), &HFLuisaRenderer::remove_instance);
 	ClassDB::bind_method(D_METHOD("clear_instances"), &HFLuisaRenderer::clear_instances);
@@ -3405,6 +3795,9 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_entity_pose_params", "entity_id", "pose_dict"), &HFLuisaRenderer::set_entity_pose_params);
 	ClassDB::bind_method(D_METHOD("emit_semantic_event", "event_name", "payload"), &HFLuisaRenderer::emit_semantic_event, DEFVAL(Dictionary()));
 	ClassDB::bind_method(D_METHOD("load_semantic_presets", "presets_dict"), &HFLuisaRenderer::load_semantic_presets);
+	ClassDB::bind_method(D_METHOD("load_semantic_presets_file", "res_path"), &HFLuisaRenderer::load_semantic_presets_file, DEFVAL(String("res://src/dsl/semantics/semantic_presets.json")));
+	ClassDB::bind_method(D_METHOD("poll_semantic_presets_hot_reload"), &HFLuisaRenderer::poll_semantic_presets_hot_reload);
+	ClassDB::bind_method(D_METHOD("get_semantic_presets"), &HFLuisaRenderer::get_semantic_presets);
 	ClassDB::bind_method(D_METHOD("spawn_debris_burst", "req_dict"), &HFLuisaRenderer::spawn_debris_burst);
 	ClassDB::bind_method(D_METHOD("clear_debris"), &HFLuisaRenderer::clear_debris);
 	ClassDB::bind_method(D_METHOD("clear_semantics_and_deform"), &HFLuisaRenderer::clear_semantics_and_deform);
@@ -3428,6 +3821,8 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_sim_time_scale"), &HFLuisaRenderer::get_sim_time_scale);
 	ClassDB::bind_method(D_METHOD("clear_spatial_queries"), &HFLuisaRenderer::clear_spatial_queries);
 	ClassDB::bind_method(D_METHOD("get_spatial_query_stats"), &HFLuisaRenderer::get_spatial_query_stats);
+	ClassDB::bind_method(D_METHOD("project_world_to_screen", "world_pos", "screen_size"), &HFLuisaRenderer::project_world_to_screen, DEFVAL(Vector2()));
+	ClassDB::bind_method(D_METHOD("project_world_to_screen_camera", "world_pos", "cam_target", "cam_yaw", "cam_pitch_deg", "cam_dist", "screen_size"), &HFLuisaRenderer::project_world_to_screen_camera);
 
 	ClassDB::bind_method(D_METHOD("reset_profiler"), &HFLuisaRenderer::reset_profiler);
 	ClassDB::bind_method(D_METHOD("get_stats"), &HFLuisaRenderer::get_stats);

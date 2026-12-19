@@ -92,6 +92,28 @@ class HFLuisaRenderer : public Object {
 	Array roi_diff_result_cache;
 	hf::HFWorldStampPod pending_stamp_pod;
 
+	// DSL blueprint file registry, static stamp records & hot-reload state (pure engine capability)
+	struct StaticStampRecord {
+		String blueprint_id;
+		Vector3 pos;
+		Vector3 rot_deg;
+		float scale = 1.0f;
+		String combine_op = "smin";
+		float smooth_k = 0.14f;
+		int mat_override = -1;
+	};
+	Dictionary blueprint_file_mtimes;
+	Dictionary blueprint_path_to_id;
+	Dictionary blueprint_id_to_path;
+	Dictionary blueprint_ir_cache;
+	Vector<StaticStampRecord> static_stamp_records;
+	Dictionary last_reload_summary;
+
+	// Semantic presets file hot-reload state
+	String semantic_presets_path;
+	uint64_t semantic_presets_mtime = 0u;
+	Dictionary semantic_presets_cache;
+
 	bool initialized = false;
 	bool spike2_active = false;
 
@@ -105,6 +127,10 @@ private:
 	void _destroy_output_rt();
 	void _dispatch_frame_rt(float p_time_sec, bool p_synchronize);
 	Dictionary _build_perf_dict_locked() const;
+	void _collect_hf_json_recursive(const String &p_dir_path, Vector<String> &r_paths) const;
+	Dictionary _load_blueprint_json_file(const String &p_res_path, String &r_err) const;
+	Dictionary _stamp_blueprint_to_world_internal(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg, float p_scale, const String &p_combine_op, float p_smooth_k, int p_mat_override, bool p_revert_only, bool p_record_stamp);
+	double _restamp_affected_static(const String &p_blueprint_id);
 
 	// Render-thread callbacks invoked via RenderingServer::call_on_render_thread.
 	void _rt_initialize(int p_width, int p_height);
@@ -176,6 +202,15 @@ public:
 	void set_world_variant(int p_variant);
 	bool register_blueprint(const String &p_id, const Dictionary &p_ir_dict);
 	Dictionary reload_blueprint(const String &p_id, const Dictionary &p_ir_dict);
+	Dictionary load_blueprint_file(const String &p_res_path, bool p_is_reload = false);
+	Dictionary load_blueprints_dir(const String &p_dir_path = String("res://assets/dsl"));
+	Array poll_blueprint_hot_reload();
+	Dictionary reload_all_blueprints();
+	bool has_blueprint(const String &p_id) const;
+	Array list_blueprint_ids() const;
+	Dictionary get_blueprint_dict(const String &p_id) const;
+	Dictionary get_last_reload_summary() const;
+	void clear_static_stamps();
 	int spawn_instance(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg = Vector3(), float p_scale = 1.0f, int p_parent_id = 0, const String &p_socket_name = String(), int p_mat_override = -1, int p_part_id = 0, float p_smin_world_k = 0.0f);
 	bool remove_instance(int p_instance_id);
 	void clear_instances();
@@ -204,6 +239,9 @@ public:
 	void set_entity_pose_params(int p_entity_id, const Dictionary &p_pose_dict);
 	void emit_semantic_event(const String &p_event_name, const Dictionary &p_payload = Dictionary());
 	void load_semantic_presets(const Dictionary &p_presets_dict);
+	Dictionary load_semantic_presets_file(const String &p_res_path = String("res://src/dsl/semantics/semantic_presets.json"));
+	bool poll_semantic_presets_hot_reload();
+	Dictionary get_semantic_presets() const;
 	int spawn_debris_burst(const Dictionary &p_req_dict);
 	void clear_debris();
 	void clear_semantics_and_deform();
@@ -228,6 +266,8 @@ public:
 	float get_sim_time_scale() const;
 	void clear_spatial_queries();
 	Dictionary get_spatial_query_stats() const;
+	Dictionary project_world_to_screen(const Vector3 &p_world_pos, const Vector2 &p_screen_size = Vector2()) const;
+	Dictionary project_world_to_screen_camera(const Vector3 &p_world_pos, const Vector3 &p_cam_target, float p_cam_yaw, float p_cam_pitch_deg, float p_cam_dist, const Vector2 &p_screen_size) const;
 
 	// GPU Timestamp Profiler & Benchmark API
 	void reset_profiler();

@@ -393,6 +393,76 @@
 			<return type="Dictionary" />
 			<description>Returns Pass Q sequence counters, last batch sizes, CPU consume wait time (0.0 ms), VRAM footprint, and shader compile time.</description>
 		</method>
+		<method name="load_blueprint_file">
+			<return type="Dictionary" />
+			<param index="0" name="res_path" type="String" />
+			<param index="1" name="is_reload" type="bool" default="false" />
+			<description>Loads and registers (or hot-reloads) a single .hf.json pure-code SDF blueprint from disk.</description>
+		</method>
+		<method name="load_blueprints_dir">
+			<return type="Dictionary" />
+			<param index="0" name="dir_path" type="String" default="&quot;res://assets/dsl&quot;" />
+			<description>Recursively scans a directory for *.hf.json blueprints, parses them in C++, registers them into the SDF scene manager, and tracks file mtimes for hot reload.</description>
+		</method>
+		<method name="poll_blueprint_hot_reload">
+			<return type="Array" />
+			<description>Polls tracked *.hf.json files for mtime changes and incrementally hot-reloads modified blueprints (including two-pass static stamp restamping).</description>
+		</method>
+		<method name="reload_all_blueprints">
+			<return type="Dictionary" />
+			<description>Force reloads all tracked *.hf.json blueprints from disk and returns count and elapsed milliseconds.</description>
+		</method>
+		<method name="has_blueprint" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="id" type="String" />
+			<description>Returns true if the given blueprint ID is registered in the SDF scene manager.</description>
+		</method>
+		<method name="list_blueprint_ids" qualifiers="const">
+			<return type="Array" />
+			<description>Returns a sorted list of all registered blueprint IDs.</description>
+		</method>
+		<method name="get_blueprint_dict" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="id" type="String" />
+			<description>Returns a deep copy of the cached blueprint IR Dictionary for the given blueprint ID.</description>
+		</method>
+		<method name="get_last_reload_summary" qualifiers="const">
+			<return type="Dictionary" />
+			<description>Returns the summary Dictionary from the most recent blueprint hot reload.</description>
+		</method>
+		<method name="clear_static_stamps">
+			<return type="void" />
+			<description>Clears tracked static stamp records used for incremental two-pass static blueprint hot reload.</description>
+		</method>
+		<method name="load_semantic_presets_file">
+			<return type="Dictionary" />
+			<param index="0" name="res_path" type="String" default="&quot;res://src/dsl/semantics/semantic_presets.json&quot;" />
+			<description>Loads a semantic presets JSON file from disk, applies it to HFSemanticBus, and tracks its mtime for live hot reload.</description>
+		</method>
+		<method name="poll_semantic_presets_hot_reload">
+			<return type="bool" />
+			<description>Polls the tracked semantic presets JSON file for disk changes and hot-reloads it when modified.</description>
+		</method>
+		<method name="get_semantic_presets" qualifiers="const">
+			<return type="Dictionary" />
+			<description>Returns a deep copy of the currently loaded semantic presets Dictionary.</description>
+		</method>
+		<method name="project_world_to_screen" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="world_pos" type="Vector3" />
+			<param index="1" name="screen_size" type="Vector2" default="Vector2(0, 0)" />
+			<description>Projects a world-space point using the renderer's active orbit camera (focal=1.85), matching HFGBufferPipeline.</description>
+		</method>
+		<method name="project_world_to_screen_camera" qualifiers="const">
+			<return type="Dictionary" />
+			<param index="0" name="world_pos" type="Vector3" />
+			<param index="1" name="cam_target" type="Vector3" />
+			<param index="2" name="cam_yaw" type="float" />
+			<param index="3" name="cam_pitch_deg" type="float" />
+			<param index="4" name="cam_dist" type="float" />
+			<param index="5" name="screen_size" type="Vector2" />
+			<description>Projects a world-space point with explicit camera parameters using HFGBufferPipeline's exact focal=1.85 frustum math.</description>
+		</method>
 		<method name="submit_clay_brush">
 			<return type="void" />
 			<param index="0" name="pos" type="Vector3" />
