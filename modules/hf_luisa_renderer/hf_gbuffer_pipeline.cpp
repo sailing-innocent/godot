@@ -98,7 +98,12 @@ static inline HFSpike2Uniforms build_render_uniforms(
 	const float vvz = uux * wwy - uuy * wwx;
 
 	const float aspect = float(std::max(p_width, 1u)) / float(std::max(p_height, 1u));
-	u.cam_ro_focal = make_float4(rox, roy, roz, 1.85f);
+	float focal = 1.85f;
+	if (p_params.camera_fov_deg > 1.0f) {
+		const float half_fov_rad = std::clamp(p_params.camera_fov_deg, 18.0f, 68.0f) * 0.5f * (kPi / 180.0f);
+		focal = 1.0f / std::max(std::tan(half_fov_rad), 0.1f);
+	}
+	u.cam_ro_focal = make_float4(rox, roy, roz, focal);
 	u.cam_right_aspect = make_float4(uux, uuy, uuz, aspect);
 	u.cam_up_tmax = make_float4(vvx, vvy, vvz, 260.0f);
 	u.cam_fwd_time = make_float4(wwx, wwy, wwz, p_params.time_sec);
@@ -818,7 +823,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			UInt porous = ite(is_dense, 0u, 1u);
 			// Debris entity_id sits in reserved high range 0xFE000..0xFE1FF (part_id = 3)
 			UInt packed_entity = (0xFE000u | (best_debris_idx & 0x3FFu)) | (3u << 20u);
-			UInt packed_mat = (mat_id & 0xFFu) | ((porous & 0xFFu) << 8u) | (0u << 16u) | ((pal_idx & 0xFFu) << 20u) | (8u << 28u);
+			UInt packed_mat = (mat_id & 0xFFu) | (0u << 8u) | ((porous & 1u) << 15u) | (0u << 16u) | ((pal_idx & 0xFFu) << 20u) | (8u << 28u);
 			Float emissive_acc = ite(mat_id == uint(HF_AMAT_EMISSIVE_LAMP), 0.95f, 0.0f);
 			Float dry_sc = ite(dstyle == uint(HF_DEBRIS_BAKED_CRUST), 0.85f, 0.0f);
 			Float paint_c = ite(dstyle == uint(HF_DEBRIS_LACQUER_SHELL) & pal_idx > 0u, 0.82f, 0.0f);
@@ -892,7 +897,10 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			Float curv = clamp(0.5f - lap * 1.8f, 0.0f, 1.0f);
 
 			UInt mat_ov_enc = (inst.ids_meta.z >> 12u) & 0xFFu;
-			UInt mat_id = ite(mat_ov_enc > 0u, mat_ov_enc - 1u, cast<uint>(floor(best_dyn_mat + 0.5f)));
+			UInt raw_dyn_mat = cast<uint>(floor(best_dyn_mat + 0.5f));
+			UInt op_mat_id = raw_dyn_mat & 0xFFu;
+			UInt op_tint_id = (raw_dyn_mat >> 8u) & 0x7Fu;
+			UInt mat_id = ite(mat_ov_enc > 0u, mat_ov_enc - 1u, op_mat_id);
 			UInt part_id = inst.ids_meta.z & 0xFFFu;
 			UInt entity_id = inst.ids_meta.x & 0xFFFFFu;
 			UInt packed_entity = entity_id | (part_id << 20u);
@@ -900,12 +908,13 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			Bool is_dense = (mat_id == uint(HF_AMAT_PORCELAIN)) | (mat_id == uint(HF_AMAT_IRON_BRASS)) |
 					(mat_id == uint(HF_AMAT_GLOSS_LACQUER)) | (mat_id == uint(HF_AMAT_BOTANICAL_GLAZE)) |
 					(mat_id == uint(HF_AMAT_PRIMER_WHITE)) | (mat_id == uint(HF_AMAT_EMISSIVE_LAMP)) |
-					(mat_id == uint(HF_AMAT_GLASS_CONDUIT)) | (mat_id == uint(HF_AMAT_TAR_BLACK));
+					(mat_id == uint(HF_AMAT_GLASS_CONDUIT)) | (mat_id == uint(HF_AMAT_TAR_BLACK)) |
+					(mat_id == uint(HF_AMAT_CELADON_GLAZE)) | (mat_id == uint(HF_AMAT_GLOWING_EMBERS_KILN));
 			UInt porous = ite(is_dense, 0u, 1u);
 			UInt flags = 8u; // bit 3 = dynamic entity (tells Pass 2 local_pos is object-local!)
 			UInt ent_pal = cast<uint>(floor(df.coat_state.y + 0.5f)) & 0xFFu;
-			UInt packed_mat = (mat_id & 0xFFu) | ((porous & 0xFFu) << 8u) | (0u << 16u) | (ent_pal << 20u) | ((flags & 0xFu) << 28u);
-			Float emissive_acc = ite(mat_id == uint(HF_AMAT_EMISSIVE_LAMP), 0.92f, 0.0f);
+			UInt packed_mat = (mat_id & 0xFFu) | ((op_tint_id & 0x7Fu) << 8u) | ((porous & 1u) << 15u) | (0u << 16u) | (ent_pal << 20u) | ((flags & 0xFu) << 28u);
+			Float emissive_acc = ite((mat_id == uint(HF_AMAT_EMISSIVE_LAMP)) | (mat_id == uint(HF_AMAT_GLOWING_EMBERS_KILN)), 0.92f, 0.0f);
 
 			out_depth.write(px, make_float4(t_best, 0.0f, 0.0f, 0.0f));
 			out_entity.write(px, make_uint4(packed_entity, 0u, 0u, 0u));
@@ -937,7 +946,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 
 			// Porosity bit: earth(0), live_clay(1), kiln_brick(3) are porous; porcelain(2), iron(4) are dense/hydrophobic.
 			UInt porous = ite((mat_id == uint(HF_WMAT_PORCELAIN_SHARD)) | (mat_id == uint(HF_WMAT_IRON_TROUGH)), 0u, 1u);
-			UInt packed_mat = (mat_id & 0xFFu) | ((porous & 0xFFu) << 8u) | ((hit_c & 0xFu) << 16u) | ((palette_idx & 0xFFu) << 20u) | ((flags & 0xFu) << 28u);
+			UInt packed_mat = (mat_id & 0xFFu) | (0u << 8u) | ((porous & 1u) << 15u) | ((hit_c & 0xFu) << 16u) | ((palette_idx & 0xFFu) << 20u) | ((flags & 0xFu) << 28u);
 			// Static world entity_id = 0, part_or_socket_id = mat_id (Spike 3 writes entity_id > 0 for dynamic instances).
 			UInt packed_entity = (mat_id & 0xFFFu) << 20u;
 
@@ -947,7 +956,8 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			Float thermal = attr_b_lin.x;
 			Float dry_scorch = attr_b_lin.y;
 			Float shelter = ite((flags & kFlagSheltered) != 0u, 1.0f, 0.0f);
-			Float emissive_acc = smoothstep(0.76f, 1.0f, thermal);
+			// Only peak incandescent hearth cores emit directly; baked clay slabs emit strictly inside Voronoi cracks!
+			Float emissive_acc = smoothstep(0.88f, 1.0f, thermal);
 
 			out_depth.write(px, make_float4(t_hit, 0.0f, 0.0f, 0.0f));
 			out_entity.write(px, make_uint4(packed_entity, 0u, 0u, 0u));
@@ -1378,7 +1388,9 @@ void HFGBufferPipeline::dispatch_frame(
 			impl->gbuf2_local_pos, impl->gbuf2_mat_id, impl->gbuf3a_env_moist, impl->gbuf3b_coat_shelter,
 			impl->lit_hdr, u, p_width, p_height);
 	impl->lighting_atmo.record_pass2c_transparent_and_atmo(
-			cmd_list, gv, impl->gbuf0_depth, impl->lit_hdr, impl->lit_hdr_atmo, u, p_width, p_height);
+			cmd_list, gv, impl->gbuf0_depth, impl->gbuf1_normal_curv, impl->gbuf2_mat_id,
+			impl->gbuf3a_env_moist, impl->gbuf3b_coat_shelter,
+			impl->lit_hdr, impl->lit_hdr_atmo, u, p_width, p_height);
 	emit_mark(cmd_list, 5u, 0u, 0u, h_lit_atmo); // MARK_AFTER_SHADING
 
 	// ---- PASS 3: 5-LEVEL BLOOM + TILT-SHIFT DOF + AGX SOFT-SHOULDER + ACT GRADING + DEBUG OVERLAYS ----
@@ -1440,6 +1452,30 @@ void HFGBufferPipeline::set_material_desc(uint32_t p_mat_id, const HFMaterialDes
 void HFGBufferPipeline::reset_materials() {
 	if (impl) {
 		impl->lighting_atmo.reset_materials();
+	}
+}
+
+void HFGBufferPipeline::set_craft_tint(uint32_t p_tint_id, const HFCraftTintDescPod &p_desc) {
+	if (impl) {
+		impl->lighting_atmo.set_craft_tint(p_tint_id, p_desc);
+	}
+}
+
+void HFGBufferPipeline::reset_craft_tints() {
+	if (impl) {
+		impl->lighting_atmo.reset_craft_tints();
+	}
+}
+
+void HFGBufferPipeline::set_vfx_arcs(const std::vector<HFVfxArcPod> &p_arcs) {
+	if (impl) {
+		impl->lighting_atmo.set_vfx_arcs(p_arcs);
+	}
+}
+
+void HFGBufferPipeline::clear_vfx_arcs() {
+	if (impl) {
+		impl->lighting_atmo.clear_vfx_arcs();
 	}
 }
 
@@ -1853,6 +1889,10 @@ bool HFGBufferPipeline::is_ready() const noexcept { return false; }
 void HFGBufferPipeline::dispatch_frame(luisa::compute::Stream &, HFSparseVoxelField &, HFSceneManager &, luisa::compute::Image<float> &, uint32_t, uint32_t, const hf::HFSpike2Params &, uint64_t, const HFS2MarkerHooks *, bool) {}
 void HFGBufferPipeline::set_material_desc(uint32_t, const hf::HFMaterialDescPod &) {}
 void HFGBufferPipeline::reset_materials() {}
+void HFGBufferPipeline::set_craft_tint(uint32_t, const hf::HFCraftTintDescPod &) {}
+void HFGBufferPipeline::reset_craft_tints() {}
+void HFGBufferPipeline::set_vfx_arcs(const std::vector<hf::HFVfxArcPod> &) {}
+void HFGBufferPipeline::clear_vfx_arcs() {}
 void HFGBufferPipeline::set_lights(const std::vector<hf::HFLightDescPod> &) {}
 void HFGBufferPipeline::set_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &) {}
 void HFGBufferPipeline::set_global_env_state(const hf::HFGlobalEnvStatePod &) {}

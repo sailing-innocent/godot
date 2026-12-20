@@ -114,6 +114,10 @@ class HFLuisaRenderer : public Object {
 	uint64_t semantic_presets_mtime = 0u;
 	Dictionary semantic_presets_cache;
 
+	// Wave 1 Per-Op Craft Tint deduplication registry (slots 1..127 -> gbuf2_mat_id[8..14])
+	Dictionary craft_tint_key_to_id;
+	uint32_t next_craft_tint_slot = 1u;
+
 	bool initialized = false;
 	bool spike2_active = false;
 
@@ -131,6 +135,7 @@ private:
 	Dictionary _load_blueprint_json_file(const String &p_res_path, String &r_err) const;
 	Dictionary _stamp_blueprint_to_world_internal(const String &p_blueprint_id, const Vector3 &p_pos, const Vector3 &p_rot_deg, float p_scale, const String &p_combine_op, float p_smooth_k, int p_mat_override, bool p_revert_only, bool p_record_stamp);
 	double _restamp_affected_static(const String &p_blueprint_id);
+	uint32_t _intern_craft_tint(const Dictionary &p_op_dict);
 
 	// Render-thread callbacks invoked via RenderingServer::call_on_render_thread.
 	void _rt_initialize(int p_width, int p_height);
@@ -176,6 +181,7 @@ public:
 	// Camera & Gate 1A legacy whitebox params
 	void set_camera(float p_yaw, float p_pitch_deg, float p_dist);
 	void set_camera_target(float p_x, float p_y, float p_z);
+	void set_camera_fov(float p_fov_deg);
 	void set_whitebox_params(float p_wetness, float p_hat_tilt_deg, bool p_stop_motion_12fps, bool p_show_normals);
 
 	// Scene & Render Path selection (scene_mode: 0=Hero1C, 1=Stress150M, 2=Spike2 3-Cascade TS-02)
@@ -223,6 +229,10 @@ public:
 	// Spike 4 Materials, Lights, Env Volumes, 6-Preset Atmosphere, Post-Process & Look-Dev Diagnostics API
 	void set_material_desc(int p_mat_id, const Dictionary &p_desc);
 	void reset_materials();
+	void set_craft_tint(int p_tint_id, const Dictionary &p_desc);
+	void reset_craft_tints();
+	void set_vfx_arcs(const Array &p_arcs);
+	void clear_vfx_arcs();
 	void set_lights(const Array &p_lights);
 	void set_env_volumes(const Array &p_volumes);
 	void set_global_env_state(const Dictionary &p_env_dict);
@@ -267,7 +277,7 @@ public:
 	void clear_spatial_queries();
 	Dictionary get_spatial_query_stats() const;
 	Dictionary project_world_to_screen(const Vector3 &p_world_pos, const Vector2 &p_screen_size = Vector2()) const;
-	Dictionary project_world_to_screen_camera(const Vector3 &p_world_pos, const Vector3 &p_cam_target, float p_cam_yaw, float p_cam_pitch_deg, float p_cam_dist, const Vector2 &p_screen_size) const;
+	Dictionary project_world_to_screen_camera(const Vector3 &p_world_pos, const Vector3 &p_cam_target, float p_cam_yaw, float p_cam_pitch_deg, float p_cam_dist, const Vector2 &p_screen_size, float p_fov_deg = 0.0f) const;
 
 	// GPU Timestamp Profiler & Benchmark API
 	void reset_profiler();

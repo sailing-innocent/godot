@@ -13,7 +13,9 @@
 
 namespace hf {
 
-static constexpr uint32_t kMaxMaterials = 16u;
+static constexpr uint32_t kMaxMaterials = 24u;
+static constexpr uint32_t kMaxCraftTints = 128u;
+static constexpr uint32_t kMaxVfxArcs = 16u;
 static constexpr uint32_t kMaxLocalLights = 64u;
 static constexpr uint32_t kMaxLocalEnvVolumes = 128u;
 static constexpr uint32_t kMaxLightsPerTile = 16u;
@@ -127,6 +129,7 @@ struct HFAtmosphereParamsPod {
 	float fog_color[3] = { 0.72f, 0.46f, 0.30f };
 	float fog_density = 0.0095f;
 	float fog_height_falloff = 0.09f;
+	float fog_start_dist = 15.0f;          // Wave 1: near-field crystal-clear protection zone (eliminates foreground fog washout!)
 	float far_silhouette_preserve = 0.42f; // Preserves 55-160m landmark silhouette contrast
 
 	float godray_strength = 0.18f;
@@ -213,6 +216,30 @@ struct HFSurfaceSamplePod {
 	float eff_scorch = 0.0f;
 	float eff_shelter = 0.0f;
 	float out_rgb[3] = { 0.0f, 0.0f, 0.0f };
+};
+
+// Wave 1 / Spike 9 · Zero-VRAM-overhead Per-Op Craft Tint Descriptor (indexed by gbuf2_mat_id[8..14], 0 = identity)
+struct HFCraftTintDescPod {
+	float albedo[3] = { 1.0f, 1.0f, 1.0f }; // linear RGB tint or replacement color
+	float rough_delta = 0.0f;               // additive roughness offset (-0.5..+0.5)
+	float replace_mix = 0.0f;               // 0.0 = multiply tint, 1.0 = replace albedo cleanly
+	float emissive_boost = 0.0f;            // optional additive glow
+	float metallic_bias = 0.0f;             // optional additive metallic
+	float clearcoat_bias = 0.0f;            // optional additive clearcoat
+};
+
+// Wave 1 / Spike 8 · Living 3D GPU Kintsugi Energy Arc / Tether Primitive (rendered in Pass 2C + ground light in Pass 2B)
+struct HFVfxArcPod {
+	float p0[3] = { 0.0f, 0.8f, 0.0f };
+	float p1[3] = { 2.0f, 0.8f, 0.0f };
+	float sag_height = 0.24f;
+	float radius = 0.055f;
+	float core_color[3] = { 1.0f, 0.96f, 0.78f };
+	float halo_color[3] = { 1.0f, 0.68f, 0.16f };
+	float intensity = 2.8f;
+	float flow_speed = 3.4f;
+	float ground_light_strength = 1.0f;
+	uint32_t flags = 0u; // bit 0 = fiery scorching overdrive mode
 };
 
 // Default library & preset builders (implemented in hf_lighting_atmosphere.cpp)

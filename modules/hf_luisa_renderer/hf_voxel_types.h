@@ -159,6 +159,7 @@ struct HFSpike2Params {
 	float camera_yaw = 0.52f;
 	float camera_pitch_deg = 42.0f;
 	float camera_dist = 18.0f;
+	float camera_fov_deg = 0.0f; // <= 0 uses legacy focal=1.85; >0 computes focal = 1 / tan(fov_deg * 0.5)
 	float camera_target_x = 0.0f;
 	float camera_target_y = 0.4f;
 	float camera_target_z = 0.0f;

@@ -67,9 +67,13 @@ public:
 			bool p_synchronize = false,
 			std::atomic<bool> *p_output_write_active = nullptr);
 
-	// ---- Spike 4 Materials, Lights, Env Volumes, Atmosphere & Post Configuration ----
+	// ---- Spike 4 & Wave 1 Materials, Craft Tints, VFX Arcs, Lights, Env Volumes, Atmosphere & Post Configuration ----
 	void set_material_desc(uint32_t p_mat_id, const hf::HFMaterialDescPod &p_desc);
 	void reset_materials();
+	void set_craft_tint(uint32_t p_tint_id, const hf::HFCraftTintDescPod &p_desc);
+	void reset_craft_tints();
+	void set_vfx_arcs(const std::vector<hf::HFVfxArcPod> &p_arcs);
+	void clear_vfx_arcs();
 	void set_lights(const std::vector<hf::HFLightDescPod> &p_lights);
 	void set_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &p_volumes);
 	void set_global_env_state(const hf::HFGlobalEnvStatePod &p_env);

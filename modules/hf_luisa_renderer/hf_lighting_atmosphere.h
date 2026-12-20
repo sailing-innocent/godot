@@ -52,6 +52,10 @@ public:
 	// ---- Host Configuration API (thread-safe via internal mutex) ----
 	void set_material_desc(uint32_t p_mat_id, const hf::HFMaterialDescPod &p_desc);
 	void reset_materials();
+	void set_craft_tint(uint32_t p_tint_id, const hf::HFCraftTintDescPod &p_desc);
+	void reset_craft_tints();
+	void set_vfx_arcs(const std::vector<hf::HFVfxArcPod> &p_arcs);
+	void clear_vfx_arcs();
 	void set_lights(const std::vector<hf::HFLightDescPod> &p_lights);
 	void set_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &p_volumes);
 	void set_auto_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &p_auto_volumes);
@@ -106,11 +110,15 @@ public:
 			uint32_t p_width,
 			uint32_t p_height);
 
-	// Pass 2C: Quarter-res Volumetrics (God-Rays + Water-Fire Steam) + Full-res Transparent Glass/Water + 24h Sky/Starsea/Fog/Rain/Snow -> out_lit_atmo.
+	// Pass 2C: Quarter-res Volumetrics (God-Rays + Bottom-Lit Water-Fire Steam) + Full-res Transparent Glass/Water + Living Kintsugi Arcs + 24h Sky/Starsea/Fog/Dry-Gated Rain/Snow -> out_lit_atmo.
 	void record_pass2c_transparent_and_atmo(
 			luisa::compute::CommandList &p_cmd_list,
 			const hf::HFWorldGpuView &p_wv,
 			luisa::compute::Image<float> &p_gbuf0_depth,
+			luisa::compute::Image<float> &p_gbuf1_normal_curv,
+			luisa::compute::Image<uint32_t> &p_gbuf2_mat_id,
+			luisa::compute::Image<float> &p_gbuf3a,
+			luisa::compute::Image<float> &p_gbuf3b,
 			luisa::compute::Image<float> &p_in_lit_hdr,
 			luisa::compute::Image<float> &p_out_lit_atmo,
 			const HFSpike2Uniforms &p_u,

@@ -176,7 +176,7 @@ static uint32_t parse_variant_mat_id(const Variant &v, uint32_t p_default) {
 		return hf::parse_asset_mat_id(std::string(utf8.get_data()));
 	}
 	if (v.get_type() == Variant::INT || v.get_type() == Variant::FLOAT) {
-		return static_cast<uint32_t>(CLAMP(int(v), 0, 15));
+		return static_cast<uint32_t>(CLAMP(int(v), 0, int(hf::kMaxMaterials) - 1));
 	}
 	return p_default;
 }
@@ -192,7 +192,9 @@ static uint32_t parse_variant_combine_op(const Variant &v) {
 	return hf::HF_CSG_UNION;
 }
 
-static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, hf::HFBlueprintPod &r_bp, String &r_err) {
+using CraftTintResolverFn = uint32_t (*)(void *, const Dictionary &);
+
+static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, hf::HFBlueprintPod &r_bp, String &r_err, CraftTintResolverFn p_tint_fn = nullptr, void *p_tint_ctx = nullptr) {
 	r_bp = hf::HFBlueprintPod();
 	String bp_id = p_id;
 	if (bp_id.is_empty() && p_dict.has("blueprint_id")) {
@@ -320,6 +322,16 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 			op.mat_id = parse_variant_mat_id(od["mat"], r_bp.default_mat_id);
 		} else if (od.has("mat_id")) {
 			op.mat_id = parse_variant_mat_id(od["mat_id"], r_bp.default_mat_id);
+		}
+		// Wave 1 Per-Op Craft Tint: pack 7-bit tint_id (1..127) into op.mat_id[8..14]
+		if (od.has("tint_id")) {
+			uint32_t tid = static_cast<uint32_t>(CLAMP(int(od["tint_id"]), 0, int(hf::kMaxCraftTints) - 1));
+			op.mat_id = (op.mat_id & 0xFFu) | ((tid & 0x7Fu) << 8u);
+		} else if (p_tint_fn != nullptr && (od.has("tint") || od.has("rough_bias") || od.has("emissive_boost") || od.has("metallic_bias") || od.has("clearcoat_bias"))) {
+			uint32_t tid = p_tint_fn(p_tint_ctx, od);
+			if (tid > 0u) {
+				op.mat_id = (op.mat_id & 0xFFu) | ((tid & 0x7Fu) << 8u);
+			}
 		}
 
 		// Optional raw p0/p1/p2 arrays (for direct IR serialization)
@@ -1832,6 +1844,11 @@ void HFLuisaRenderer::set_camera_target(float p_x, float p_y, float p_z) {
 	spike2_params.camera_target_z = p_z;
 }
 
+void HFLuisaRenderer::set_camera_fov(float p_fov_deg) {
+	MutexLock lock(params_mtx);
+	spike2_params.camera_fov_deg = (p_fov_deg <= 0.0f) ? 0.0f : CLAMP(p_fov_deg, 18.0f, 85.0f);
+}
+
 void HFLuisaRenderer::set_whitebox_params(float p_wetness, float p_hat_tilt_deg, bool p_stop_motion_12fps, bool p_show_normals) {
 	MutexLock lock(params_mtx);
 	whitebox_params.wetness = CLAMP(p_wetness, 0.0f, 1.0f);
@@ -2018,10 +2035,60 @@ void HFLuisaRenderer::set_world_variant(int p_variant) {
 	spike2_params.scene_variant = static_cast<uint32_t>(CLAMP(p_variant, 0, 6));
 }
 
+uint32_t HFLuisaRenderer::_intern_craft_tint(const Dictionary &p_op_dict) {
+	hf::HFCraftTintDescPod desc;
+	bool has_color = false;
+	if (p_op_dict.has("tint")) {
+		has_color = extract_color_linear(p_op_dict["tint"], desc.albedo);
+		desc.replace_mix = 0.85f;
+	}
+	if (p_op_dict.has("tint_mix")) {
+		desc.replace_mix = CLAMP(float(p_op_dict["tint_mix"]), 0.0f, 1.0f);
+	} else if (p_op_dict.has("replace_mix")) {
+		desc.replace_mix = CLAMP(float(p_op_dict["replace_mix"]), 0.0f, 1.0f);
+	} else if (!has_color) {
+		desc.replace_mix = 0.0f;
+	}
+	if (p_op_dict.has("rough_bias")) {
+		desc.rough_delta = CLAMP(float(p_op_dict["rough_bias"]), -0.6f, 0.6f);
+	} else if (p_op_dict.has("rough_delta")) {
+		desc.rough_delta = CLAMP(float(p_op_dict["rough_delta"]), -0.6f, 0.6f);
+	}
+	if (p_op_dict.has("emissive_boost")) {
+		desc.emissive_boost = MAX(float(p_op_dict["emissive_boost"]), 0.0f);
+	}
+	if (p_op_dict.has("metallic_bias")) {
+		desc.metallic_bias = CLAMP(float(p_op_dict["metallic_bias"]), -1.0f, 1.0f);
+	}
+	if (p_op_dict.has("clearcoat_bias")) {
+		desc.clearcoat_bias = CLAMP(float(p_op_dict["clearcoat_bias"]), -1.0f, 1.0f);
+	}
+
+	String key = vformat("%.3f,%.3f,%.3f|%.3f|%.3f|%.3f|%.3f|%.3f",
+			desc.albedo[0], desc.albedo[1], desc.albedo[2],
+			desc.replace_mix, desc.rough_delta, desc.emissive_boost,
+			desc.metallic_bias, desc.clearcoat_bias);
+	MutexLock lock(params_mtx);
+	if (craft_tint_key_to_id.has(key)) {
+		return static_cast<uint32_t>(int(craft_tint_key_to_id[key]));
+	}
+	if (next_craft_tint_slot >= hf::kMaxCraftTints) {
+		WARN_PRINT_ONCE("HFLuisaRenderer: craft tint palette full (127 slots); reusing slot 127.");
+		return hf::kMaxCraftTints - 1u;
+	}
+	uint32_t slot = next_craft_tint_slot++;
+	craft_tint_key_to_id[key] = static_cast<int>(slot);
+	gbuffer_pipeline.set_craft_tint(slot, desc);
+	return slot;
+}
+
 bool HFLuisaRenderer::register_blueprint(const String &p_id, const Dictionary &p_ir_dict) {
 	hf::HFBlueprintPod bp;
 	String parse_err;
-	if (!parse_blueprint_dict(p_id, p_ir_dict, bp, parse_err)) {
+	auto tint_cb = [](void *p_ctx, const Dictionary &p_od) -> uint32_t {
+		return static_cast<HFLuisaRenderer *>(p_ctx)->_intern_craft_tint(p_od);
+	};
+	if (!parse_blueprint_dict(p_id, p_ir_dict, bp, parse_err, tint_cb, this)) {
 		ERR_PRINT(vformat("HFLuisaRenderer::register_blueprint('%s') parse error: %s", p_id, parse_err));
 		return false;
 	}
@@ -2048,7 +2115,10 @@ Dictionary HFLuisaRenderer::reload_blueprint(const String &p_id, const Dictionar
 
 	hf::HFBlueprintPod bp;
 	String parse_err;
-	if (!parse_blueprint_dict(p_id, p_ir_dict, bp, parse_err)) {
+	auto tint_cb = [](void *p_ctx, const Dictionary &p_od) -> uint32_t {
+		return static_cast<HFLuisaRenderer *>(p_ctx)->_intern_craft_tint(p_od);
+	};
+	if (!parse_blueprint_dict(p_id, p_ir_dict, bp, parse_err, tint_cb, this)) {
 		out["error"] = parse_err;
 		ERR_PRINT(vformat("HFLuisaRenderer::reload_blueprint('%s') parse error: %s", p_id, parse_err));
 		return out;
@@ -2504,6 +2574,102 @@ void HFLuisaRenderer::reset_materials() {
 	gbuffer_pipeline.reset_materials();
 }
 
+void HFLuisaRenderer::set_craft_tint(int p_tint_id, const Dictionary &p_desc) {
+	if (p_tint_id <= 0 || p_tint_id >= int(hf::kMaxCraftTints)) {
+		return;
+	}
+	hf::HFCraftTintDescPod d;
+	if (p_desc.has("albedo")) {
+		extract_color_linear(p_desc["albedo"], d.albedo);
+		d.replace_mix = 0.85f;
+	} else if (p_desc.has("tint")) {
+		extract_color_linear(p_desc["tint"], d.albedo);
+		d.replace_mix = 0.85f;
+	}
+	if (p_desc.has("replace_mix")) {
+		d.replace_mix = CLAMP(float(p_desc["replace_mix"]), 0.0f, 1.0f);
+	} else if (p_desc.has("tint_mix")) {
+		d.replace_mix = CLAMP(float(p_desc["tint_mix"]), 0.0f, 1.0f);
+	}
+	if (p_desc.has("rough_delta")) {
+		d.rough_delta = CLAMP(float(p_desc["rough_delta"]), -0.6f, 0.6f);
+	} else if (p_desc.has("rough_bias")) {
+		d.rough_delta = CLAMP(float(p_desc["rough_bias"]), -0.6f, 0.6f);
+	}
+	if (p_desc.has("emissive_boost")) {
+		d.emissive_boost = MAX(float(p_desc["emissive_boost"]), 0.0f);
+	}
+	if (p_desc.has("metallic_bias")) {
+		d.metallic_bias = CLAMP(float(p_desc["metallic_bias"]), -1.0f, 1.0f);
+	}
+	if (p_desc.has("clearcoat_bias")) {
+		d.clearcoat_bias = CLAMP(float(p_desc["clearcoat_bias"]), -1.0f, 1.0f);
+	}
+	gbuffer_pipeline.set_craft_tint(static_cast<uint32_t>(p_tint_id), d);
+}
+
+void HFLuisaRenderer::reset_craft_tints() {
+	{
+		MutexLock lock(params_mtx);
+		craft_tint_key_to_id.clear();
+		next_craft_tint_slot = 1u;
+	}
+	gbuffer_pipeline.reset_craft_tints();
+}
+
+void HFLuisaRenderer::set_vfx_arcs(const Array &p_arcs) {
+	std::vector<hf::HFVfxArcPod> arcs;
+	arcs.reserve(MIN(p_arcs.size(), int(hf::kMaxVfxArcs)));
+	for (int i = 0; i < p_arcs.size() && arcs.size() < hf::kMaxVfxArcs; ++i) {
+		if (p_arcs[i].get_type() != Variant::DICTIONARY) {
+			continue;
+		}
+		Dictionary ad = p_arcs[i];
+		hf::HFVfxArcPod a;
+		if (ad.has("p0")) {
+			extract_vec3(ad["p0"], a.p0);
+		}
+		if (ad.has("p1")) {
+			extract_vec3(ad["p1"], a.p1);
+		}
+		if (ad.has("sag_height")) {
+			a.sag_height = float(ad["sag_height"]);
+		} else if (ad.has("sag")) {
+			a.sag_height = float(ad["sag"]);
+		}
+		if (ad.has("radius")) {
+			a.radius = MAX(float(ad["radius"]), 0.008f);
+		}
+		if (ad.has("core_color")) {
+			extract_color_linear(ad["core_color"], a.core_color);
+		}
+		if (ad.has("halo_color")) {
+			extract_color_linear(ad["halo_color"], a.halo_color);
+		}
+		if (ad.has("intensity")) {
+			a.intensity = MAX(float(ad["intensity"]), 0.0f);
+		}
+		if (ad.has("flow_speed")) {
+			a.flow_speed = float(ad["flow_speed"]);
+		}
+		if (ad.has("ground_light_strength")) {
+			a.ground_light_strength = MAX(float(ad["ground_light_strength"]), 0.0f);
+		}
+		if (ad.has("fiery") && bool(ad["fiery"])) {
+			a.flags |= 1u;
+		}
+		if (ad.has("flags")) {
+			a.flags |= static_cast<uint32_t>(int(ad["flags"]));
+		}
+		arcs.push_back(a);
+	}
+	gbuffer_pipeline.set_vfx_arcs(arcs);
+}
+
+void HFLuisaRenderer::clear_vfx_arcs() {
+	gbuffer_pipeline.clear_vfx_arcs();
+}
+
 void HFLuisaRenderer::set_lights(const Array &p_lights) {
 	std::vector<hf::HFLightDescPod> lights;
 	lights.reserve(MIN(p_lights.size(), int(hf::kMaxLocalLights)));
@@ -2709,6 +2875,9 @@ void HFLuisaRenderer::set_atmosphere_params(const Dictionary &p_atmo_dict) {
 	}
 	if (p_atmo_dict.has("fog_density")) {
 		a.fog_density = float(p_atmo_dict["fog_density"]);
+	}
+	if (p_atmo_dict.has("fog_start_dist")) {
+		a.fog_start_dist = MAX(float(p_atmo_dict["fog_start_dist"]), 0.0f);
 	}
 	if (p_atmo_dict.has("godray_strength")) {
 		a.godray_strength = float(p_atmo_dict["godray_strength"]);
@@ -3502,7 +3671,7 @@ Dictionary HFLuisaRenderer::get_spatial_query_stats() const {
 	return d;
 }
 
-Dictionary HFLuisaRenderer::project_world_to_screen_camera(const Vector3 &p_world_pos, const Vector3 &p_cam_target, float p_cam_yaw, float p_cam_pitch_deg, float p_cam_dist, const Vector2 &p_screen_size) const {
+Dictionary HFLuisaRenderer::project_world_to_screen_camera(const Vector3 &p_world_pos, const Vector3 &p_cam_target, float p_cam_yaw, float p_cam_pitch_deg, float p_cam_dist, const Vector2 &p_screen_size, float p_fov_deg) const {
 	const float pitch_rad = CLAMP(p_cam_pitch_deg, 6.0f, 84.0f) * kDeg2Rad;
 	const float dist = CLAMP(p_cam_dist, 2.0f, 135.0f);
 	const float cp = std::cos(pitch_rad);
@@ -3535,7 +3704,7 @@ Dictionary HFLuisaRenderer::project_world_to_screen_camera(const Vector3 &p_worl
 	const float sw = MAX(p_screen_size.x, 1.0f);
 	const float sh = MAX(p_screen_size.y, 1.0f);
 	const float aspect = sw / sh;
-	constexpr float focal = 1.85f;
+	const float focal = (p_fov_deg > 5.0f) ? (1.0f / std::tan(CLAMP(p_fov_deg, 18.0f, 85.0f) * 0.5f * kDeg2Rad)) : 1.85f;
 	const float ndc_x = (rel.dot(uu) * (focal / rz)) / aspect;
 	const float ndc_y = rel.dot(vv) * (focal / rz);
 	const float sx = (ndc_x * 0.5f + 0.5f) * sw;
@@ -3551,6 +3720,7 @@ Dictionary HFLuisaRenderer::project_world_to_screen(const Vector3 &p_world_pos, 
 	float cam_yaw = 0.0f;
 	float cam_pitch_deg = 55.0f;
 	float cam_dist = 18.0f;
+	float cam_fov_deg = 0.0f;
 	Vector2 scr = p_screen_size;
 	{
 		MutexLock lock(params_mtx);
@@ -3558,11 +3728,12 @@ Dictionary HFLuisaRenderer::project_world_to_screen(const Vector3 &p_world_pos, 
 		cam_yaw = spike2_params.camera_yaw;
 		cam_pitch_deg = spike2_params.camera_pitch_deg;
 		cam_dist = spike2_params.camera_dist;
+		cam_fov_deg = spike2_params.camera_fov_deg;
 		if (scr.x <= 0.0f || scr.y <= 0.0f) {
 			scr = Vector2(float(MAX(output_width, 1u)), float(MAX(output_height, 1u)));
 		}
 	}
-	return project_world_to_screen_camera(p_world_pos, cam_target, cam_yaw, cam_pitch_deg, cam_dist, scr);
+	return project_world_to_screen_camera(p_world_pos, cam_target, cam_yaw, cam_pitch_deg, cam_dist, scr, cam_fov_deg);
 }
 
 void HFLuisaRenderer::reset_profiler() {
@@ -3738,6 +3909,7 @@ void HFLuisaRenderer::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_camera", "yaw", "pitch_deg", "dist"), &HFLuisaRenderer::set_camera);
 	ClassDB::bind_method(D_METHOD("set_camera_target", "x", "y", "z"), &HFLuisaRenderer::set_camera_target);
+	ClassDB::bind_method(D_METHOD("set_camera_fov", "fov_deg"), &HFLuisaRenderer::set_camera_fov);
 	ClassDB::bind_method(D_METHOD("set_whitebox_params", "wetness", "hat_tilt_deg", "stop_motion_12fps", "show_normals"), &HFLuisaRenderer::set_whitebox_params);
 
 	ClassDB::bind_method(D_METHOD("set_render_mode", "mode"), &HFLuisaRenderer::set_render_mode);
@@ -3780,6 +3952,10 @@ void HFLuisaRenderer::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_material_desc", "mat_id", "desc"), &HFLuisaRenderer::set_material_desc);
 	ClassDB::bind_method(D_METHOD("reset_materials"), &HFLuisaRenderer::reset_materials);
+	ClassDB::bind_method(D_METHOD("set_craft_tint", "tint_id", "desc"), &HFLuisaRenderer::set_craft_tint);
+	ClassDB::bind_method(D_METHOD("reset_craft_tints"), &HFLuisaRenderer::reset_craft_tints);
+	ClassDB::bind_method(D_METHOD("set_vfx_arcs", "arcs"), &HFLuisaRenderer::set_vfx_arcs);
+	ClassDB::bind_method(D_METHOD("clear_vfx_arcs"), &HFLuisaRenderer::clear_vfx_arcs);
 	ClassDB::bind_method(D_METHOD("set_lights", "lights"), &HFLuisaRenderer::set_lights);
 	ClassDB::bind_method(D_METHOD("set_env_volumes", "volumes"), &HFLuisaRenderer::set_env_volumes);
 	ClassDB::bind_method(D_METHOD("set_global_env_state", "env_dict"), &HFLuisaRenderer::set_global_env_state);
@@ -3822,7 +3998,7 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("clear_spatial_queries"), &HFLuisaRenderer::clear_spatial_queries);
 	ClassDB::bind_method(D_METHOD("get_spatial_query_stats"), &HFLuisaRenderer::get_spatial_query_stats);
 	ClassDB::bind_method(D_METHOD("project_world_to_screen", "world_pos", "screen_size"), &HFLuisaRenderer::project_world_to_screen, DEFVAL(Vector2()));
-	ClassDB::bind_method(D_METHOD("project_world_to_screen_camera", "world_pos", "cam_target", "cam_yaw", "cam_pitch_deg", "cam_dist", "screen_size"), &HFLuisaRenderer::project_world_to_screen_camera);
+	ClassDB::bind_method(D_METHOD("project_world_to_screen_camera", "world_pos", "cam_target", "cam_yaw", "cam_pitch_deg", "cam_dist", "screen_size", "fov_deg"), &HFLuisaRenderer::project_world_to_screen_camera, DEFVAL(0.0f));
 
 	ClassDB::bind_method(D_METHOD("reset_profiler"), &HFLuisaRenderer::reset_profiler);
 	ClassDB::bind_method(D_METHOD("get_stats"), &HFLuisaRenderer::get_stats);

@@ -74,6 +74,11 @@ enum HFAssetMatId : uint32_t {
 	HF_AMAT_EMISSIVE_LAMP = 11u,
 	HF_AMAT_GLASS_CONDUIT = 12u,
 	HF_AMAT_TAR_BLACK = 13u,
+	// Wave 1 / Spike 9 storybook craft material expansion (100% backward compatible)
+	HF_AMAT_CELADON_GLAZE = 14u,       // Song Celadon translucent jade glaze + ice-crackle + fine kintsugi gold
+	HF_AMAT_GLOWING_EMBERS_KILN = 15u, // 3D charred kiln charcoal chunks + deep incandescent orange-gold ember bed
+	HF_AMAT_TERRACOTTA_PAVING = 16u,   // Hand-sculpted terracotta plaza / radial stone brick paving
+	HF_AMAT_WOVEN_CRAFT = 17u,         // Interlaced bamboo/straw/clay-cloth woven micro-relief
 };
 
 // Pure host POD for one compiled SDF IR instruction (matches GPU HFGpuSdfOp 1-to-1)

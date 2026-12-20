@@ -38,6 +38,19 @@ struct HFGpuEnvVolume {
 	luisa::float4 aux_col_pad;    // xyz = linear aux color (water tint / etc), w = 0
 };
 
+struct HFGpuCraftTintDesc {
+	luisa::float4 albedo_rough;         // xyz = linear RGB tint/color, w = rough_delta
+	luisa::float4 mix_emis_metal_cc;    // x = replace_mix, y = emissive_boost, z = metallic_bias, w = clearcoat_bias
+};
+
+struct HFGpuVfxArc {
+	luisa::float4 p0_sag;               // xyz = start world pos, w = sag_height
+	luisa::float4 p1_rad;               // xyz = end world pos, w = radius
+	luisa::float4 core_int;             // xyz = core linear color, w = intensity
+	luisa::float4 halo_spd;             // xyz = halo linear color, w = flow_speed
+	luisa::float4 ground_flags;         // x = ground_light_strength, y = as_float(flags), z = 0, w = 0
+};
+
 struct HFGpuEnvLightingUniforms {
 	luisa::float4 key_dir_int;         // xyz = unit key dir, w = key_intensity
 	luisa::float4 key_col_soft;        // xyz = linear key color, w = shadow_softness
@@ -52,11 +65,14 @@ struct HFGpuEnvLightingUniforms {
 	luisa::float4 lookdev_wet_dry_sh_kg; // x = wet_bias, y = dry_crack_bias, z = shell_integrity, w = kintsugi_glow
 	luisa::float4 lookdev_pcov_pal_lt_sm; // x = paint_cover_bias, y = as_float(paint_palette), z = storm_lightning, w = as_float(flags: b0=lookdev_on, b1=12fps, b2=use_tod)
 	luisa::uint4 counts_flags;         // x = light_count, y = env_vol_count, z = tile_x, w = tile_y
+	luisa::float4 wave1_fog_vfx;       // x = fog_start_dist, y = as_float(vfx_arc_count), z = 0, w = 0
 };
 
 LUISA_STRUCT(HFGpuMaterialDesc, albedo_rough, metal_cc_pore, sss_col_str, accent_scale, detail_emis_wet_fl) {};
 LUISA_STRUCT(HFGpuLightDesc, pos_radius, col_intensity, dir_cos_outer, type_inner_flick) {};
 LUISA_STRUCT(HFGpuEnvVolume, pos_type, ext_p0, p1_p2_p3_pad, aux_col_pad) {};
+LUISA_STRUCT(HFGpuCraftTintDesc, albedo_rough, mix_emis_metal_cc) {};
+LUISA_STRUCT(HFGpuVfxArc, p0_sag, p1_rad, core_int, halo_spd, ground_flags) {};
 LUISA_STRUCT(HFGpuEnvLightingUniforms,
 		key_dir_int,
 		key_col_soft,
@@ -70,7 +86,8 @@ LUISA_STRUCT(HFGpuEnvLightingUniforms,
 		wind_csea_str,
 		lookdev_wet_dry_sh_kg,
 		lookdev_pcov_pal_lt_sm,
-		counts_flags) {};
+		counts_flags,
+		wave1_fog_vfx) {};
 
 namespace hf {
 namespace mat_lib {
@@ -504,26 +521,71 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 		// MAT_MUD_SLUDGE / Wasteland Earth: organic mud lumps, subtle ochre variation & bubble pockets
 		Float n1 = fbm2_f(sp * (1.25f * det_scale));
 		Float n2 = noise3_f(sp * (4.8f * det_scale));
-		s.albedo = lerp(s.albedo * 0.72f, md.accent_scale.xyz(), n1 * 0.65f) * (0.88f + 0.22f * curv);
-		Float e = 0.025f;
-		Float h0 = noise3_f(sp * 3.8f) * 0.7f + noise3_f(sp * 11.0f) * 0.3f;
-		Float hx = noise3_f((sp + make_float3(e, 0.0f, 0.0f)) * 3.8f) * 0.7f + noise3_f((sp + make_float3(e, 0.0f, 0.0f)) * 11.0f) * 0.3f;
-		Float hy = noise3_f((sp + make_float3(0.0f, e, 0.0f)) * 3.8f) * 0.7f + noise3_f((sp + make_float3(0.0f, e, 0.0f)) * 11.0f) * 0.3f;
-		Float hz = noise3_f((sp + make_float3(0.0f, 0.0f, e)) * 3.8f) * 0.7f + noise3_f((sp + make_float3(0.0f, 0.0f, e)) * 11.0f) * 0.3f;
+		s.albedo = lerp(s.albedo * 0.68f, md.accent_scale.xyz() * 0.85f, n1 * 0.58f) * (0.86f + 0.24f * curv);
+		Float e = 0.028f;
+		Float h0 = noise3_f(sp * 3.4f) * 0.7f + noise3_f(sp * 9.5f) * 0.3f;
+		Float hx = noise3_f((sp + make_float3(e, 0.0f, 0.0f)) * 3.4f) * 0.7f + noise3_f((sp + make_float3(e, 0.0f, 0.0f)) * 9.5f) * 0.3f;
+		Float hy = noise3_f((sp + make_float3(0.0f, e, 0.0f)) * 3.4f) * 0.7f + noise3_f((sp + make_float3(0.0f, e, 0.0f)) * 9.5f) * 0.3f;
+		Float hz = noise3_f((sp + make_float3(0.0f, 0.0f, e)) * 3.4f) * 0.7f + noise3_f((sp + make_float3(0.0f, 0.0f, e)) * 9.5f) * 0.3f;
 		Float3 gm = make_float3(hx - h0, hy - h0, hz - h0) / e;
-		s.normal = perturb_normal_from_grad(geom_nor, gm * 0.14f, fwd_r0, fwd_r1, fwd_r2, is_dyn, det_str);
+		s.normal = perturb_normal_from_grad(geom_nor, gm * 0.12f, fwd_r0, fwd_r1, fwd_r2, is_dyn, det_str);
 		s.roughness = clamp(s.roughness + (n2 - 0.5f) * 0.14f, 0.12f, 0.96f);
 
-		// SEM-03: Fire-baked mud sludge hard crust (#8C735B linear matte cracked clay shell!)
-		$if (dry_crack_in > 0.22f) {
-			Float crust_m = smoothstep(0.22f, 0.78f, dry_crack_in);
-			Float3 v_cr = voronoi3_edge(sp * 3.4f + make_float3(0.9f, 0.3f, 1.7f));
-			Float trench = (1.0f - smoothstep(0.015f, 0.085f, v_cr.y)) * crust_m;
-			Float3 baked_clay = make_float3(0.26f, 0.17f, 0.105f); // sRGB #8C735B linear
-			s.albedo = lerp(s.albedo, baked_clay, crust_m * 0.85f);
-			s.albedo = lerp(s.albedo, make_float3(0.018f, 0.012f, 0.009f), trench * 0.90f);
-			s.roughness = lerp(s.roughness, 0.92f, crust_m * 0.88f);
-			s.clearcoat *= (1.0f - crust_m * 0.92f);
+		// Wave 1 SEM-03: Concept-aligned polygonal hand-baked terracotta slabs + dark dry crevices + localized molten fissures!
+		$if (dry_crack_in > 0.10f) {
+			Float plate_freq = ite(is_dyn, 2.65f, 1.24f);
+			Float3 pw_warp = make_float3(
+					noise3_f(sp * (plate_freq * 0.85f) + make_float3(2.1f, 0.5f, 4.7f)) - 0.5f,
+					0.0f,
+					noise3_f(sp * (plate_freq * 0.85f) + make_float3(7.3f, 1.2f, 3.1f)) - 0.5f) * 0.26f;
+			Float3 vp = sp * plate_freq + pw_warp + make_float3(0.9f, 0.3f, 1.7f);
+			Float3 v_cr = voronoi3_edge(vp);
+			// Organic polygonal slab boundary: snaps baked-mud bridge perimeter along chunky Voronoi clay plates!
+			Float edge_macro = (noise3_f(sp * 0.62f + make_float3(4.1f, 0.0f, 1.9f)) - 0.5f) * 0.28f;
+			Float edge_jit = ite(is_dyn, 0.0f, (v_cr.z - 0.5f) * 0.44f + edge_macro);
+			Float crust_m = smoothstep(0.24f, 0.56f, dry_crack_in + edge_jit);
+			// Damp mud shoreline ring right outside the cracked dry terracotta plates
+			Float shore_damp = smoothstep(0.08f, 0.34f, dry_crack_in) * (1.0f - crust_m);
+			s.albedo *= (1.0f - shore_damp * 0.32f);
+			s.roughness = lerp(s.roughness, 0.14f, shore_damp * 0.75f);
+
+			$if (crust_m > 0.01f) {
+				// Crisp deep dark dry-clay fissure + beveled ceramic slab shoulder normal
+				Float trench = (1.0f - smoothstep(0.022f, 0.095f, v_cr.y)) * crust_m;
+				Float lip_bevel = smoothstep(0.03f, 0.16f, v_cr.y) * (1.0f - smoothstep(0.16f, 0.28f, v_cr.y)) * crust_m;
+				Float ev = 0.034f;
+				Float vx = voronoi3_edge(vp + make_float3(ev, 0.0f, 0.0f)).y;
+				Float vz = voronoi3_edge(vp + make_float3(0.0f, 0.0f, ev)).y;
+				auto slab_h = [](Float d_e) {
+					return smoothstep(0.025f, 0.14f, d_e) * 0.46f;
+				};
+				Float h_c = slab_h(v_cr.y);
+				Float3 g_cr = make_float3(slab_h(vx) - h_c, 0.0f, slab_h(vz) - h_c) / ev;
+				s.normal = perturb_normal_from_grad(s.normal, g_cr * (0.30f * crust_m), fwd_r0, fwd_r1, fwd_r2, is_dyn, 1.0f);
+
+				// Warm matte terracotta clay slabs (#B47C56 static / #6E4630 charred boss crust) with rich per-slab tone variation!
+				Float3 slab_base = ite(is_dyn, make_float3(0.20f, 0.105f, 0.062f), make_float3(0.42f, 0.242f, 0.140f));
+				Float slab_var = lerp(0.80f, 1.18f, v_cr.z) * (0.90f + 0.18f * n2);
+				Float3 slab_col = slab_base * slab_var * (1.0f + lip_bevel * 0.18f);
+				Float3 crack_dark = make_float3(0.012f, 0.007f, 0.005f);
+				s.albedo = lerp(s.albedo, slab_col, crust_m * 0.95f);
+				s.albedo = lerp(s.albedo, crack_dark, trench * 0.96f);
+				s.roughness = lerp(s.roughness, 0.91f, crust_m * 0.94f);
+				s.clearcoat *= (1.0f - crust_m * 0.96f);
+				s.sss_strength = lerp(s.sss_strength, 0.15f, crust_m * 0.65f);
+				s.sss_color = lerp(s.sss_color, make_float3(0.85f, 0.44f, 0.22f), crust_m * 0.65f);
+
+				// Concept 10b fissure ember glow: dark dry-earth cracks across 70% of slabs, rich molten orange embers in hot inner pockets!
+				// Dynamic baked Boss keeps full vivid glowing fissures for instant gameplay telegraph!
+				Float deep_core = (1.0f - smoothstep(0.006f, 0.044f, v_cr.y)) * crust_m;
+				Float flick = 0.78f + 0.22f * sin(time_sec * 5.2f + sp.x * 3.1f + sp.z * 2.7f);
+				Float pocket_n = smoothstep(0.42f, 0.78f, fbm2_f(sp * 0.48f + make_float3(1.4f, 0.0f, 2.3f)));
+				Float hot_static = smoothstep(0.75f, 0.96f, thermal_in) * (0.10f + 0.90f * pocket_n);
+				Float hot_dyn = smoothstep(0.66f, 0.92f, thermal_in);
+				Float hot_crack = ite(is_dyn, hot_dyn, hot_static);
+				Float ember_str = ite(is_dyn, hot_crack * deep_core * 3.1f, hot_crack * deep_core * 1.65f) * flick;
+				s.emissive += lerp(make_float3(0.95f, 0.14f, 0.012f), make_float3(1.0f, 0.44f, 0.045f), hot_crack * 0.80f) * ember_str;
+			};
 		};
 	}
 	$elif (mid == uint(HF_AMAT_LIVE_CLAY)) {
@@ -706,10 +768,18 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 		s.albedo = s.albedo * (0.97f + 0.03f * curv);
 	}
 	$elif (mid == uint(HF_AMAT_WOOD_STRAW)) {
+		// Wave 1 refined straw / bamboo / woven timber: directional weave + subtle weft cross-shadowing
+		Float hf_w = 1.0f / (1.0f + pow(max(pixel_cone, 0.0f) * 85.0f, 1.6f));
+		Float ang_w = atan2(sp.z, sp.x);
+		Float rad_w = length(sp.xz());
+		Float warp_v = sin(ang_w * 32.0f) * 0.5f + 0.5f;
+		Float weft_v = sin(rad_w * 42.0f + sp.y * 28.0f) * 0.5f + 0.5f;
+		Float weave = lerp(warp_v, weft_v, step(0.5f, fract(ang_w * 5.0929f + floor(rad_w * 6.5f) * 0.5f)));
 		Float grain = sin(sp.x * 34.0f + noise3_f(sp * 9.0f) * 4.5f) * 0.5f + 0.5f;
-		Float fiber = noise3_f(make_float3(sp.x * 48.0f, sp.y * 8.0f, sp.z * 48.0f));
-		s.albedo = lerp(s.albedo * 0.78f, s.albedo * 1.18f, grain * 0.65f + fiber * 0.35f) * (0.90f + 0.18f * curv);
-		s.normal = perturb_normal_from_grad(geom_nor, make_float3((grain - 0.5f) * 0.22f, 0.0f, (fiber - 0.5f) * 0.18f), fwd_r0, fwd_r1, fwd_r2, is_dyn, det_str);
+		Float fiber = lerp(0.5f, noise3_f(make_float3(sp.x * 48.0f, sp.y * 8.0f, sp.z * 48.0f)), hf_w);
+		Float pat = lerp(grain * 0.65f + fiber * 0.35f, weave, 0.45f * hf_w);
+		s.albedo = lerp(s.albedo * 0.74f, s.albedo * 1.18f, pat) * (0.88f + 0.20f * curv);
+		s.normal = perturb_normal_from_grad(geom_nor, make_float3((pat - 0.5f) * 0.28f, (weft_v - 0.5f) * 0.14f, (fiber - 0.5f) * 0.20f) * hf_w, fwd_r0, fwd_r1, fwd_r2, is_dyn, det_str);
 	}
 	$elif (mid == uint(HF_AMAT_EMISSIVE_LAMP)) {
 		s.emissive = s.albedo * 3.8f;
@@ -735,6 +805,94 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 		s.clearcoat_rough = 0.085f;
 		s.iridescent_oil = 0.85f + 0.15f * swirl;
 		s.normal = perturb_normal_from_grad(geom_nor, make_float3(swirl - 0.5f, 0.0f, (noise3_f(sp * 11.0f) - 0.5f)) * 0.22f, fwd_r0, fwd_r1, fwd_r2, is_dyn, 0.8f);
+	}
+	$elif (mid == uint(HF_AMAT_CELADON_GLAZE)) {
+		// Wave 1 / Spike 9 · MAT_CELADON_GLAZE: Song Dynasty jade-celadon porcelain + fine ice-crackle + delicate warm kintsugi gold veins!
+		Float hf_cel = 1.0f / (1.0f + pow(max(pixel_cone, 0.0f) * 80.0f, 1.6f));
+		Float jade_var = fbm2_f(sp * (2.8f * det_scale));
+		// Deeper jade pooling in concave robe folds, paler luminous celadon on raised ridges
+		Float3 jade_deep = s.albedo * make_float3(0.76f, 0.88f, 0.84f);
+		Float3 jade_high = s.albedo * make_float3(1.12f, 1.14f, 1.10f);
+		Float3 base_cel = lerp(jade_deep, jade_high, clamp(curv * 0.72f + jade_var * 0.35f, 0.0f, 1.0f));
+
+		// Delicate Song ice-crackle glaze craze (band-limited so zero close-up shimmer)
+		Float3 vc_ice = voronoi3_edge(sp * (6.8f * det_scale) + make_float3(0.7f, 1.9f, 0.4f));
+		Float ice_cr = (1.0f - smoothstep(0.008f, 0.026f, vc_ice.y)) * 0.26f * hf_cel;
+		base_cel = lerp(base_cel, base_cel * 0.62f, ice_cr);
+
+		// Fine gleaming kiln-gold kintsugi seams running delicately across the celadon body
+		Float4 kv = proc_kintsugi_veins(sp, det_scale * 0.85f);
+		Float gold_m = smoothstep(0.28f, 0.78f, kv.x);
+		Float3 gold_col = md.accent_scale.xyz(); // Warm kiln gold #E8B84B linear
+
+		s.albedo = lerp(base_cel, gold_col, gold_m);
+		s.normal = perturb_normal_from_grad(geom_nor, kv.yzw() * 0.09f, fwd_r0, fwd_r1, fwd_r2, is_dyn, 1.0f);
+		s.roughness = lerp(0.22f, 0.14f, gold_m);
+		s.metallic = lerp(0.0f, 0.96f, gold_m);
+		s.clearcoat = lerp(0.92f, 0.15f, gold_m);
+		s.clearcoat_rough = 0.082f;
+		s.porosity = 0.0f;
+		s.sss_color = md.sss_col_str.xyz();
+		s.sss_strength = lerp(0.44f, 0.0f, gold_m);
+
+		// Traveling luminous golden kintsugi awakening pulse + soft serene celadon aura
+		Float pulse = 0.70f + 0.30f * sin(sp.y * 5.8f - time_sec * 2.8f + sp.x * 2.2f);
+		Float wave_boost = ite(kintsugi_wave_y > -1.2f,
+				1.0f + 2.4f * exp(-((sp.y - kintsugi_wave_y) * (sp.y - kintsugi_wave_y)) * 9.0f),
+				1.0f);
+		Float glow_amp = max(kintsugi_glow_in, md.detail_emis_wet_fl.y);
+		s.emissive = gold_col * (gold_m * glow_amp * pulse * wave_boost * 2.4f) +
+				md.sss_col_str.xyz() * (0.045f * (0.4f + 0.6f * curv));
+	}
+	$elif (mid == uint(HF_AMAT_GLOWING_EMBERS_KILN)) {
+		// Wave 1 / Spike 9 · MAT_GLOWING_EMBERS_KILN: 3D charred kiln coal chunks x blazing incandescent orange-gold ember crevices!
+		Float3 ep = sp * (5.2f * det_scale) + make_float3(0.4f, time_sec * 0.18f, 1.2f);
+		Float3 vc = voronoi3_edge(ep);
+		Float coal_chunk = smoothstep(0.045f, 0.19f, vc.y);
+		Float crevice = 1.0f - coal_chunk;
+		Float heat_w = 0.72f + 0.28f * sin(time_sec * 4.8f + sp.x * 6.5f - sp.z * 5.2f + vc.z * 6.28f);
+		Float core_rad = 1.0f - smoothstep(0.08f, 0.68f, length(sp.xz()));
+		Float ember_heat = clamp(crevice * 0.92f + core_rad * 0.48f + (1.0f - vc.z) * 0.22f, 0.0f, 1.0f) * heat_w;
+
+		// Charred matte kiln charcoal top (#120B08) vs rich deep crimson->amber->orange-gold hearth core!
+		Float3 char_col = make_float3(0.012f, 0.007f, 0.005f) * (0.75f + 0.50f * vc.z);
+		Float3 c_red = make_float3(0.92f, 0.09f, 0.006f);
+		Float3 c_amber = make_float3(1.00f, 0.34f, 0.022f);
+		Float3 c_gold = make_float3(1.00f, 0.68f, 0.16f);
+		Float3 flame_col = ite(ember_heat < 0.55f,
+				lerp(c_red, c_amber, ember_heat / 0.55f),
+				lerp(c_amber, c_gold, (ember_heat - 0.55f) / 0.45f));
+
+		s.albedo = lerp(char_col, flame_col * 0.28f, crevice * 0.45f);
+		s.roughness = 0.94f;
+		s.clearcoat = 0.0f;
+		s.porosity = 0.0f;
+		// Self-luminous coal fissures (deep fiery amber-orange without flat-clipping entire bowl white!)
+		s.emissive = flame_col * (pow(ember_heat, 1.55f) * (1.85f + core_rad * 1.10f));
+	}
+	$elif (mid == uint(HF_AMAT_TERRACOTTA_PAVING)) {
+		// Wave 1 / Spike 9 · MAT_TERRACOTTA_PAVING: Hand-sculpted warm terracotta plaza / stepping slabs
+		Float3 pv = sp * (1.55f * det_scale);
+		Float3 v_p = voronoi3_edge(pv + make_float3(0.3f, 0.0f, 0.8f));
+		Float mortar = 1.0f - smoothstep(0.016f, 0.058f, v_p.y);
+		Float n_t = fbm2_f(sp * 3.4f);
+		s.albedo = s.albedo * lerp(0.86f, 1.14f, v_p.z) * (0.90f + 0.18f * n_t) * (0.92f + 0.16f * curv);
+		s.albedo = lerp(s.albedo, make_float3(0.08f, 0.052f, 0.038f), mortar * 0.72f);
+		s.roughness = lerp(0.82f, 0.94f, mortar);
+	}
+	$elif (mid == uint(HF_AMAT_WOVEN_CRAFT)) {
+		// Wave 1 / Spike 9 · MAT_WOVEN_CRAFT: Smooth band-limited organic bamboo/straw radial fiber weave (zero checkerboard aliasing!)
+		Float hf_w = 1.0f / (1.0f + pow(max(pixel_cone, 0.0f) * 145.0f, 1.85f));
+		Float ang_w = atan2(sp.z, sp.x);
+		Float rad_w = length(sp.xz());
+		Float strand = sin(ang_w * 20.0f + noise3_f(sp * 7.5f) * 1.6f) * 0.5f + 0.5f;
+		Float coil = sin((rad_w + sp.y * 0.55f) * 34.0f) * 0.5f + 0.5f;
+		Float grain = fbm2_f(sp * 9.0f);
+		Float pat = lerp(0.50f, strand * 0.50f + coil * 0.30f + grain * 0.20f, hf_w);
+		Float weave_ao = lerp(0.84f, 1.09f, pat);
+		s.albedo = s.albedo * weave_ao * (0.92f + 0.14f * curv);
+		s.normal = perturb_normal_from_grad(geom_nor, make_float3((strand - 0.5f) * 0.16f, 0.0f, (coil - 0.5f) * 0.16f) * hf_w, fwd_r0, fwd_r1, fwd_r2, is_dyn, det_str);
+		s.roughness = clamp(s.roughness + (1.0f - pat) * 0.08f, 0.28f, 0.94f);
 	};
 
 	// Freeze-lock pale crystalline ice crust sheen when entity is frozen solid (wetness>0.30 & thermal<0.28)!
@@ -750,6 +908,24 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 	};
 
 	return s;
+}
+
+// Wave 1 / Spike 9 · Zero-VRAM-overhead Per-Op Craft Tint application (runs before weather/fire modifier!)
+inline void apply_craft_tint(
+		luisa::compute::UInt tint_id,
+		const luisa::compute::BufferVar<HFGpuCraftTintDesc> &tint_buf,
+		HFSurfaceBRDF &io_surf) noexcept {
+	using namespace luisa::compute;
+	$if (tint_id > 0u & tint_id < kMaxCraftTints) {
+		Var<HFGpuCraftTintDesc> td = tint_buf.read(tint_id);
+		Float3 tcol = td.albedo_rough.xyz();
+		Float r_mix = clamp(td.mix_emis_metal_cc.x, 0.0f, 1.0f);
+		io_surf.albedo = lerp(io_surf.albedo * tcol, tcol, r_mix);
+		io_surf.roughness = clamp(io_surf.roughness + td.albedo_rough.w, 0.04f, 0.98f);
+		io_surf.metallic = clamp(io_surf.metallic + td.mix_emis_metal_cc.z, 0.0f, 1.0f);
+		io_surf.clearcoat = clamp(io_surf.clearcoat + td.mix_emis_metal_cc.w, 0.0f, 1.0f);
+		io_surf.emissive += tcol * max(td.mix_emis_metal_cc.y, 0.0f);
+	};
 }
 
 // ============================================================================
@@ -935,33 +1111,35 @@ inline void apply_env_material_modifier(
 			Float3 drip_n = make_float3(streak * 0.12f, -beads * 0.08f, -streak * 0.10f) * (rain_wet * (0.4f + 0.6f * side_w));
 			io_surf.normal = normalize(io_surf.normal + drip_n);
 		};
-		// Horizontal raindrop concentric ripples on flat wet ground/sludge in rain!
-		$if (rain_wet > 0.12f & geom_nor.y > 0.72f) {
-			Float2 rc = floor(world_p.xz() * 3.2f);
-			Float2 rf = fract(world_p.xz() * 3.2f) - 0.5f;
-			Float r_ph = fract(time_sec * 1.35f + hash31_f(make_float3(rc.x, 0.0f, rc.y)));
+		// Horizontal raindrop concentric ripples strictly on low exposed wet mud/water basin floor (never dry ledges or baked crust!)
+		$if (wetness > 0.45f & thermal < 0.60f & rain_wet > 0.20f & geom_nor.y > 0.85f & world_p.y < 0.35f) {
+			Float2 rc = floor(world_p.xz() * 2.6f);
+			Float2 rf = fract(world_p.xz() * 2.6f) - 0.5f;
+			Float r_ph = fract(time_sec * 1.15f + hash31_f(make_float3(rc.x, 0.0f, rc.y)));
 			Float r_d = length(rf);
-			Float ring = sin((r_d - r_ph * 0.48f) * 38.0f) * exp(-abs(r_d - r_ph * 0.48f) * 14.0f) * (1.0f - r_ph);
+			Float ring = sin((r_d - r_ph * 0.44f) * 34.0f) * exp(-abs(r_d - r_ph * 0.44f) * 16.0f) * (1.0f - r_ph);
 			Float2 r_dir = rf / max(r_d, 1e-3f);
-			io_surf.normal = normalize(io_surf.normal + make_float3(r_dir.x, 0.0f, r_dir.y) * (ring * rain_wet * 0.16f));
+			io_surf.normal = normalize(io_surf.normal + make_float3(r_dir.x, 0.0f, r_dir.y) * (ring * rain_wet * 0.06f));
 		};
 	};
 
-	// 6. Apply Fire Scorch, Baked Cracks & Blackbody Ember Glow (thermal > 0.76)
+	// 6. Apply Fire Scorch, Baked Cracks & Blackbody Ember Glow (thermal > 0.78)
+	// Note: Preserve warm matte terracotta plates on baked mud while keeping crisp scorched cracks & ember crevices!
 	$if (core_scorch > 0.01f) {
-		Float3 v_sc = voronoi3_edge(world_p * 4.4f + make_float3(1.7f, 0.3f, 2.9f));
-		Float deep_cr = (1.0f - smoothstep(0.015f, 0.075f, v_sc.y)) * core_scorch;
-		// Soot / char blackening + baked clay crack recesses
-		Float3 soot_col = make_float3(0.022f, 0.016f, 0.013f);
-		io_surf.albedo = lerp(io_surf.albedo, soot_col, core_scorch * lerp(0.55f, 0.85f, pore_f));
-		io_surf.albedo = lerp(io_surf.albedo, make_float3(0.008f, 0.006f, 0.005f), deep_cr * 0.9f);
-		io_surf.roughness = lerp(io_surf.roughness, 0.92f, core_scorch * 0.8f);
-		io_surf.clearcoat *= (1.0f - core_scorch * 0.75f);
+		Float3 v_sc = voronoi3_edge(world_p * 1.85f + make_float3(1.7f, 0.3f, 2.9f));
+		Float deep_cr = (1.0f - smoothstep(0.018f, 0.072f, v_sc.y)) * core_scorch;
+		// Gentle localized char near extreme core (thermal > 0.86) without turning entire warm bridge pitch black
+		Float extreme_core = smoothstep(0.84f, 0.98f, thermal);
+		Float3 soot_col = make_float3(0.045f, 0.026f, 0.018f);
+		io_surf.albedo = lerp(io_surf.albedo, soot_col, extreme_core * lerp(0.32f, 0.52f, pore_f));
+		io_surf.albedo = lerp(io_surf.albedo, make_float3(0.010f, 0.006f, 0.004f), deep_cr * 0.85f);
+		io_surf.roughness = lerp(io_surf.roughness, 0.92f, core_scorch * 0.75f);
+		io_surf.clearcoat *= (1.0f - core_scorch * 0.78f);
 
-		// Warm dark-red blackbody ember glow (#FF3B08) glowing inside scorched cracks & core edges!
-		Float ember_flick = 0.75f + 0.25f * sin(time_sec * 6.8f + world_p.x * 5.0f + world_p.z * 4.2f);
-		Float ember_m = smoothstep(0.82f, 0.98f, thermal) * (0.28f + 0.95f * deep_cr) * ember_flick;
-		io_surf.emissive += make_float3(1.00f, 0.085f, 0.006f) * (ember_m * 2.8f);
+		// Warm kiln-ember glow strictly inside deep cracks & incandescent core edges (never flat-washing plates!)
+		Float ember_flick = 0.76f + 0.24f * sin(time_sec * 6.2f + world_p.x * 4.5f + world_p.z * 3.8f);
+		Float ember_m = smoothstep(0.84f, 0.99f, thermal) * (0.06f + 0.94f * deep_cr) * ember_flick;
+		io_surf.emissive += make_float3(1.00f, 0.14f, 0.012f) * (ember_m * 2.1f);
 	};
 
 	// 7. Apply Snow & Hoarfrost (Fluffy micro-normal + cool blue SSS + View-Dependent Ice Sparkle Glint!)

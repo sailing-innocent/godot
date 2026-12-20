@@ -461,7 +461,7 @@ bool HFSpatialQuery::initialize(Device &p_device, double *r_compile_ms) {
 			Float grow_t = ite((dflags & kDeformFlagGrowthEnabled) != 0u, clamp(df.deform0.w, 0.0f, 1.0f), 1.0f);
 			Float2 dm = eval_ir_grow(q, ops, op_off, op_cnt, grow_t);
 			d_loc = dm.x * scale_corr;
-			m_loc = dm.y;
+			m_loc = cast<float>(cast<uint>(floor(dm.y + 0.5f)) & 0xFFu);
 			$if ((dflags & kDeformFlagShellVoronoi) != 0u) {
 				UInt mlo = as<uint>(df.deform0.x);
 				UInt mhi = as<uint>(df.deform0.y);

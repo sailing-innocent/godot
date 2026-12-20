@@ -98,6 +98,7 @@ static inline HFAtmosphereParamsPod blend_atmosphere(const HFAtmosphereParamsPod
 	lerp3_la(a.fog_color, b.fog_color, s, o.fog_color);
 	o.fog_density = lerpf_la(a.fog_density, b.fog_density, s);
 	o.fog_height_falloff = lerpf_la(a.fog_height_falloff, b.fog_height_falloff, s);
+	o.fog_start_dist = lerpf_la(a.fog_start_dist, b.fog_start_dist, s);
 	o.far_silhouette_preserve = lerpf_la(a.far_silhouette_preserve, b.far_silhouette_preserve, s);
 	o.godray_strength = lerpf_la(a.godray_strength, b.godray_strength, s);
 	lerp3_la(a.godray_color, b.godray_color, s, o.godray_color);
@@ -171,6 +172,23 @@ static inline HFGpuEnvVolume pack_env_vol_gpu(const HFLocalEnvVolumePod &v) {
 	return g;
 }
 
+static inline HFGpuCraftTintDesc pack_craft_tint_gpu(const HFCraftTintDescPod &t) {
+	HFGpuCraftTintDesc g = {};
+	g.albedo_rough = make_float4(t.albedo[0], t.albedo[1], t.albedo[2], std::clamp(t.rough_delta, -0.6f, 0.6f));
+	g.mix_emis_metal_cc = make_float4(std::clamp(t.replace_mix, 0.0f, 1.0f), std::max(t.emissive_boost, 0.0f), std::clamp(t.metallic_bias, -1.0f, 1.0f), std::clamp(t.clearcoat_bias, -1.0f, 1.0f));
+	return g;
+}
+
+static inline HFGpuVfxArc pack_vfx_arc_gpu(const HFVfxArcPod &a) {
+	HFGpuVfxArc g = {};
+	g.p0_sag = make_float4(a.p0[0], a.p0[1], a.p0[2], a.sag_height);
+	g.p1_rad = make_float4(a.p1[0], a.p1[1], a.p1[2], std::clamp(a.radius, 0.015f, 0.45f));
+	g.core_int = make_float4(a.core_color[0], a.core_color[1], a.core_color[2], std::max(a.intensity, 0.0f));
+	g.halo_spd = make_float4(a.halo_color[0], a.halo_color[1], a.halo_color[2], a.flow_speed);
+	g.ground_flags = make_float4(std::clamp(a.ground_light_strength, 0.0f, 3.0f), uint_to_float_bits_la(a.flags), 0.0f, 0.0f);
+	return g;
+}
+
 // Continuous 24-hour Time-of-Day Solver (06:00 Dawn / 12:30 Noon / 17:45 Dusk / 23:30 Night)
 // plus orthogonal Weather (Rain / Snow) modulation & Night Readability Exposure Guard!
 static inline void apply_tod_and_weather(
@@ -203,8 +221,8 @@ static inline void apply_tod_and_weather(
 			float exp_mul;
 		};
 		static constexpr Anchor kAnchors[6] = {
-			// -0.5h (23:30 wrap): moody cool indigo moonlight with clear dynamic silhouette separation!
-			{ -0.5f, 38.0f, -45.0f, 0.42f, { 0.22f, 0.36f, 0.72f }, { 0.010f, 0.020f, 0.056f }, { 0.028f, 0.050f, 0.108f }, { 0.012f, 0.018f, 0.036f }, 0.16f, { 0.020f, 0.036f, 0.078f }, 0.98f, 0.65f, 1.18f },
+			// -0.5h (23:30 wrap): luminous cool indigo moonlight with clear dynamic silhouette separation & zero crushed-black mud!
+			{ -0.5f, 38.0f, -45.0f, 0.78f, { 0.34f, 0.50f, 0.88f }, { 0.022f, 0.042f, 0.105f }, { 0.072f, 0.118f, 0.220f }, { 0.048f, 0.068f, 0.118f }, 0.44f, { 0.045f, 0.075f, 0.145f }, 0.98f, 0.65f, 1.32f },
 			// 06:00 Dawn (14 deg, #FFD194)
 			{ 6.0f, 14.0f, 68.0f, 2.35f, { 1.00f, 0.66f, 0.34f }, { 0.14f, 0.22f, 0.38f }, { 0.88f, 0.52f, 0.34f }, { 0.22f, 0.17f, 0.14f }, 0.56f, { 0.78f, 0.52f, 0.36f }, 0.18f, 0.16f, 1.04f },
 			// 12:30 Noon (68 deg, #FFF4E0 - controlled intensity so pure white RGB==255 <= 2%!)
@@ -212,7 +230,7 @@ static inline void apply_tod_and_weather(
 			// 17:45 Dusk (22 deg, #FFAE66)
 			{ 17.75f, 22.0f, -52.0f, 2.55f, { 1.00f, 0.54f, 0.22f }, { 0.11f, 0.17f, 0.30f }, { 0.86f, 0.42f, 0.20f }, { 0.20f, 0.14f, 0.10f }, 0.52f, { 0.70f, 0.40f, 0.24f }, 0.08f, 0.16f, 1.02f },
 			// 23:30 Night (38 deg moonlight, #5B78A8 + Starsea + Night Readability Guard!)
-			{ 23.5f, 38.0f, -45.0f, 0.42f, { 0.22f, 0.36f, 0.72f }, { 0.010f, 0.020f, 0.056f }, { 0.028f, 0.050f, 0.108f }, { 0.012f, 0.018f, 0.036f }, 0.16f, { 0.020f, 0.036f, 0.078f }, 0.98f, 0.65f, 1.18f },
+			{ 23.5f, 38.0f, -45.0f, 0.78f, { 0.34f, 0.50f, 0.88f }, { 0.022f, 0.042f, 0.105f }, { 0.072f, 0.118f, 0.220f }, { 0.048f, 0.068f, 0.118f }, 0.44f, { 0.045f, 0.075f, 0.145f }, 0.98f, 0.65f, 1.32f },
 			// 30:00 (06:00 wrap)
 			{ 30.0f, 14.0f, 68.0f, 2.35f, { 1.00f, 0.66f, 0.34f }, { 0.14f, 0.22f, 0.38f }, { 0.88f, 0.52f, 0.34f }, { 0.22f, 0.17f, 0.14f }, 0.56f, { 0.78f, 0.52f, 0.36f }, 0.18f, 0.16f, 1.04f },
 		};
@@ -246,24 +264,29 @@ static inline void apply_tod_and_weather(
 		io_atmo.starsea_intensity = std::max(lerpf_la(a.star_int, b.star_int, s), env.moon_star_intensity);
 		io_atmo.night_rim_floor = lerpf_la(a.rim_floor, b.rim_floor, s);
 		r_night_exposure_mul = lerpf_la(a.exp_mul, b.exp_mul, s);
+		if (io_atmo.starsea_intensity > 0.35f) {
+			io_atmo.fog_start_dist = lerpf_la(io_atmo.fog_start_dist, 1.5f, std::clamp(io_atmo.starsea_intensity, 0.0f, 1.0f));
+		}
 	}
 
 	// Orthogonal Weather (Rain & Snow) atmospheric coupling (works on top of presets AND 24h ToD!)
 	float rain = std::clamp(env.rain_intensity, 0.0f, 1.0f);
 	float snow = std::clamp(env.snow_intensity, 0.0f, 1.0f);
 	if (rain > 0.02f) {
-		float storm_sky[3] = { 0.12f, 0.17f, 0.23f };
-		float storm_hor[3] = { 0.24f, 0.30f, 0.36f };
-		float storm_fog[3] = { 0.18f, 0.23f, 0.28f };
-		float storm_key[3] = { 0.42f, 0.52f, 0.62f };
+		// Wave 1: Rich moody storm indigo instead of washed-out milky grey fog!
+		float storm_sky[3] = { 0.036f, 0.062f, 0.106f };
+		float storm_hor[3] = { 0.072f, 0.106f, 0.158f };
+		float storm_fog[3] = { 0.048f, 0.074f, 0.114f };
+		float storm_key[3] = { 0.42f, 0.52f, 0.66f };
 		lerp3_la(io_atmo.sky_zenith, storm_sky, rain * 0.72f, io_atmo.sky_zenith);
 		lerp3_la(io_atmo.sky_horizon, storm_hor, rain * 0.75f, io_atmo.sky_horizon);
 		lerp3_la(io_atmo.fog_color, storm_fog, rain * 0.78f, io_atmo.fog_color);
 		lerp3_la(io_atmo.key_color, storm_key, rain * 0.65f, io_atmo.key_color);
-		io_atmo.key_intensity *= lerpf_la(1.0f, 0.58f, rain);
-		io_atmo.ambient_intensity = std::max(io_atmo.ambient_intensity, lerpf_la(0.45f, 0.62f, rain));
-		io_atmo.fog_density = std::max(io_atmo.fog_density, 0.012f + rain * 0.014f);
-		io_atmo.shadow_softness = lerpf_la(io_atmo.shadow_softness, 2.4f, rain);
+		io_atmo.key_intensity *= lerpf_la(1.0f, 0.56f, rain);
+		io_atmo.ambient_intensity = std::min(std::max(io_atmo.ambient_intensity, lerpf_la(0.36f, 0.44f, rain)), 0.54f);
+		io_atmo.fog_density = std::max(io_atmo.fog_density, 0.0068f + rain * 0.0052f);
+		io_atmo.fog_start_dist = std::max(io_atmo.fog_start_dist, 12.0f);
+		io_atmo.shadow_softness = lerpf_la(io_atmo.shadow_softness, 2.6f, rain);
 		io_atmo.starsea_intensity *= (1.0f - rain * 0.85f);
 		// Occasional soft lightning flash in heavy rain
 		if (rain > 0.65f) {
@@ -282,8 +305,8 @@ static inline void apply_tod_and_weather(
 		lerp3_la(io_atmo.fog_color, snow_fog, snow * 0.68f, io_atmo.fog_color);
 		lerp3_la(io_atmo.key_color, snow_key, snow * 0.50f, io_atmo.key_color);
 		io_atmo.key_intensity *= lerpf_la(1.0f, 0.82f, snow);
-		io_atmo.ambient_intensity = std::max(io_atmo.ambient_intensity, lerpf_la(0.45f, 0.66f, snow));
-		io_atmo.fog_density = std::max(io_atmo.fog_density, 0.011f + snow * 0.010f);
+		io_atmo.ambient_intensity = std::max(io_atmo.ambient_intensity, lerpf_la(0.45f, 0.62f, snow));
+		io_atmo.fog_density = std::max(io_atmo.fog_density, 0.0075f + snow * 0.0065f);
 		io_atmo.shadow_softness = lerpf_la(io_atmo.shadow_softness, 3.6f, snow);
 		io_atmo.starsea_intensity *= (1.0f - snow * 0.65f);
 	}
@@ -300,18 +323,18 @@ namespace hf {
 std::array<HFMaterialDescPod, kMaxMaterials> make_default_material_library() {
 	std::array<HFMaterialDescPod, kMaxMaterials> lib = {};
 
-	// 0: MAT_MUD_SLUDGE / Wasteland Earth (porous, oil-sheen when wet, baked cracked crust when heated)
+	// 0: MAT_MUD_SLUDGE / Wasteland Earth (rich dark wet mud sheen vs matte terracotta baked crust)
 	{
 		HFMaterialDescPod &m = lib[HF_AMAT_WASTELAND_EARTH];
-		set_srgb(m.albedo, 0x524632);
-		set_srgb(m.accent_color, 0x6E5D46);
-		m.roughness = 0.84f;
+		set_srgb(m.albedo, 0x4A3D2D);
+		set_srgb(m.accent_color, 0x6A543E);
+		m.roughness = 0.82f;
 		m.metallic = 0.0f;
 		m.clearcoat = 0.0f;
 		m.porosity = 1.0f;
-		m.sss_strength = 0.06f;
+		m.sss_strength = 0.05f;
 		set_srgb(m.sss_color, 0x7A5638);
-		m.wet_albedo_scale = 0.48f;
+		m.wet_albedo_scale = 0.40f;
 		m.detail_scale = 1.0f;
 		m.detail_strength = 0.95f;
 	}
@@ -487,7 +510,63 @@ std::array<HFMaterialDescPod, kMaxMaterials> make_default_material_library() {
 		m.porosity = 0.0f;
 		m.wet_albedo_scale = 1.0f;
 	}
-	for (uint32_t i = 14u; i < kMaxMaterials; ++i) {
+	// 14: MAT_CELADON_GLAZE (Song Dynasty Celadon Jade Porcelain + Ice-Crackle + Fine Warm Kintsugi Gold!)
+	{
+		HFMaterialDescPod &m = lib[HF_AMAT_CELADON_GLAZE];
+		set_srgb(m.albedo, 0x90C2B4);
+		set_srgb(m.accent_color, 0xE8B84B); // Fine warm kiln gold kintsugi seams
+		set_srgb(m.sss_color, 0x62E2BE);    // Translucent jade subsurface glow
+		m.roughness = 0.22f;
+		m.metallic = 0.0f;
+		m.clearcoat = 0.92f;
+		m.clearcoat_roughness = 0.082f;
+		m.porosity = 0.0f; // Hydrophobic thick jade glaze
+		m.sss_strength = 0.44f;
+		m.emissive_strength = 0.18f;
+		m.wet_albedo_scale = 1.0f;
+		m.detail_scale = 1.0f;
+		m.detail_strength = 1.0f;
+		m.flags = 4u;
+	}
+	// 15: MAT_GLOWING_EMBERS_KILN (3D Charred Kiln Coals + Deep Incandescent Orange-Gold Crevices)
+	{
+		HFMaterialDescPod &m = lib[HF_AMAT_GLOWING_EMBERS_KILN];
+		set_srgb(m.albedo, 0x241610);
+		set_srgb(m.accent_color, 0xFF781C);
+		m.roughness = 0.92f;
+		m.metallic = 0.0f;
+		m.clearcoat = 0.0f;
+		m.porosity = 0.0f;
+		m.emissive_strength = 1.0f;
+		m.wet_albedo_scale = 0.85f;
+		m.detail_scale = 1.0f;
+		m.detail_strength = 1.0f;
+	}
+	// 16: MAT_TERRACOTTA_PAVING (Hand-sculpted Warm Terracotta Plaza & Dry Clay Ledge Slabs)
+	{
+		HFMaterialDescPod &m = lib[HF_AMAT_TERRACOTTA_PAVING];
+		set_srgb(m.albedo, 0xC48A62);
+		set_srgb(m.accent_color, 0x8F5E3F);
+		set_srgb(m.sss_color, 0xD6784B);
+		m.roughness = 0.82f;
+		m.porosity = 0.42f; // Semi-fired kiln paving stays warm terracotta even in storm rain!
+		m.sss_strength = 0.16f;
+		m.wet_albedo_scale = 0.72f;
+		m.detail_scale = 1.0f;
+		m.detail_strength = 1.0f;
+	}
+	// 17: MAT_WOVEN_CRAFT (Oiled Bamboo / Waxy Straw / Woven Craft — retains warm golden storybook read in rain!)
+	{
+		HFMaterialDescPod &m = lib[HF_AMAT_WOVEN_CRAFT];
+		set_srgb(m.albedo, 0xCCA464);
+		set_srgb(m.accent_color, 0x8F683A);
+		m.roughness = 0.72f;
+		m.porosity = 0.22f;
+		m.wet_albedo_scale = 0.78f;
+		m.detail_scale = 1.0f;
+		m.detail_strength = 1.0f;
+	}
+	for (uint32_t i = 18u; i < kMaxMaterials; ++i) {
 		lib[i] = lib[HF_AMAT_LIVE_CLAY];
 	}
 	return lib;
@@ -501,25 +580,26 @@ HFAtmosphereParamsPod make_atmosphere_preset(uint32_t p_preset_id, HFGlobalEnvSt
 
 	switch (p_preset_id) {
 		case HF_ATMO_ACT1_STORM: {
-			// ENV_ACT1_STORM: Moody cold-cyan overcast storm, soft shadows, dense wet fog, heavy rain
-			a.key_dir[0] = 0.32f; a.key_dir[1] = 0.72f; a.key_dir[2] = 0.62f; normalize3(a.key_dir);
-			a.key_intensity = 1.45f;
-			set_srgb(a.key_color, 0x8BA2B8);
-			set_srgb(a.sky_zenith, 0x273444);
-			set_srgb(a.sky_horizon, 0x4E6070);
-			set_srgb(a.sky_ground, 0x282E34);
-			a.ambient_intensity = 0.62f;
-			set_srgb(a.fog_color, 0x4A5B6B);
-			a.fog_density = 0.022f;
-			a.fog_height_falloff = 0.075f;
-			a.far_silhouette_preserve = 0.36f;
-			a.godray_strength = 0.08f;
+			// Wave 1 ENV_ACT1_STORM: Crystal-clear near gameplay stage (fog_start=15.5m) + rich moody indigo storm vs warm kiln fires!
+			a.key_dir[0] = 0.34f; a.key_dir[1] = 0.68f; a.key_dir[2] = 0.65f; normalize3(a.key_dir);
+			a.key_intensity = 1.48f;
+			set_srgb(a.key_color, 0x90ACC8);
+			set_srgb(a.sky_zenith, 0x111A28);
+			set_srgb(a.sky_horizon, 0x263547);
+			set_srgb(a.sky_ground, 0x161D28);
+			a.ambient_intensity = 0.44f;
+			set_srgb(a.fog_color, 0x1E2B3B);
+			a.fog_density = 0.0110f;
+			a.fog_height_falloff = 0.085f;
+			a.fog_start_dist = 15.5f;
+			a.far_silhouette_preserve = 0.44f;
+			a.godray_strength = 0.06f;
 			set_srgb(a.godray_color, 0x9EB4C8);
 			a.starsea_intensity = 0.0f;
-			a.storm_lightning = 0.08f;
-			a.night_rim_floor = 0.24f;
-			a.shadow_softness = 2.6f;
-			a.ao_strength = 0.72f;
+			a.storm_lightning = 0.06f;
+			a.night_rim_floor = 0.28f;
+			a.shadow_softness = 2.8f;
+			a.ao_strength = 0.78f;
 
 			e.time_of_day_hours = 16.5f;
 			e.rain_intensity = 0.88f;
@@ -527,15 +607,15 @@ HFAtmosphereParamsPod make_atmosphere_preset(uint32_t p_preset_id, HFGlobalEnvSt
 			e.ambient_temp = 0.35f;
 			e.wind[0] = 1.35f; e.wind[1] = 0.0f; e.wind[2] = 0.45f;
 
-			p.exposure = 1.12f;
-			p.bloom_strength = 0.26f;
-			p.bloom_threshold = 1.15f;
-			p.dof_strength = 0.20f;
-			p.saturation = 0.94f;
-			p.contrast = 1.05f;
-			p.vignette = 0.24f;
-			p.grade_lift[0] = -0.005f; p.grade_lift[1] = 0.002f; p.grade_lift[2] = 0.012f;
-			p.grade_gain[0] = 0.95f; p.grade_gain[1] = 0.99f; p.grade_gain[2] = 1.06f;
+			p.exposure = 1.14f;
+			p.bloom_strength = 0.30f;
+			p.bloom_threshold = 1.08f;
+			p.dof_strength = 0.14f;
+			p.saturation = 1.04f;
+			p.contrast = 1.08f;
+			p.vignette = 0.22f;
+			p.grade_lift[0] = 0.002f; p.grade_lift[1] = 0.006f; p.grade_lift[2] = 0.014f;
+			p.grade_gain[0] = 0.98f; p.grade_gain[1] = 1.00f; p.grade_gain[2] = 1.05f;
 			break;
 		}
 		case HF_ATMO_ACT2_FACTORY: {
@@ -548,8 +628,9 @@ HFAtmosphereParamsPod make_atmosphere_preset(uint32_t p_preset_id, HFGlobalEnvSt
 			set_srgb(a.sky_ground, 0x442116);
 			a.ambient_intensity = 0.46f;
 			set_srgb(a.fog_color, 0x4A362C);
-			a.fog_density = 0.0165f;
+			a.fog_density = 0.0125f;
 			a.fog_height_falloff = 0.11f;
+			a.fog_start_dist = 14.0f;
 			a.far_silhouette_preserve = 0.46f;
 			a.godray_strength = 0.62f;
 			set_srgb(a.godray_color, 0xCFE4FF);
@@ -584,8 +665,9 @@ HFAtmosphereParamsPod make_atmosphere_preset(uint32_t p_preset_id, HFGlobalEnvSt
 			set_srgb(a.sky_ground, 0x3A291C);
 			a.ambient_intensity = 0.48f;
 			set_srgb(a.fog_color, 0x3E342C);
-			a.fog_density = 0.014f;
+			a.fog_density = 0.0105f;
 			a.fog_height_falloff = 0.14f;
+			a.fog_start_dist = 14.0f;
 			a.far_silhouette_preserve = 0.42f;
 			a.godray_strength = 0.26f;
 			set_srgb(a.godray_color, 0xFFBA66);
@@ -620,8 +702,9 @@ HFAtmosphereParamsPod make_atmosphere_preset(uint32_t p_preset_id, HFGlobalEnvSt
 			set_srgb(a.sky_ground, 0xB8C2CC);
 			a.ambient_intensity = 0.72f;
 			set_srgb(a.fog_color, 0xDCE4EC);
-			a.fog_density = 0.0042f;
+			a.fog_density = 0.0038f;
 			a.fog_height_falloff = 0.04f;
+			a.fog_start_dist = 24.0f;
 			a.far_silhouette_preserve = 0.55f;
 			a.godray_strength = 0.14f;
 			set_srgb(a.godray_color, 0xE6F2FF);
@@ -656,8 +739,9 @@ HFAtmosphereParamsPod make_atmosphere_preset(uint32_t p_preset_id, HFGlobalEnvSt
 			set_srgb(a.sky_ground, 0x262034);
 			a.ambient_intensity = 0.50f;
 			set_srgb(a.fog_color, 0x9C6E66);
-			a.fog_density = 0.0068f;
+			a.fog_density = 0.0055f;
 			a.fog_height_falloff = 0.15f;
+			a.fog_start_dist = 22.0f;
 			a.far_silhouette_preserve = 0.52f;
 			a.godray_strength = 0.30f;
 			set_srgb(a.godray_color, 0xFFD8A0);
@@ -695,8 +779,9 @@ HFAtmosphereParamsPod make_atmosphere_preset(uint32_t p_preset_id, HFGlobalEnvSt
 			set_srgb(a.sky_ground, 0x3D3935);
 			a.ambient_intensity = 0.58f;
 			set_srgb(a.fog_color, 0x5E5B57);
-			a.fog_density = 0.0012f;
+			a.fog_density = 0.0010f;
 			a.fog_height_falloff = 0.05f;
+			a.fog_start_dist = 32.0f;
 			a.far_silhouette_preserve = 0.85f;
 			a.godray_strength = 0.0f;
 			a.starsea_intensity = 0.0f;
@@ -720,24 +805,25 @@ HFAtmosphereParamsPod make_atmosphere_preset(uint32_t p_preset_id, HFGlobalEnvSt
 		}
 		case HF_ATMO_ACT1_SUNSET:
 		default: {
-			// ENV_ACT1_SUNSET: Iconic Act 1 low 22 deg golden sunset (#FFAE66) + cool slate fill (#6B7E96)
+			// Wave 1 ENV_ACT1_SUNSET: Crisp golden-hour 22 deg sunset (#FFA85A) + cool slate sky fill + clear foreground (fog_start=17.5m)!
 			a.key_dir[0] = 0.62f; a.key_dir[1] = 0.39f; a.key_dir[2] = 0.68f; normalize3(a.key_dir);
-			a.key_intensity = 2.75f;
-			set_srgb(a.key_color, 0xFFAE66);
-			set_srgb(a.sky_zenith, 0x2F4159);
-			set_srgb(a.sky_horizon, 0xD9824E);
-			set_srgb(a.sky_ground, 0x3B2B20);
-			a.ambient_intensity = 0.55f;
-			set_srgb(a.fog_color, 0xB8734A);
-			a.fog_density = 0.0105f;
+			a.key_intensity = 2.85f;
+			set_srgb(a.key_color, 0xFFA85A);
+			set_srgb(a.sky_zenith, 0x263B58);
+			set_srgb(a.sky_horizon, 0xE28E54);
+			set_srgb(a.sky_ground, 0x38261B);
+			a.ambient_intensity = 0.48f;
+			set_srgb(a.fog_color, 0xAA6E48);
+			a.fog_density = 0.0052f;
 			a.fog_height_falloff = 0.095f;
-			a.far_silhouette_preserve = 0.44f;
-			a.godray_strength = 0.24f;
+			a.fog_start_dist = 17.5f;
+			a.far_silhouette_preserve = 0.48f;
+			a.godray_strength = 0.22f;
 			set_srgb(a.godray_color, 0xFFC078);
 			a.starsea_intensity = 0.05f;
 			a.night_rim_floor = 0.16f;
 			a.shadow_softness = 6.2f;
-			a.ao_strength = 0.68f;
+			a.ao_strength = 0.72f;
 
 			e.time_of_day_hours = 17.75f;
 			e.rain_intensity = 0.0f;
@@ -747,11 +833,11 @@ HFAtmosphereParamsPod make_atmosphere_preset(uint32_t p_preset_id, HFGlobalEnvSt
 			p.exposure = 1.04f;
 			p.bloom_strength = 0.22f;
 			p.bloom_threshold = 1.25f;
-			p.dof_strength = 0.24f;
-			p.saturation = 1.06f;
-			p.contrast = 1.03f;
-			p.vignette = 0.18f;
-			p.grade_lift[0] = 0.006f; p.grade_lift[1] = 0.002f; p.grade_lift[2] = -0.002f;
+			p.dof_strength = 0.16f;
+			p.saturation = 1.08f;
+			p.contrast = 1.06f;
+			p.vignette = 0.16f;
+			p.grade_lift[0] = 0.004f; p.grade_lift[1] = 0.001f; p.grade_lift[2] = -0.002f;
 			p.grade_gain[0] = 1.04f; p.grade_gain[1] = 1.00f; p.grade_gain[2] = 0.95f;
 			break;
 		}
@@ -802,6 +888,8 @@ const char *atmosphere_preset_name(uint32_t p_preset_id) {
 
 struct HFLightingAtmosphere::Impl {
 	Buffer<HFGpuMaterialDesc> material_buf;
+	Buffer<HFGpuCraftTintDesc> craft_tint_buf;
+	Buffer<HFGpuVfxArc> vfx_arc_buf;
 	Buffer<HFGpuLightDesc> light_buf;
 	Buffer<HFGpuEnvVolume> env_vol_buf;
 	Buffer<uint> tile_light_counts;
@@ -822,11 +910,15 @@ struct HFLightingAtmosphere::Impl {
 
 	// Persistent host staging arrays (kept alive across async GPU commits!)
 	std::array<HFGpuMaterialDesc, kMaxMaterials> host_gpu_materials = {};
+	std::array<HFGpuCraftTintDesc, kMaxCraftTints> host_gpu_tints = {};
+	std::array<HFGpuVfxArc, kMaxVfxArcs> host_gpu_vfx_arcs = {};
 	std::array<HFGpuLightDesc, kMaxLocalLights> host_gpu_lights = {};
 	std::array<HFGpuEnvVolume, kMaxLocalEnvVolumes> host_gpu_env_vols = {};
 
 	mutable std::mutex state_mtx;
 	std::array<HFMaterialDescPod, kMaxMaterials> host_materials;
+	std::array<HFCraftTintDescPod, kMaxCraftTints> host_tints = {};
+	std::vector<HFVfxArcPod> host_vfx_arcs;
 	std::vector<HFLightDescPod> host_lights;
 	std::vector<HFLocalEnvVolumePod> host_env_vols;
 	std::vector<HFLocalEnvVolumePod> host_auto_env_vols;
@@ -844,9 +936,12 @@ struct HFLightingAtmosphere::Impl {
 	float last_frame_time = 0.0f;
 
 	bool materials_dirty = true;
+	bool tints_dirty = true;
+	bool vfx_arcs_dirty = true;
 	bool env_vols_dirty = true;
 	uint32_t active_light_count = 0u;
 	uint32_t active_env_vol_count = 0u;
+	uint32_t active_vfx_arc_count = 0u;
 	HFGpuEnvLightingUniforms cached_gpu_eu = {};
 
 	// Strict-XIR Kernels
@@ -866,7 +961,8 @@ struct HFLightingAtmosphere::Impl {
 	std::optional<Shader2D<
 			Volume<float>, Buffer<uint>,
 			Buffer<HFGpuDynamicInstance>, Buffer<uint>, Buffer<HFGpuInstanceDeform>,
-			Buffer<HFGpuMaterialDesc>, Buffer<HFGpuLightDesc>, Buffer<uint>, Buffer<uint>,
+			Buffer<HFGpuMaterialDesc>, Buffer<HFGpuCraftTintDesc>, Buffer<HFGpuVfxArc>,
+			Buffer<HFGpuLightDesc>, Buffer<uint>, Buffer<uint>,
 			Buffer<HFGpuEnvVolume>,
 			Image<float>, Image<uint>, Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>,
 			Image<float>, Image<float>,
@@ -880,8 +976,9 @@ struct HFLightingAtmosphere::Impl {
 			sh_volumetric_quarter;
 
 	std::optional<Shader2D<
-			Buffer<HFGpuLightDesc>, Buffer<HFGpuEnvVolume>,
-			Image<float>, Image<float>, Image<float>, Image<float>,
+			Buffer<HFGpuLightDesc>, Buffer<HFGpuEnvVolume>, Buffer<HFGpuVfxArc>,
+			Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>,
+			Image<float>, Image<float>, Image<float>,
 			HFSpike2Uniforms, HFGpuEnvLightingUniforms>>
 			sh_transparent_atmo;
 
@@ -921,6 +1018,8 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 	auto t0 = Clock::now();
 
 	impl->material_buf = p_device.create_buffer<HFGpuMaterialDesc>(kMaxMaterials);
+	impl->craft_tint_buf = p_device.create_buffer<HFGpuCraftTintDesc>(kMaxCraftTints);
+	impl->vfx_arc_buf = p_device.create_buffer<HFGpuVfxArc>(kMaxVfxArcs);
 	impl->light_buf = p_device.create_buffer<HFGpuLightDesc>(kMaxLocalLights);
 	impl->env_vol_buf = p_device.create_buffer<HFGpuEnvVolume>(kMaxLocalEnvVolumes);
 	const uint32_t max_tiles = kMaxTileX * kMaxTileY;
@@ -1273,7 +1372,7 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 						Var<HFGpuDynamicInstance> inst = scene_insts.read(idx);
 						Float2 w_iv = ray_aabb(s_ro, s_inv_rd, inst.world_aabb_min.xyz(), inst.world_aabb_max.xyz());
 						Float wt0 = max(w_iv.x, 0.015f);
-						Float wt1 = min(w_iv.y, 12.0f);
+						Float wt1 = min(w_iv.y, 18.5f);
 						$if (wt0 < wt1) {
 							Var<HFGpuBlueprintDesc> bp = scene_bps.read(inst.ids_meta.y);
 							Float3 l_ro = make_float3(
@@ -1312,15 +1411,24 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 					};
 				};
 
-				UInt t1 = project_sun_tile(0.60f);
-				UInt t2 = project_sun_tile(1.40f);
-				UInt t3 = project_sun_tile(2.45f);
-				UInt t4 = project_sun_tile(3.80f);
+				// Wave 1 extended dynamic soft shadow reach (up to ~16.5m across 8 geometric screen-projected tiles!)
+				UInt t1 = project_sun_tile(0.55f);
+				UInt t2 = project_sun_tile(1.35f);
+				UInt t3 = project_sun_tile(2.55f);
+				UInt t4 = project_sun_tile(4.20f);
+				UInt t5 = project_sun_tile(6.40f);
+				UInt t6 = project_sun_tile(9.20f);
+				UInt t7 = project_sun_tile(12.60f);
+				UInt t8 = project_sun_tile(16.50f);
 				trace_tile_shadow(t0);
 				$if (t1 != t0 & sha > 0.05f) { trace_tile_shadow(t1); };
 				$if (t2 != t0 & t2 != t1 & sha > 0.05f) { trace_tile_shadow(t2); };
 				$if (t3 != t0 & t3 != t1 & t3 != t2 & sha > 0.05f) { trace_tile_shadow(t3); };
-				$if (t4 != t0 & t4 != t1 & t4 != t2 & t4 != t3 & sha > 0.05f) { trace_tile_shadow(t4); };
+				$if (t4 != t3 & t4 != t2 & t4 != t0 & sha > 0.05f) { trace_tile_shadow(t4); };
+				$if (t5 != t4 & t5 != t3 & sha > 0.05f) { trace_tile_shadow(t5); };
+				$if (t6 != t5 & t6 != t4 & sha > 0.05f) { trace_tile_shadow(t6); };
+				$if (t7 != t6 & t7 != t5 & sha > 0.05f) { trace_tile_shadow(t7); };
+				$if (t8 != t7 & t8 != t6 & sha > 0.05f) { trace_tile_shadow(t8); };
 			};
 		};
 
@@ -1357,6 +1465,8 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 									  BufferUInt inst_id_to_idx,
 									  BufferVar<HFGpuInstanceDeform> deform_buf,
 									  BufferVar<HFGpuMaterialDesc> mat_buf,
+									  BufferVar<HFGpuCraftTintDesc> craft_tint_buf_in,
+									  BufferVar<HFGpuVfxArc> vfx_arc_buf_in,
 									  BufferVar<HFGpuLightDesc> lights,
 									  BufferUInt tile_light_counts_in,
 									  BufferUInt tile_light_lists_in,
@@ -1398,6 +1508,7 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 
 		UInt packed_mat = in_mat_id.read(px).x;
 		UInt mat_id = packed_mat & 0xFFu;
+		UInt tint_id = (packed_mat >> 8u) & 0x7Fu;
 		UInt hit_c = (packed_mat >> 16u) & 0xFu;
 		UInt palette_idx = (packed_mat >> 20u) & 0xFFu;
 		UInt mat_flags = (packed_mat >> 28u) & 0xFu;
@@ -1485,6 +1596,9 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 				fwd_r0, fwd_r1, fwd_r2, eff_time,
 				dry_in, shell_in, kint_glow, g3a.y, sm_12fps, mat_buf,
 				ent_fp_phase, kint_wave, ck0, ck1, ck_cnt, freeze_r, pixel_cone);
+
+		// Wave 1: Zero-VRAM-overhead Per-Op Craft Tint (gbuf2_mat_id[8..14] -> 128-slot color/roughness palette)
+		mat_lib::apply_craft_tint(tint_id, craft_tint_buf_in, surf);
 
 		mat_lib::apply_env_material_modifier(
 				pos, geom_nor, view_dir, eff_time,
@@ -1574,6 +1688,33 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 			};
 		};
 
+		// 6B. Living 3D Kintsugi Energy Arc Warm Ground Light Spill (casts glowing golden band onto wet mud & crust!)
+		UInt arc_cnt_lit = min(as<uint>(eu.wave1_fog_vfx.y), kMaxVfxArcs);
+		$if (arc_cnt_lit > 0u) {
+			$for (ai, arc_cnt_lit) {
+				Var<HFGpuVfxArc> arc = vfx_arc_buf_in.read(ai);
+				Float g_str = arc.ground_flags.x;
+				$if (g_str > 0.01f) {
+					Float3 ap0 = arc.p0_sag.xyz();
+					Float3 ap1 = arc.p1_rad.xyz();
+					Float3 ab = ap1 - ap0;
+					Float ab_len2 = max(dot(ab, ab), 1e-4f);
+					Float proj_t = clamp(dot(pos - ap0, ab) / ab_len2, 0.0f, 1.0f);
+					Float sag = arc.p0_sag.w;
+					Float3 arc_pt = lerp(ap0, ap1, proj_t) - make_float3(0.0f, 4.0f * sag * proj_t * (1.0f - proj_t), 0.0f);
+					Float3 to_arc = arc_pt - pos;
+					Float d2 = dot(to_arc, to_arc);
+					$if (d2 < 12.25f) {
+						Float dist_a = sqrt(max(d2, 1e-4f));
+						Float3 l_dir_a = to_arc / dist_a;
+						Float att_a = g_str * 2.2f * exp(-dist_a * 0.95f) / (d2 + 0.42f);
+						Float3 l_rad_a = arc.halo_spd.xyz() * (arc.core_int.w * att_a);
+						col += mat_lib::eval_pbr_direct_light(surf, view_dir, l_dir_a, l_rad_a, 0.15f);
+					};
+				};
+			};
+		};
+
 		// 7. Hemisphere Split-Sum IBL (Sky + Ground Bounce + Specular/Clearcoat Environment Reflection!)
 		Float3 N = surf.normal;
 		Float NdotV = clamp(dot(N, view_dir), 0.0f, 1.0f);
@@ -1632,9 +1773,9 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 
 		col += indirect_diff + indirect_spec + rim_col + surf.emissive;
 
-		// Preserve G-Buffer explicit emissive accents (e.g. hot voxel brush embers)
-		$if (g3b.w > 0.02f & mat_id != uint(HF_AMAT_EMISSIVE_LAMP)) {
-			col += make_float3(1.45f, 0.34f, 0.05f) * (g3b.w * 0.75f);
+		// Preserve G-Buffer explicit emissive accents strictly on dynamic non-terrain entities (zero flat terrain peach blobs!)
+		$if (is_dyn & g3b.w > 0.02f & mat_id != uint(HF_AMAT_EMISSIVE_LAMP) & mat_id != uint(HF_AMAT_WASTELAND_EARTH) & mat_id != uint(HF_AMAT_GLOWING_EMBERS_KILN)) {
+			col += make_float3(1.45f, 0.34f, 0.05f) * (g3b.w * 0.55f);
 		};
 
 		out_lit_hdr.write(px, make_float4(max(col, make_float3(0.0f)), ao));
@@ -1676,6 +1817,7 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 
 		Float3 gr_accum = def(make_float3(0.0f));
 		Float steam_accum = def(0.0f);
+		Float steam_warm_accum = def(0.0f);
 		Float3 key_dir = normalize(eu.key_dir_int.xyz());
 		Float cos_theta = dot(rd, key_dir);
 		// Henyey-Greenstein forward scattering phase (g=0.55)
@@ -1737,11 +1879,18 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 								Float ts = ta + (cast<float>(si) + 0.5f) * sdt;
 								Float3 sp = ro + rd * ts;
 								Float3 rel = sp - fc;
-								Float h_norm = clamp(rel.y / 3.4f, 0.0f, 1.0f);
-								Float rad_h = length(rel.xz()) / (outer_r * (0.45f + 0.55f * h_norm));
-								Float cyl = (1.0f - smoothstep(0.32f, 1.12f, rad_h)) * smoothstep(-0.08f, 0.30f, rel.y) * (1.0f - h_norm);
-								Float billow = mat_lib::fbm2_f(sp * 1.45f - make_float3(eu.wind_csea_str.x * t_sec * 0.5f, t_sec * 1.25f, eu.wind_csea_str.z * t_sec * 0.5f));
-								steam_accum += cyl * smoothstep(0.24f, 0.80f, billow) * steam_str * sdt * 0.34f;
+								Float h_norm = clamp(rel.y / 3.2f, 0.0f, 1.0f);
+								Float rad_h = length(rel.xz()) / (outer_r * (0.36f + 0.52f * h_norm));
+								Float cyl = (1.0f - smoothstep(0.24f, 1.08f, rad_h)) * smoothstep(-0.06f, 0.28f, rel.y) * (1.0f - h_norm);
+								// 2-octave curling wispy smoke plume instead of uniform grey sphere!
+								Float3 drift = make_float3(eu.wind_csea_str.x * t_sec * 0.55f, t_sec * 1.35f, eu.wind_csea_str.z * t_sec * 0.55f);
+								Float b1 = mat_lib::fbm2_f(sp * 1.35f - drift);
+								Float b2 = mat_lib::noise3_f(sp * 3.10f - drift * 1.65f + make_float3(b1 * 1.8f, 0.0f, -b1 * 1.5f));
+								Float wisp = smoothstep(0.28f, 0.82f, b1 * 0.65f + b2 * 0.35f);
+								Float d_st = cyl * wisp * steam_str * sdt * 0.30f;
+								steam_accum += d_st;
+								// Bottom-lit warm amber kiln radiance fades smoothly upward into cool rain vapor!
+								steam_warm_accum += d_st * pow(1.0f - h_norm, 1.75f) * clamp(fv.ext_p0.w, 0.25f, 1.35f);
 							};
 						};
 					};
@@ -1749,9 +1898,12 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 			};
 		};
 
-		Float3 steam_col = lerp(eu.fog_col_dens.xyz() * 1.25f, make_float3(0.92f, 0.95f, 0.98f), 0.72f);
-		Float3 out_rgb = gr_accum + steam_col * min(steam_accum, 0.85f);
-		out_vol_qtr.write(qpx, make_float4(out_rgb, clamp(steam_accum, 0.0f, 0.78f)));
+		Float warm_ratio = clamp(steam_warm_accum / max(steam_accum, 1e-4f), 0.0f, 1.0f);
+		Float3 steam_cool = lerp(eu.sky_hor_ao.xyz() * 1.15f, make_float3(0.76f, 0.84f, 0.92f), 0.58f);
+		Float3 steam_warm = make_float3(1.18f, 0.52f, 0.16f);
+		Float3 steam_col = lerp(steam_cool, steam_warm, warm_ratio * 0.82f);
+		Float3 out_rgb = gr_accum + steam_col * min(steam_accum, 0.72f);
+		out_vol_qtr.write(qpx, make_float4(out_rgb, clamp(steam_accum, 0.0f, 0.66f)));
 	};
 
 	// ========================================================================
@@ -1828,7 +1980,12 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 
 	Kernel2D k_transparent_atmo = [&](BufferVar<HFGpuLightDesc> lights,
 										  BufferVar<HFGpuEnvVolume> env_vols,
+										  BufferVar<HFGpuVfxArc> vfx_arcs_in,
 										  ImageFloat in_depth,
+										  ImageFloat in_normal_curv,
+										  ImageUInt in_mat_id,
+										  ImageFloat in_gbuf3a,
+										  ImageFloat in_gbuf3b,
 										  ImageFloat in_lit_hdr,
 										  ImageFloat in_vol_qtr,
 										  ImageFloat out_lit_atmo,
@@ -2095,20 +2252,101 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 			};
 		};
 
-		// 2. Height Exponential Fog + 55-160m Far Landmark Silhouette Preservation!
+		// 2. Height Exponential Fog with Wave 1 Near-Clear Protection Band (fog_start_dist) & 55-160m Silhouette Preservation!
 		Float fog_dens = eu.fog_col_dens.w;
 		$if (t_hit > 0.0f & fog_dens > 1e-5f) {
-			Float3 hit_p = ro + rd * t_scene;
-			Float h_fall = max(eu.fog_h_sil_gr_st.x, 0.01f);
-			Float h_avg = max(0.5f * (ro.y + hit_p.y), -2.0f);
-			Float h_fac = exp(-max(h_avg, 0.0f) * h_fall);
-			Float opt_d = t_scene * fog_dens * (0.42f + 0.58f * h_fac);
-			Float fog_t = 1.0f - exp(-opt_d * (1.0f + opt_d * 0.18f));
-			// Preserve 55-160m far landmark silhouettes (Babel Tower / Steam Factory) so they stay bold & legible!
-			Float max_fog = 1.0f - clamp(eu.fog_h_sil_gr_st.y, 0.08f, 0.85f) * smoothstep(32.0f, 95.0f, t_scene);
-			fog_t = clamp(fog_t, 0.0f, max_fog);
-			Float3 fog_c = lerp(eu.fog_col_dens.xyz(), sky_bg, smoothstep(45.0f, 145.0f, t_scene) * 0.45f);
-			col = lerp(col, fog_c, fog_t);
+			Float fog_start = max(eu.wave1_fog_vfx.x, 0.0f);
+			Float t_fog = max(t_scene - fog_start, 0.0f);
+			$if (t_fog > 0.001f) {
+				Float3 hit_p = ro + rd * t_scene;
+				Float h_fall = max(eu.fog_h_sil_gr_st.x, 0.01f);
+				Float h_avg = max(0.5f * (ro.y + hit_p.y), -2.0f);
+				Float h_fac = exp(-max(h_avg, 0.0f) * h_fall);
+				Float opt_d = t_fog * fog_dens * (0.42f + 0.58f * h_fac);
+				Float fog_t = 1.0f - exp(-opt_d * (1.0f + opt_d * 0.16f));
+				// Preserve 55-160m far landmark silhouettes (Babel Tower / Steam Factory) so they stay bold & legible!
+				Float max_fog = 1.0f - clamp(eu.fog_h_sil_gr_st.y, 0.08f, 0.85f) * smoothstep(32.0f, 95.0f, t_scene);
+				fog_t = clamp(fog_t, 0.0f, max_fog);
+				Float3 fog_c = lerp(eu.fog_col_dens.xyz(), sky_bg, smoothstep(45.0f, 145.0f, t_scene) * 0.45f);
+				col = lerp(col, fog_c, fog_t);
+			};
+		};
+
+		// 2B. Wave 1 Living 3D GPU Kintsugi Energy Arcs (drooping catenary curve + spiraling filigree strands + depth occlusion!)
+		UInt arc_cnt = min(as<uint>(eu.wave1_fog_vfx.y), kMaxVfxArcs);
+		$if (arc_cnt > 0u) {
+			$for (ai, arc_cnt) {
+				Var<HFGpuVfxArc> arc = vfx_arcs_in.read(ai);
+				Float3 ap0 = arc.p0_sag.xyz();
+				Float3 ap1 = arc.p1_rad.xyz();
+				Float sag = arc.p0_sag.w;
+				Float rad = max(arc.p1_rad.w, 0.018f);
+				Float inten = arc.core_int.w;
+				Float fspd = arc.halo_spd.w;
+				UInt aflags = as<uint>(arc.ground_flags.y);
+				Bool is_fiery = (aflags & 1u) != 0u;
+				Float3 mid_c = (ap0 + ap1) * 0.5f - make_float3(0.0f, sag * 2.0f, 0.0f);
+
+				// Evaluate closest ray distance across 10 Bezier catenary segments (with true 3D depth test vs t_scene!)
+				Float best_d = def(1e5f);
+				Float best_u = def(0.5f);
+				Float best_t_ray = def(1e5f);
+				Float3 best_off = def(make_float3(0.0f));
+				Float3 seg_prev = ap0;
+				$for (si, 10u) {
+					Float u1 = cast<float>(si + 1u) * 0.1f;
+					Float om = 1.0f - u1;
+					Float3 seg_next = (om * om) * ap0 + (2.0f * om * u1) * mid_c + (u1 * u1) * ap1;
+					Float3 seg_v = seg_next - seg_prev;
+					Float3 w0 = ro - seg_prev;
+					Float a_d = dot(rd, rd);
+					Float b_d = dot(rd, seg_v);
+					Float c_d = dot(seg_v, seg_v);
+					Float d_d = dot(rd, w0);
+					Float e_d = dot(seg_v, w0);
+					Float denom = max(a_d * c_d - b_d * b_d, 1e-5f);
+					Float s_c = clamp((a_d * e_d - b_d * d_d) / denom, 0.0f, 1.0f);
+					Float t_r = max((b_d * s_c - d_d) / max(a_d, 1e-5f), 0.05f);
+					Float3 pt_ray = ro + rd * t_r;
+					Float3 pt_seg = seg_prev + seg_v * s_c;
+					Float3 diff = pt_ray - pt_seg;
+					Float dist_s = length(diff);
+					$if (dist_s < best_d & t_r < t_scene + 0.18f) {
+						best_d = dist_s;
+						best_u = (cast<float>(si) + s_c) * 0.1f;
+						best_t_ray = t_r;
+						best_off = diff;
+					};
+					seg_prev = seg_next;
+				};
+
+				$if (best_d < rad * 7.5f & best_t_ray < t_scene + 0.18f) {
+					// Delicate living Kintsugi golden silk ribbon + twin spiraling filigree sub-strands (Concept 10b!)
+					Float end_taper = smoothstep(0.0f, 0.08f, best_u) * smoothstep(1.0f, 0.92f, best_u);
+					Float pulse = 0.80f + 0.20f * sin(best_u * 14.0f - t_sec * fspd);
+					Float spark_bead = pow(0.5f + 0.5f * sin(best_u * 28.0f - t_sec * (fspd * 1.9f)), 7.0f);
+
+					// Organic shimmering S-wave + twin twisting golden silk filigree strands
+					Float twist_ph = best_u * 22.0f - t_sec * (fspd * 1.25f);
+					Float env_w = 0.35f + 0.65f * sin(best_u * 3.14159f);
+					Float3 strand_off = make_float3(cos(twist_ph), sin(twist_ph) * 0.85f, sin(twist_ph * 0.73f)) * (rad * 2.15f * env_w);
+					Float d_strand1 = length(best_off - strand_off);
+					Float d_strand2 = length(best_off + strand_off * 0.82f);
+
+					Float core_glow = exp(-(best_d * best_d) / max(rad * rad * 0.22f, 1e-5f));
+					Float strand_glow = (exp(-(d_strand1 * d_strand1) / max(rad * rad * 0.14f, 1e-5f)) +
+												exp(-(d_strand2 * d_strand2) / max(rad * rad * 0.14f, 1e-5f))) * 0.72f;
+					Float halo_glow = exp(-best_d / max(rad * 2.15f, 1e-4f)) * 0.32f;
+
+					Float3 c_core = arc.core_int.xyz();
+					Float3 c_halo = arc.halo_spd.xyz();
+					Float fiery_boost = ite(is_fiery, 1.32f, 1.0f);
+					Float3 arc_rgb = (c_core * (core_glow * (1.15f + spark_bead * 0.80f)) +
+											 c_halo * (strand_glow * 1.10f + halo_glow * 0.82f)) *
+							(inten * pulse * fiery_boost * (0.35f + 0.65f * end_taper));
+					col += arc_rgb;
+				};
+			};
 		};
 
 		// 3. Smooth Bilinear Upsample of Quarter-Res Volumetrics (God-Rays + Water-Fire Steam!)
@@ -2148,35 +2386,44 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 			Float3 rain_col = lerp(eu.sky_hor_ao.xyz(), make_float3(0.75f, 0.84f, 0.92f), 0.50f);
 			col += rain_col * (rain_acc * rain * 0.32f);
 
-			// World-space expanding raindrop splash rings on exposed horizontal ground
-			// (reconstruct surface normal cheaply from neighboring depth samples so Pass 2C ABI stays untouched)
-			$if (t_hit > 0.0f & t_scene < 32.0f) {
-				Float3 hit_p = ro + rd * t_scene;
-				UInt2 px_r = make_uint2(min(px.x + 1u, res.x - 1u), px.y);
-				UInt2 px_d = make_uint2(px.x, min(px.y + 1u, res.y - 1u));
-				Float t_r = in_depth.read(px_r).x;
-				Float t_d = in_depth.read(px_d).x;
-				Float2 uv_r = (make_float2(px_r) + 0.5f) / f_res;
-				Float2 ndc_r = make_float2((uv_r.x * 2.0f - 1.0f) * u.cam_right_aspect.w, 1.0f - uv_r.y * 2.0f);
-				Float3 rd_r = normalize(ndc_r.x * u.cam_right_aspect.xyz() + ndc_r.y * u.cam_up_tmax.xyz() + u.cam_ro_focal.w * u.cam_fwd_time.xyz());
-				Float2 uv_d = (make_float2(px_d) + 0.5f) / f_res;
-				Float2 ndc_d = make_float2((uv_d.x * 2.0f - 1.0f) * u.cam_right_aspect.w, 1.0f - uv_d.y * 2.0f);
-				Float3 rd_d = normalize(ndc_d.x * u.cam_right_aspect.xyz() + ndc_d.y * u.cam_up_tmax.xyz() + u.cam_ro_focal.w * u.cam_fwd_time.xyz());
-				Float3 p_r = ro + rd_r * ite(t_r > 0.0f, t_r, t_scene);
-				Float3 p_d = ro + rd_d * ite(t_d > 0.0f, t_d, t_scene);
-				Float3 cr = cross(p_d - hit_p, p_r - hit_p);
-				Float cr_len = length(cr);
-				Float up_dot = ite(cr_len > 1e-6f, abs(cr.y) / cr_len, 0.0f);
-				Float ground_mask = smoothstep(0.76f, 0.94f, up_dot) * smoothstep(32.0f, 10.0f, t_scene);
-				$if (ground_mask > 0.02f) {
-					Float2 rp = hit_p.xz() * 1.45f;
-					Float2 rc = floor(rp);
-					Float2 rf = fract(rp) - 0.5f;
-					Float rh = mat_lib::hash31_f(make_float3(rc.x, rc.y, 17.3f));
-					Float ph = fract(t_sec * (1.25f + 0.5f * rh) + rh);
-					Float r_dist = length(rf - (make_float2(rh, fract(rh * 7.13f)) - 0.5f) * 0.45f);
-					Float ring = smoothstep(0.045f, 0.0f, abs(r_dist - ph * 0.42f)) * (1.0f - ph) * smoothstep(0.0f, 0.12f, ph);
-					col += make_float3(0.55f, 0.64f, 0.72f) * (ring * ground_mask * rain * 0.26f);
+			// Wave 1 Dry/Sheltered Zero-Ripple Gate: ripples ONLY on exposed flat wet mud (0.0% on dry brick/ledges/baked crust/shelter!)
+			$if (t_hit > 0.0f & t_scene < 28.0f) {
+				UInt p_mat_r = in_mat_id.read(px).x;
+				UInt mat_r = p_mat_r & 0xFFu;
+				Float4 g3a_r = in_gbuf3a.read(px);
+				Float4 g3b_r = in_gbuf3b.read(px);
+				Float3 g1_nor = in_normal_curv.read(px).xyz();
+				// Strict wet exposed mud mask (excludes dry ledges, red brick, baked crust dry_crack>=0.22, hot cores, and sheltered roofs/brims!)
+				Bool is_mud_floor = (mat_r == uint(HF_AMAT_WASTELAND_EARTH));
+				Float wet_gate = smoothstep(0.48f, 0.78f, g3a_r.x) *
+						(1.0f - smoothstep(0.14f, 0.30f, g3a_r.w)) *
+						(1.0f - smoothstep(0.62f, 0.76f, g3a_r.y)) *
+						(1.0f - smoothstep(0.18f, 0.45f, g3b_r.z)) *
+						smoothstep(0.84f, 0.96f, g1_nor.y) *
+						smoothstep(28.0f, 9.0f, t_scene);
+				$if (is_mud_floor & wet_gate > 0.02f) {
+					Float3 hit_p = ro + rd * t_scene;
+					// Two non-aligned rotated octaves of delicate, sparse raindrop rings (never cartoony grid polka-dots!)
+					auto eval_ripple_layer = [&](Float2 p_xz, Float freq, Float speed, Float seed_z) {
+						Float2 rp = p_xz * freq;
+						Float2 rc = floor(rp);
+						Float2 rf = fract(rp) - 0.5f;
+						Float rh = mat_lib::hash31_f(make_float3(rc.x, rc.y, seed_z));
+						Float rh2 = fract(rh * 13.37f);
+						Float ph = fract(t_sec * (speed + 0.45f * rh) + rh);
+						Float r_dist = length(rf - (make_float2(rh, rh2) - 0.5f) * 0.56f);
+						Float max_r = 0.22f + 0.20f * rh2;
+						Float ring_w = smoothstep(0.028f, 0.0f, abs(r_dist - ph * max_r));
+						Float life = (1.0f - ph) * (1.0f - ph) * smoothstep(0.0f, 0.10f, ph);
+						// Sparse occurrence so ripples feel calm & poetic (concept 10b / Art Law 3!)
+						Float sparse = smoothstep(0.56f, 0.86f, rh2);
+						return ring_w * life * sparse;
+					};
+					Float2 rot_xz = make_float2(hit_p.x * 0.80f - hit_p.z * 0.60f, hit_p.x * 0.60f + hit_p.z * 0.80f);
+					Float r1 = eval_ripple_layer(hit_p.xz(), 1.15f, 1.05f, 17.3f);
+					Float r2 = eval_ripple_layer(rot_xz + make_float2(3.7f, -2.1f), 1.75f, 1.35f, 41.9f) * 0.72f;
+					Float3 rip_tint = lerp(eu.sky_hor_ao.xyz() * 1.35f, make_float3(0.42f, 0.52f, 0.64f), 0.5f);
+					col += rip_tint * ((r1 + r2) * wet_gate * rain * 0.085f);
 				};
 			};
 		};
@@ -2394,6 +2641,47 @@ void HFLightingAtmosphere::reset_materials() {
 	impl->materials_dirty = true;
 }
 
+void HFLightingAtmosphere::set_craft_tint(uint32_t p_tint_id, const HFCraftTintDescPod &p_desc) {
+	if (!impl || p_tint_id >= kMaxCraftTints) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(impl->state_mtx);
+	impl->host_tints[p_tint_id] = p_desc;
+	impl->tints_dirty = true;
+}
+
+void HFLightingAtmosphere::reset_craft_tints() {
+	if (!impl) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(impl->state_mtx);
+	for (uint32_t i = 0u; i < kMaxCraftTints; ++i) {
+		impl->host_tints[i] = HFCraftTintDescPod();
+	}
+	impl->tints_dirty = true;
+}
+
+void HFLightingAtmosphere::set_vfx_arcs(const std::vector<HFVfxArcPod> &p_arcs) {
+	if (!impl) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(impl->state_mtx);
+	impl->host_vfx_arcs = p_arcs;
+	if (impl->host_vfx_arcs.size() > kMaxVfxArcs) {
+		impl->host_vfx_arcs.resize(kMaxVfxArcs);
+	}
+	impl->vfx_arcs_dirty = true;
+}
+
+void HFLightingAtmosphere::clear_vfx_arcs() {
+	if (!impl) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(impl->state_mtx);
+	impl->host_vfx_arcs.clear();
+	impl->vfx_arcs_dirty = true;
+}
+
 void HFLightingAtmosphere::set_lights(const std::vector<HFLightDescPod> &p_lights) {
 	if (!impl) {
 		return;
@@ -2580,9 +2868,12 @@ void HFLightingAtmosphere::sync_and_record_light_cull(
 	(void)night_exp;
 
 	bool upload_mats = false;
+	bool upload_tints = false;
+	bool upload_arcs = false;
 	bool upload_vols = false;
 	uint32_t l_cnt = 0u;
 	uint32_t v_cnt = 0u;
+	uint32_t a_cnt = 0u;
 	HFGlobalEnvStatePod env_copy;
 	HFLookDevOverridePod ld_copy;
 
@@ -2594,6 +2885,24 @@ void HFLightingAtmosphere::sync_and_record_light_cull(
 			}
 			impl->materials_dirty = false;
 			upload_mats = true;
+		}
+		if (impl->tints_dirty) {
+			for (uint32_t i = 0u; i < kMaxCraftTints; ++i) {
+				impl->host_gpu_tints[i] = pack_craft_tint_gpu(impl->host_tints[i]);
+			}
+			impl->tints_dirty = false;
+			upload_tints = true;
+		}
+		if (impl->vfx_arcs_dirty) {
+			a_cnt = static_cast<uint32_t>(std::min(impl->host_vfx_arcs.size(), size_t(kMaxVfxArcs)));
+			for (uint32_t i = 0u; i < a_cnt; ++i) {
+				impl->host_gpu_vfx_arcs[i] = pack_vfx_arc_gpu(impl->host_vfx_arcs[i]);
+			}
+			impl->active_vfx_arc_count = a_cnt;
+			impl->vfx_arcs_dirty = false;
+			upload_arcs = true;
+		} else {
+			a_cnt = impl->active_vfx_arc_count;
 		}
 		l_cnt = static_cast<uint32_t>(std::min(impl->host_lights.size(), size_t(kMaxLocalLights)));
 		for (uint32_t i = 0u; i < l_cnt; ++i) {
@@ -2624,6 +2933,12 @@ void HFLightingAtmosphere::sync_and_record_light_cull(
 	if (upload_mats) {
 		p_cmd_list << impl->material_buf.copy_from(impl->host_gpu_materials.data());
 	}
+	if (upload_tints) {
+		p_cmd_list << impl->craft_tint_buf.copy_from(impl->host_gpu_tints.data());
+	}
+	if (upload_arcs && a_cnt > 0u) {
+		p_cmd_list << impl->vfx_arc_buf.view(0u, a_cnt).copy_from(impl->host_gpu_vfx_arcs.data());
+	}
 	if (l_cnt > 0u) {
 		p_cmd_list << impl->light_buf.view(0u, l_cnt).copy_from(impl->host_gpu_lights.data());
 	}
@@ -2649,6 +2964,7 @@ void HFLightingAtmosphere::sync_and_record_light_cull(
 	uint32_t ld_flags = (ld_copy.enabled ? 1u : 0u) | (ld_copy.stop_motion_12fps ? 2u : 0u) | (env_copy.use_time_of_day ? 4u : 0u);
 	eu.lookdev_pcov_pal_lt_sm = make_float4(ld_copy.paint_cover_bias, uint_to_float_bits_la(ld_copy.paint_palette), atmo.storm_lightning, uint_to_float_bits_la(ld_flags));
 	eu.counts_flags = make_uint4(l_cnt, v_cnt, tx, ty);
+	eu.wave1_fog_vfx = make_float4(std::max(atmo.fog_start_dist, 0.0f), uint_to_float_bits_la(a_cnt), 0.0f, 0.0f);
 	impl->cached_gpu_eu = eu;
 
 	p_cmd_list << (*impl->sh_cull_lights_tiles)(
@@ -2723,6 +3039,8 @@ void HFLightingAtmosphere::record_pass2b_deferred_pbr(
 			*p_sv.inst_id_to_idx_buf,
 			*p_dv.deform_buf,
 			impl->material_buf,
+			impl->craft_tint_buf,
+			impl->vfx_arc_buf,
 			impl->light_buf,
 			impl->tile_light_counts,
 			impl->tile_light_lists,
@@ -2745,6 +3063,10 @@ void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(
 		CommandList &p_cmd_list,
 		const HFWorldGpuView &p_wv,
 		Image<float> &p_gbuf0_depth,
+		Image<float> &p_gbuf1_normal_curv,
+		Image<uint32_t> &p_gbuf2_mat_id,
+		Image<float> &p_gbuf3a,
+		Image<float> &p_gbuf3b,
 		Image<float> &p_in_lit_hdr,
 		Image<float> &p_out_lit_atmo,
 		const HFSpike2Uniforms &p_u,
@@ -2769,7 +3091,12 @@ void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(
 	p_cmd_list << (*impl->sh_transparent_atmo)(
 			impl->light_buf,
 			impl->env_vol_buf,
+			impl->vfx_arc_buf,
 			p_gbuf0_depth,
+			p_gbuf1_normal_curv,
+			p_gbuf2_mat_id,
+			p_gbuf3a,
+			p_gbuf3b,
 			p_in_lit_hdr,
 			impl->volumetric_quarter,
 			p_out_lit_atmo,
@@ -2892,6 +3219,8 @@ void HFLightingAtmosphere::release() noexcept {
 	impl->sh_sample_surface.reset();
 
 	impl->material_buf = {};
+	impl->craft_tint_buf = {};
+	impl->vfx_arc_buf = {};
 	impl->light_buf = {};
 	impl->env_vol_buf = {};
 	impl->tile_light_counts = {};
@@ -2915,6 +3244,10 @@ void HFLightingAtmosphere::release() noexcept {}
 bool HFLightingAtmosphere::is_ready() const noexcept { return false; }
 void HFLightingAtmosphere::set_material_desc(uint32_t, const hf::HFMaterialDescPod &) {}
 void HFLightingAtmosphere::reset_materials() {}
+void HFLightingAtmosphere::set_craft_tint(uint32_t, const hf::HFCraftTintDescPod &) {}
+void HFLightingAtmosphere::reset_craft_tints() {}
+void HFLightingAtmosphere::set_vfx_arcs(const std::vector<hf::HFVfxArcPod> &) {}
+void HFLightingAtmosphere::clear_vfx_arcs() {}
 void HFLightingAtmosphere::set_lights(const std::vector<hf::HFLightDescPod> &) {}
 void HFLightingAtmosphere::set_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &) {}
 void HFLightingAtmosphere::set_auto_env_volumes(const std::vector<hf::HFLocalEnvVolumePod> &) {}
@@ -2928,7 +3261,7 @@ hf::HFGlobalEnvStatePod HFLightingAtmosphere::get_global_env_state() const { ret
 void HFLightingAtmosphere::sync_and_record_light_cull(luisa::compute::CommandList &, const HFSpike2Uniforms &, uint32_t, uint32_t, float, uint32_t) {}
 void HFLightingAtmosphere::record_pass2a_half_shadow_ao(luisa::compute::CommandList &, const hf::HFWorldGpuView &, const hf::HFSceneGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, const HFSpike2Uniforms &, uint32_t, uint32_t) {}
 void HFLightingAtmosphere::record_pass2b_deferred_pbr(luisa::compute::CommandList &, const hf::HFWorldGpuView &, const hf::HFSceneGpuView &, const hf::HFDeformGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, const HFSpike2Uniforms &, uint32_t, uint32_t) {}
-void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(luisa::compute::CommandList &, const hf::HFWorldGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, const HFSpike2Uniforms &, uint32_t, uint32_t) {}
+void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(luisa::compute::CommandList &, const hf::HFWorldGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, const HFSpike2Uniforms &, uint32_t, uint32_t) {}
 hf::HFSurfaceSamplePod HFLightingAtmosphere::sample_surface_uv(luisa::compute::Stream &, const hf::HFSceneGpuView &, const hf::HFDeformGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, float, float, const HFSpike2Uniforms &) { return {}; }
 luisa::compute::Buffer<HFGpuEnvVolume> *HFLightingAtmosphere::get_env_vols_buffer() noexcept { return nullptr; }
 const HFGpuEnvLightingUniforms &HFLightingAtmosphere::get_cached_env_uniforms() const noexcept {

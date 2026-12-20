@@ -478,7 +478,8 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 		Float3 local_p = lerp(bmin, bmax, norm_p);
 		Float2 dm = eval_ir(local_p, ops, op_offset, op_count);
 		out_sdf.write(origin + tid, make_float4(dm.x, 0.0f, 0.0f, 0.0f));
-		out_mat.write(origin + tid, make_float4(dm.y * (1.0f / 255.0f), 0.0f, 0.0f, 0.0f));
+		Float pure_mat = cast<float>(cast<uint>(floor(dm.y + 0.5f)) & 0xFFu);
+		out_mat.write(origin + tid, make_float4(pure_mat * (1.0f / 255.0f), 0.0f, 0.0f, 0.0f));
 	};
 
 	// 2. Clear screen 16x16 tile counts & visible instance counter

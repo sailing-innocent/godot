@@ -337,9 +337,9 @@ inline auto make_eval_sdf_ir_grow_callable() {
 
 				pd *= scale_corr;
 
-				// 4. CSG Combination & Material Tracking
+				// 4. CSG Combination & Material + Per-Op Craft Tint Tracking (low 8b = mat_id, bits 8..14 = tint_id)
 				Float prev_d = d;
-				Float op_mat = cast<float>(op.meta.z & 0xFFu);
+				Float op_mat = cast<float>(op.meta.z & 0x7FFFu);
 				$if (!has_d) {
 					d = pd;
 					out_mat = op_mat;

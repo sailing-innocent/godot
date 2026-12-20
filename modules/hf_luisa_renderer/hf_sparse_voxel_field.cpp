@@ -1846,7 +1846,8 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 							dot(stamp.inv_row2.xyz(), wp) + stamp.inv_row2.w);
 					Float2 ir = eval_ir_stamp(lp, ops_buf, op_off, op_cnt);
 					Float d_bp = ir.x * scale_u;
-					Float bp_mat = ite(mat_ov_enc > 0u, cast<float>(mat_ov_enc - 1u), ir.y);
+					Float ir_pure_mat = cast<float>(cast<uint>(floor(ir.y + 0.5f)) & 0xFFu);
+					Float bp_mat = ite(mat_ov_enc > 0u, cast<float>(mat_ov_enc - 1u), ir_pure_mat);
 					Float prev_d = d_val;
 
 					$if (comb == uint(HF_CSG_UNION)) {
