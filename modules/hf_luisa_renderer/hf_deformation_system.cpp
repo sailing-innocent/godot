@@ -40,13 +40,14 @@ struct HFGpuDeformControl {
 	luisa::float4 env_set_val; // x=init_wet, y=init_thermal, z=init_snow, w=init_dry (used when ctrl_ops bit 0 set!)
 	luisa::float4 crack0;      // xyz=local_hit0, w=radius0
 	luisa::float4 crack1;      // xyz=local_hit1, w=radius1
+	luisa::float4 peek_cutaway; // xyz=world_focus_pos, w=cutaway_radius_m (<=0 off)
 	luisa::uint4 ctrl_ops;     // x=op_mask (b0=hard_set_env, b1=apply_impulse, b2=set_paint, b3=tracked), y=0, z=0, w=0
 };
 
 LUISA_STRUCT(HFGpuDeformControl,
 		anim0, anim1, deform0, deform1,
 		env_impulse, env_extra, env_set_val,
-		crack0, crack1, ctrl_ops) {};
+		crack0, crack1, peek_cutaway, ctrl_ops) {};
 
 struct HFGpuDebrisSpawnCmd {
 	luisa::float4 pos_life;   // xyz=world_pos, w=lifetime_sec
@@ -155,6 +156,10 @@ struct EntityTrack {
 
 	float porosity = 1.0f;
 	bool hidden = false;
+
+	// Pass 1 architectural canopy cutaway (Pass 2A shadows stay 100% solid!)
+	float canopy_peek_focus[3] = { 0.0f, 0.0f, 0.0f };
+	float canopy_peek_radius = 0.0f;
 
 	// Radial porcelain cracks (max 2)
 	uint32_t crack_count = 0u;
@@ -340,6 +345,7 @@ bool HFDeformationSystem::initialize(Device &p_device, double *r_compile_ms) {
 			d.coat_state = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 			d.crack0 = make_float4(0.0f);
 			d.crack1 = make_float4(0.0f);
+			d.peek_cutaway = make_float4(0.0f);
 			dbuf.write(i, d);
 			srate.write(i, 0.0f);
 		};
@@ -392,6 +398,7 @@ bool HFDeformationSystem::initialize(Device &p_device, double *r_compile_ms) {
 			hid.deform1 = ctrl.deform1;
 			hid.crack0 = ctrl.crack0;
 			hid.crack1 = ctrl.crack1;
+			hid.peek_cutaway = ctrl.peek_cutaway;
 			dbuf.write(eid, hid);
 			srate_buf.write(eid, 0.0f);
 			$return();
@@ -606,12 +613,14 @@ bool HFDeformationSystem::initialize(Device &p_device, double *r_compile_ms) {
 			out_d.deform1 = make_float4(ctrl.deform1.x, ctrl.deform1.y, ctrl.deform1.z, as<float>(merged_flags));
 			out_d.crack0 = ctrl.crack0;
 			out_d.crack1 = ctrl.crack1;
+			out_d.peek_cutaway = ctrl.peek_cutaway;
 		}
 		$else {
 			out_d.anim0 = make_float4(1.0f, slump, 0.0f, eu.env_rain_snow_temp.w);
 			out_d.deform0 = make_float4(as<float>(0xFFFFFFFFu), as<float>(0xFFFFFFFFu), 0.0f, 1.0f);
 			UInt merged_flags = ite(freeze_now, kDeformFlagFreezeLocked, 0u);
 			out_d.deform1 = make_float4(0.15f, -1.0f, 1.0f, as<float>(merged_flags));
+			out_d.peek_cutaway = make_float4(0.0f);
 		};
 		out_d.env_state = make_float4(wet, therm, snow, dry);
 		out_d.coat_state = make_float4(paint_cov, paint_pal, clamp(shelter, 0.0f, 1.0f), freeze_r);
@@ -905,6 +914,12 @@ void HFDeformationSystem::set_entity_pose_params(uint32_t p_entity_id, const HFE
 	if (p_params.has_hidden) e.hidden = p_params.hidden;
 	if (p_params.has_porosity) e.porosity = std::clamp(p_params.porosity, 0.0f, 1.0f);
 	if (p_params.has_base_smin_k) e.base_smin_k = std::max(p_params.base_smin_k, 0.0f);
+	if (p_params.has_canopy_peek) {
+		e.canopy_peek_focus[0] = p_params.canopy_peek_focus[0];
+		e.canopy_peek_focus[1] = p_params.canopy_peek_focus[1];
+		e.canopy_peek_focus[2] = p_params.canopy_peek_focus[2];
+		e.canopy_peek_radius = std::clamp(p_params.canopy_peek_radius, 0.0f, 8.0f);
+	}
 
 	// Immediately latch on discrete pose/action commands so response latency is strictly <= 1 frame,
 	// without breaking the authentic 12fps stepped clay cadence on continuous move_vel updates!
@@ -1342,6 +1357,7 @@ void HFDeformationSystem::step_cpu(
 		c.env_set_val = make_float4(e.set_wet, e.set_thermal, e.set_snow, e.set_dry);
 		c.crack0 = make_float4(e.crack0[0], e.crack0[1], e.crack0[2], e.crack0[3]);
 		c.crack1 = make_float4(e.crack1[0], e.crack1[1], e.crack1[2], e.crack1[3]);
+		c.peek_cutaway = make_float4(e.canopy_peek_focus[0], e.canopy_peek_focus[1], e.canopy_peek_focus[2], e.canopy_peek_radius);
 
 		uint32_t ops = 8u; // bit 3 = tracked
 		if (e.pending_hard_env_set) ops |= 1u;

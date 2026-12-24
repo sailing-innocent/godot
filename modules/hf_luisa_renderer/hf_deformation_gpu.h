@@ -39,6 +39,8 @@ struct HFGpuInstanceDeform {
 	luisa::float4 crack0;
 	// crack1: xyz = local hit pos 1, w = crack radius/intensity 1
 	luisa::float4 crack1;
+	// peek_cutaway: xyz = world focus pos, w = sightline cutaway capsule radius (<= 0 disabled; Pass 1 only!)
+	luisa::float4 peek_cutaway;
 };
 
 // 64-byte GPU SDF physics debris fragment (512 slots = 32 KB VRAM!)
@@ -51,7 +53,7 @@ struct HFGpuDebris {
 
 LUISA_STRUCT(HFGpuInstanceDeform,
 		anim0, anim1, deform0, deform1,
-		env_state, coat_state, crack0, crack1) {};
+		env_state, coat_state, crack0, crack1, peek_cutaway) {};
 
 LUISA_STRUCT(HFGpuDebris, pos_age, vel_size, rot_spin, meta) {};
 

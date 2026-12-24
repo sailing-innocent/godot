@@ -3118,6 +3118,15 @@ void HFLuisaRenderer::set_entity_pose_params(int p_entity_id, const Dictionary &
 		p.has_porosity = true;
 		p.porosity = float(p_pose_dict["porosity"]);
 	}
+	if (p_pose_dict.has("canopy_peek_radius") || p_pose_dict.has("canopy_peek_focus")) {
+		p.has_canopy_peek = true;
+		if (p_pose_dict.has("canopy_peek_focus")) {
+			extract_vec3(p_pose_dict["canopy_peek_focus"], p.canopy_peek_focus);
+		}
+		if (p_pose_dict.has("canopy_peek_radius")) {
+			p.canopy_peek_radius = float(p_pose_dict["canopy_peek_radius"]);
+		}
+	}
 	gbuffer_pipeline.set_entity_pose_params(static_cast<uint32_t>(p_entity_id), p);
 }
 

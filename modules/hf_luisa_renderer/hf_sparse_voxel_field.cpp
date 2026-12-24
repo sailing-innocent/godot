@@ -283,7 +283,7 @@ struct HFSparseVoxelField::Impl {
 	// Spike 3 Static-World DSL Blueprint Stamping Kernels
 	std::optional<Shader1D<
 			Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>,
-			HFGpuStampDesc, HFSpike2Uniforms>>
+			Buffer<HFGpuSdfOp>, HFGpuStampDesc, HFSpike2Uniforms>>
 			sh_stamp_collect_bricks;
 	std::optional<Shader1D<
 			Volume<float>, Volume<float>, Volume<float>,
@@ -1651,12 +1651,17 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 	};
 
 	// Spike 3 Static-World DSL Blueprint Stamping Kernels:
-	// 1) Collect all bricks in clipped C0/C1/C2 AABB (allocate free slots if needed, save prior empty bits)
+	// Shared evaluator for both 1-Lipschitz brick pre-culling and 10^3 cooperative brick stamping!
+	Callable eval_ir_stamp = dsl_ir::make_eval_sdf_ir_callable();
+
+	// 1) Collect ONLY bricks near the stamped surface inside clipped C0/C1/C2 AABB
+	//    (1-Lipschitz brick-center pre-culling prevents pool overflow on large courtyard floors!)
 	Kernel1D k_stamp_collect_bricks = [&](BufferUInt ind_grid,
 											  BufferUInt free_stack,
 											  BufferUInt dispatch_q,
 											  BufferUInt dirty_m,
 											  BufferUInt cnt,
+											  BufferVar<HFGpuSdfOp> ops_buf,
 											  Var<HFGpuStampDesc> stamp,
 											  Var<HFSpike2Uniforms> u) noexcept {
 		set_block_size(256u);
@@ -1717,9 +1722,30 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 					$return();
 				};
 			}
-			$elif ((comb == uint(HF_CSG_SUBTRACT) | comb == uint(HF_CSG_SMAX)) & cur_ind == kIndEmptyOutside) {
-				// Subtracting from empty air cannot create a surface.
-				$return();
+			$else {
+				Bool is_sub = (comb == uint(HF_CSG_SUBTRACT)) | (comb == uint(HF_CSG_SMAX));
+				$if (is_sub & cur_ind == kIndEmptyOutside) {
+					// Subtracting from empty air cannot create a surface.
+					$return();
+				};
+				$if (!is_sub & cur_ind == kIndEmptyInside) {
+					// Adding solid inside already-solid underground interior cannot create a surface!
+					$return();
+				};
+				// Conservative 1-Lipschitz brick-center culling against stamped DSL blueprint
+				UInt op_off = stamp.op_meta.x;
+				UInt op_cnt = stamp.op_meta.y;
+				Float scale_u = stamp.aabb_min_scale.w;
+				Float k_val = max(stamp.aabb_max_k.w, 0.04f);
+				Float3 lp_c = make_float3(
+						dot(stamp.inv_row0.xyz(), b_center) + stamp.inv_row0.w,
+						dot(stamp.inv_row1.xyz(), b_center) + stamp.inv_row1.w,
+						dot(stamp.inv_row2.xyz(), b_center) + stamp.inv_row2.w);
+				Float d_bp_c = eval_ir_stamp(lp_c, ops_buf, op_off, op_cnt).x * scale_u;
+				Float cull_r = (bw * 0.87f + vs * 4.5f + k_val) * 1.45f + 0.18f;
+				$if (d_bp_c > cull_r) {
+					$return();
+				};
 			};
 
 			UInt slot = pop_free_slot(cnt, free_stack);
@@ -1742,7 +1768,6 @@ bool HFSparseVoxelField::initialize(Device &p_device, Stream &p_stream, double *
 	};
 
 	// 2) Cooperatively evaluate stamped HF-DSL v1 blueprint across 10x10x10 padded brick & update TopGrid/Recycle!
-	Callable eval_ir_stamp = dsl_ir::make_eval_sdf_ir_callable();
 	Kernel1D k_stamp_rebuild_bricks = [&](VolumeFloat sdf_tex,
 											  VolumeFloat attr_a_tex,
 											  VolumeFloat attr_b_tex,
@@ -2093,6 +2118,7 @@ double HFSparseVoxelField::stamp_blueprint_to_world(
 					   impl->dispatch_dirty_q,
 					   impl->dirty_marks,
 					   impl->counters,
+					   *p_scene.ops_buf,
 					   p_stamp,
 					   u)
 					   .dispatch(u.mark_offsets_cnt.z)

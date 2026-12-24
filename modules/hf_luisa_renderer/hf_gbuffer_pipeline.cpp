@@ -709,24 +709,52 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 							UInt brick_slot = bp.brick_meta.x;
 							UInt op_off = as<uint>(bp.bmin_op_off.w);
 							UInt op_cnt = as<uint>(bp.bmax_op_cnt.w);
+							Float peek_r = df.peek_cutaway.w;
+							Float3 peek_focus = df.peek_cutaway.xyz();
 
 							Float t_cur = def(ta);
 							$for (m_step, 48u) {
 								Float3 lp = l_ro + l_rd_raw * t_cur;
 								Float dummy_sc = def(1.0f);
 								Float2 ir = eval_inst_local_deformed(lp, df, brick_slot, bp_min, bp_max, op_off, op_cnt, dummy_sc);
-								Float d_w = ir.x * scale_u;
-								$if (smin_k > 1e-4f & abs(d_w) < smin_k * 1.45f) {
+								Float d_inst = ir.x * scale_u;
+								Float d_w = def(d_inst);
+								Float h_smin = def(1.0f);
+								Float wd_hit = def(10.0f);
+								Bool smin_used = def(false);
+
+								// Pass 1-only Architectural Canopy Peek Cutaway (Pass 2A shadow stays 100% solid!)
+								$if (peek_r > 0.01f) {
+									Float3 wp_c = ro + rd * t_cur;
+									Float3 pa_c = wp_c - peek_focus;
+									Float3 ba_c = ro - peek_focus;
+									Float h_cap = clamp(dot(pa_c, ba_c) / max(dot(ba_c, ba_c), 1e-4f), 0.0f, 1.0f);
+									Float d_cut_cap = length(pa_c - ba_c * h_cap) - peek_r;
+									Float k_cut = 0.08f;
+									Float h_cm = clamp(0.5f - 0.5f * (-d_cut_cap - d_w) / k_cut, 0.0f, 1.0f);
+									d_w = lerp(-d_cut_cap, d_w, h_cm) + k_cut * h_cm * (1.0f - h_cm);
+									d_inst = d_w;
+								};
+
+								$if (smin_k > 1e-4f & abs(d_inst) < smin_k * 1.55f) {
 									Float3 wp = ro + rd * t_cur;
 									Float2 wd = sample_world_sdf_3c(wp, 0u, sdf_tex, ind_grid, u);
 									$if (wd.y > 0.5f) {
-										Float h_s = clamp(0.5f + 0.5f * (wd.x - d_w) / smin_k, 0.0f, 1.0f);
-										d_w = lerp(wd.x, d_w, h_s) - smin_k * h_s * (1.0f - h_s);
+										Float h_s = clamp(0.5f + 0.5f * (wd.x - d_inst) / smin_k, 0.0f, 1.0f);
+										d_w = lerp(wd.x, d_inst, h_s) - smin_k * h_s * (1.0f - h_s);
+										h_smin = h_s;
+										wd_hit = wd.x;
+										smin_used = true;
 									};
 								};
 								total_steps += 1u;
 								Float eps = max(0.0016f, t_cur * pixel_cone * 0.75f);
 								$if (d_w < eps) {
+									// Guard against smin hijacking the flat static floor outside the genuine contact fillet!
+									Bool floor_hijack = smin_used & (d_inst >= eps) & ((h_smin <= 0.04f) | (wd_hit <= 0.0015f));
+									$if (floor_hijack) {
+										$break;
+									};
 									Float t_snap = clamp(t_cur + clamp(d_w, -0.02f, 0.01f), ta, tb);
 									dyn_hit = true;
 									debris_hit = false;
@@ -736,7 +764,8 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 									best_dyn_mat = ir.y;
 									$break;
 								};
-								t_cur += max(d_w * 0.88f, eps * 0.85f);
+								Float step_fac = ite(smin_k > 1e-4f, 0.78f, 0.88f);
+								t_cur += max(d_w * step_fac, eps * 0.85f);
 								$if (t_cur > tb) {
 									$break;
 								};
@@ -858,15 +887,28 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 				e_loc = max(e_loc, max(ext.x, max(ext.y, ext.z)) * (0.55f / float(kLocalBrickDim)));
 			};
 
+			Float peek_r_h = df.peek_cutaway.w;
+			Float3 peek_focus_h = df.peek_cutaway.xyz();
+			Float3 hit_wp = ro + rd * t_best;
+
 			auto eval_dyn_d = [&](Float3 q_loc) {
 				Float dmy_sc = def(1.0f);
 				Float2 r = eval_inst_local_deformed(q_loc, df, brick_slot, bp_min, bp_max, op_off, op_cnt, dmy_sc);
 				Float dw = r.x * scale_u;
+				Float3 wp_off = make_float3(
+						dot(inst.fwd_row0.xyz(), q_loc - best_local_p),
+						dot(inst.fwd_row1.xyz(), q_loc - best_local_p),
+						dot(inst.fwd_row2.xyz(), q_loc - best_local_p)) * scale_u + hit_wp;
+				$if (peek_r_h > 0.01f) {
+					Float3 pa_c = wp_off - peek_focus_h;
+					Float3 ba_c = ro - peek_focus_h;
+					Float h_cap = clamp(dot(pa_c, ba_c) / max(dot(ba_c, ba_c), 1e-4f), 0.0f, 1.0f);
+					Float d_cut_cap = length(pa_c - ba_c * h_cap) - peek_r_h;
+					Float k_cut = 0.08f;
+					Float h_cm = clamp(0.5f - 0.5f * (-d_cut_cap - dw) / k_cut, 0.0f, 1.0f);
+					dw = lerp(-d_cut_cap, dw, h_cm) + k_cut * h_cm * (1.0f - h_cm);
+				};
 				$if (smin_k > 1e-4f) {
-					Float3 wp_off = make_float3(
-							dot(inst.fwd_row0.xyz(), q_loc - best_local_p),
-							dot(inst.fwd_row1.xyz(), q_loc - best_local_p),
-							dot(inst.fwd_row2.xyz(), q_loc - best_local_p)) * scale_u + (ro + rd * t_best);
 					Float2 wd = sample_world_sdf_3c(wp_off, 0u, sdf_tex, ind_grid, u);
 					$if (wd.y > 0.5f) {
 						Float h_s = clamp(0.5f + 0.5f * (wd.x - dw) / smin_k, 0.0f, 1.0f);
@@ -915,6 +957,15 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			UInt ent_pal = cast<uint>(floor(df.coat_state.y + 0.5f)) & 0xFFu;
 			UInt packed_mat = (mat_id & 0xFFu) | ((op_tint_id & 0x7Fu) << 8u) | ((porous & 1u) << 15u) | (0u << 16u) | (ent_pal << 20u) | ((flags & 0xFu) << 28u);
 			Float emissive_acc = ite((mat_id == uint(HF_AMAT_EMISSIVE_LAMP)) | (mat_id == uint(HF_AMAT_GLOWING_EMBERS_KILN)), 0.92f, 0.0f);
+			// Warm subtle architectural section-cut lip highlight along active Canopy Peek cutaway arch!
+			$if (peek_r_h > 0.01f) {
+				Float3 pa_h = hit_wp - peek_focus_h;
+				Float3 ba_h = ro - peek_focus_h;
+				Float h_ch = clamp(dot(pa_h, ba_h) / max(dot(ba_h, ba_h), 1e-4f), 0.0f, 1.0f);
+				Float d_cut_h = length(pa_h - ba_h * h_ch) - peek_r_h;
+				Float lip_m = smoothstep(0.095f, 0.0f, abs(d_cut_h)) * smoothstep(0.01f, 0.28f, peek_r_h);
+				emissive_acc = max(emissive_acc, lip_m * 0.46f);
+			};
 
 			out_depth.write(px, make_float4(t_best, 0.0f, 0.0f, 0.0f));
 			out_entity.write(px, make_uint4(packed_entity, 0u, 0u, 0u));

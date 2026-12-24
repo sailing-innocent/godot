@@ -141,6 +141,11 @@ struct HFEntityPoseParamsPod {
 
 	bool has_base_smin_k = false;
 	float base_smin_k = 0.0f;
+
+	// Architectural Canopy Peek Cutaway (Pass 1 camera-sightline cutaway only; Pass 2A shadows stay 100% solid!)
+	bool has_canopy_peek = false;
+	float canopy_peek_focus[3] = { 0.0f, 0.0f, 0.0f };
+	float canopy_peek_radius = 0.0f;
 };
 
 // Host readback of one entity's integrated physical & deformation state
