@@ -2345,6 +2345,7 @@ Dictionary HFLuisaRenderer::get_last_reload_summary() const {
 
 void HFLuisaRenderer::clear_static_stamps() {
 	static_stamp_records.clear();
+	scene_manager.record_static_stamp_count(0, true);
 }
 
 double HFLuisaRenderer::_restamp_affected_static(const String &p_blueprint_id) {
