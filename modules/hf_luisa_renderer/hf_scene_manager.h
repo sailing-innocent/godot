@@ -92,7 +92,10 @@ public:
 	// Ensure ops_buf is uploaded immediately before synchronous static world stamping!
 	void flush_ops_to_gpu(luisa::compute::Stream &p_stream);
 
-	// Read back visible_instances_last counter (call only in perf_report/self-tests).
+	// Synchronously bake any pending PhaseTree Sparse 64^3 PhaseBricks and measure GPU bake latency (ms).
+	double flush_phasetree_bakes_sync(luisa::compute::Stream &p_stream);
+
+	// Read back visible_instances_last & PhaseBrick pool usage counters (call only in perf_report/self-tests).
 	void refresh_gpu_counters(luisa::compute::Stream &p_stream);
 
 	hf::HFSceneGpuView get_gpu_view() const noexcept;

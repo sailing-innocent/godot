@@ -11,7 +11,8 @@
 namespace hf {
 
 static constexpr uint32_t kMaxBlueprints = 256u;
-static constexpr uint32_t kMaxSdfOps = 16384u;
+static constexpr uint32_t kMaxSdfOps = 32768u;
+static constexpr uint32_t kMaxOpsPerBlueprint = 256u;
 static constexpr uint32_t kMaxDynamicInstances = 4096u;
 static constexpr uint32_t kMaxLocalBrickSlots = 64u;
 static constexpr uint32_t kLocalBrickDim = 32u;
@@ -19,6 +20,37 @@ static constexpr uint32_t kLocalBrickPad = 34u; // 32^3 core + 1-voxel halo bord
 static constexpr uint32_t kLocalBrickAtlasGrid = 4u; // 4x4x4 = 64 slots -> 136x136x136 atlas (~15 MB!)
 static constexpr uint32_t kLocalBrickAtlasDim = kLocalBrickAtlasGrid * kLocalBrickPad; // 136
 static constexpr uint32_t kAutoBakeOpThreshold = 24u; // Spike 3 Section II.2: rigid blueprints > 24 ops auto-bake!
+
+// PhaseTree Multiphase SDF & Sparse 64^3 Top-2 Object-Local PhaseBrick Constants (feat/phasetree-sdf)
+static constexpr uint32_t kMaxPhaseSlots = 8u;
+static constexpr uint32_t kMaxPtBrickBlueprints = 48u;
+static constexpr uint32_t kPtSubBrickDim = 8u;         // 8^3 logical voxels per sub-brick
+static constexpr uint32_t kPtSubBrickPad = 10u;        // 10^3 padded voxels (1-voxel halo)
+static constexpr uint32_t kPtSubGridDim = 8u;          // 8x8x8 sub-bricks = 64^3 logical hero resolution!
+static constexpr uint32_t kPtSubBricksPerBp = 512u;    // 8 * 8 * 8
+static constexpr uint32_t kMaxPtPoolBricks = 4096u;    // 4096 * 1000 * 8B = 32.77 MB VRAM!
+
+enum HFSdfBackendMode : uint32_t {
+	HF_SDF_BACKEND_LEGACY = 0u,             // Classic HF-DSL v1 Scalar SDF + 32^3 LocalBrick (baseline parity)
+	HF_SDF_BACKEND_PHASETREE_ANALYTIC = 1u, // Exact 1-Lipschitz Phase8 Analytic evaluation + Legacy compat
+	HF_SDF_BACKEND_PHASETREE_BRICK = 2u,    // Exact Phase8 + Sparse 64^3 Top-2 PhaseBrick auto-cache (default)
+};
+
+// PhaseTree blueprint flags packed into HFGpuBlueprintDesc::brick_meta.z
+static constexpr uint32_t kBpFlagRigid = 1u << 0u;
+static constexpr uint32_t kBpFlagPhaseTree = 1u << 1u;
+static constexpr uint32_t kBpFlagHasTransparent = 1u << 2u;
+
+// Per-phase physical behavior flags packed into phase_palette[bp * 8 + ph] bits 16..23
+static constexpr uint32_t kPtPhaseFlagGlass = 1u << 0u;    // Transparent borosilicate glass (IOR 1.50)
+static constexpr uint32_t kPtPhaseFlagWater = 1u << 1u;    // Transparent water (IOR 1.333) + drives prox_water
+static constexpr uint32_t kPtPhaseFlagEmber = 1u << 2u;    // Hot kiln ember -> drives prox_ember warmth
+static constexpr uint32_t kPtPhaseFlagLacquer = 1u << 3u;  // Thick lacquer coat -> drives peel-edge contact AO
+static constexpr uint32_t kPtPhaseFlagKintsugi = 1u << 4u; // Molten gold kintsugi seam accent
+
+// Runtime feature flags in HFSpike2Params::pt_flags
+static constexpr uint32_t kPtOptRefract = 1u << 0u;
+static constexpr uint32_t kPtOptCrossPhaseShade = 1u << 1u;
 
 static constexpr uint32_t kTileSize = 16u;
 static constexpr uint32_t kMaxTileX = 256u; // supports up to 4096px wide
@@ -36,6 +68,9 @@ enum HFSdfOpCode : uint32_t {
 	HF_OP_HEX_PRISM = 6u,
 	HF_OP_GEAR_WHEEL = 7u,
 	HF_OP_SPLINE_TUBE = 8u,
+	HF_OP_SPLINE_RIBBON = 9u,   // Flattened/twisted quadratic Bezier ribbon (clay hair tufts, scarves, lapel folds)
+	HF_OP_ARCH_VAULT = 10u,     // Parametric arched brick vault / kiln doorway
+	HF_OP_CYLINDER = 11u,       // Exact 1-Lipschitz capped cylinder (top hats, bowls, glass spindles)
 
 	// Hand-sculpted anti-plasticity & domain modifiers
 	HF_OP_ASYM_WARP = 16u,
@@ -45,9 +80,21 @@ enum HFSdfOpCode : uint32_t {
 	HF_OP_SYMMETRY_MIRROR = 20u,
 	HF_OP_POLAR_REPEAT = 21u,
 	HF_OP_LOCAL_XFORM = 22u,
+
+	// PhaseTree Multiphase Tree & Procedural Surface Operators (SIGGRAPH 2026 Galin et al.)
+	HF_OP_PT_LAYERED = 32u,        // Uniform coating layer L(A, t, m_new)
+	HF_OP_PT_SMOOTH_LAYERED = 33u, // Smooth flowing thick coat L*(A, t, r, m_new)
+	HF_OP_PT_SHRINK = 34u,         // Shrink all phases by r
+	HF_OP_PT_REMOVE = 35u,         // Remove single phase m
+	HF_OP_PT_INTERFACE = 36u,      // Extract thin interface between phase i and j (e.g. gold seam)
+	HF_OP_PT_PUSH = 37u,           // Push active Phase8 onto register stack (depth 3)
+	HF_OP_PT_POP_OVER = 38u,       // Pop parent A; cur = Over(A, cur)
+	HF_OP_PT_POP_UNDER = 39u,      // Pop parent A; cur = Under(A, cur)
+	HF_OP_PT_VORONOI_CHIP = 40u,   // 3D Voronoi organic glaze chip (PhaseDiff) or Kintsugi veins (Change)
+	HF_OP_PT_DRIP_MASK = 41u,      // Gravity-warped wavy lacquer drip skirt trim on target phase
 };
 
-// HF-DSL v1 CSG Combine Operators
+// HF-DSL v1/v2 CSG & PhaseTree Combine Operators
 enum HFSdfCombineOp : uint32_t {
 	HF_CSG_UNION = 0u,
 	HF_CSG_SUBTRACT = 1u,
@@ -56,6 +103,16 @@ enum HFSdfCombineOp : uint32_t {
 	HF_CSG_SMAX = 4u,         // smooth subtract: smax(d, -prim, k)
 	HF_CSG_CHAMFER_UNION = 5u,
 	HF_CSG_SINTERSECT = 6u,   // smooth intersect: smax(d, prim, k)
+
+	// PhaseTree exact 1-Lipschitz multiphase combine modes on geometric primitives
+	HF_CSG_PT_OVER = 8u,              // Over(cur, Set(pd, ph))
+	HF_CSG_PT_UNDER = 9u,             // Under(cur, Set(pd, ph)) - strictly behind/inside existing phases
+	HF_CSG_PT_PHASE_SMOOTH_OVER = 10u,// PhaseSmoothOver(cur, pd, ph, k) - blends within ph, crisp cut over others
+	HF_CSG_PT_CONTACT_SMOOTH = 11u,   // Smooth outer fillet + sharp internal separation ratio c
+	HF_CSG_PT_PHASE_DIFF = 12u,       // PhaseDifference(cur, pd, target_ph) - carves ONLY target_ph
+	HF_CSG_PT_CHANGE = 13u,           // Change(cur, pd, from_ph, to_ph) - localized phase conversion
+	HF_CSG_PT_PHASE_INTERSECT = 14u,  // PhaseIntersect(cur, pd, target_ph)
+	HF_CSG_PT_THIN_SHELL = 15u,       // Over(cur, ThinShell(pd, thickness, outer_ph, inner_ph))
 };
 
 // Material archetype IDs unifying Spike 2 world + Spike 3/4 9-material family
@@ -105,7 +162,14 @@ struct HFBlueprintPod {
 	float bounds_max[3] = { 1.0f, 1.0f, 1.0f };
 	bool rigid = true;
 	bool allow_brick_cache = true;
+	bool is_phasetree = false;
+	bool has_transparent_phase = false;
 	uint32_t default_mat_id = HF_AMAT_LIVE_CLAY;
+	// Up to 8 logical phases -> packed (mat_id & 0xFF) | ((tint_id & 0x7F) << 8) | ((phase_flags & 0xFF) << 16)
+	std::array<uint32_t, kMaxPhaseSlots> phase_palette = {
+		HF_AMAT_LIVE_CLAY, HF_AMAT_GLOSS_LACQUER, HF_AMAT_KINTSUGI_CLAY, HF_AMAT_PORCELAIN,
+		HF_AMAT_GLASS_CONDUIT, HF_AMAT_WASTELAND_EARTH, HF_AMAT_GLOWING_EMBERS_KILN, HF_AMAT_IRON_BRASS
+	};
 	std::vector<HFSocketPod> sockets;
 	std::vector<HFSdfOpPod> ops;
 };
@@ -149,6 +213,15 @@ struct HFSceneManagerStats {
 	double last_cpu_sync_ms = 0.0;
 	double last_reload_ms = 0.0;
 	uint32_t vram_scene_mb = 0u;
+
+	// PhaseTree Sparse 64^3 Top-2 PhaseBrick stats
+	uint32_t pt_blueprint_count = 0u;
+	uint32_t pt_baked_blueprints = 0u;
+	uint32_t pt_pool_used_bricks = 0u;
+	uint32_t pt_pool_capacity = kMaxPtPoolBricks;
+	uint32_t pt_logical_bricks = 0u;
+	uint32_t pt_vram_mb = 0u;
+	double pt_last_bake_ms = 0.0;
 };
 
 // Silhouette projection & 64x64 mask result for ART-BENCH-02 verification
@@ -166,6 +239,8 @@ struct HFSilhouetteAnalysisResult {
 uint32_t parse_sdf_op_code(const std::string &p_name);
 uint32_t parse_sdf_combine_op(const std::string &p_name);
 uint32_t parse_asset_mat_id(const std::string &p_name);
+uint32_t parse_sdf_backend_mode(const std::string &p_name);
+const char *sdf_backend_mode_name(uint32_t p_mode);
 bool validate_blueprint_pod(const HFBlueprintPod &p_bp, std::string &r_error);
 
 } // namespace hf

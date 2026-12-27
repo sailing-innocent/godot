@@ -187,9 +187,32 @@ static uint32_t parse_variant_combine_op(const Variant &v) {
 		return hf::parse_sdf_combine_op(std::string(utf8.get_data()));
 	}
 	if (v.get_type() == Variant::INT || v.get_type() == Variant::FLOAT) {
-		return static_cast<uint32_t>(CLAMP(int(v), 0, 6));
+		return static_cast<uint32_t>(CLAMP(int(v), 0, 15));
 	}
 	return hf::HF_CSG_UNION;
+}
+
+static uint32_t parse_phase_flags_variant(const Variant &v) {
+	uint32_t flags = 0u;
+	auto apply_str = [&](const String &s_in) {
+		String s = s_in.to_lower().strip_edges();
+		if (s == "glass" || s == "refract_glass" || s == "transparent_glass") flags |= hf::kPtPhaseFlagGlass;
+		else if (s == "water" || s == "refract_water" || s == "transparent_water") flags |= hf::kPtPhaseFlagWater;
+		else if (s == "ember" || s == "fire" || s == "heat") flags |= hf::kPtPhaseFlagEmber;
+		else if (s == "lacquer" || s == "shell") flags |= hf::kPtPhaseFlagLacquer;
+		else if (s == "kintsugi" || s == "gold") flags |= hf::kPtPhaseFlagKintsugi;
+	};
+	if (v.get_type() == Variant::ARRAY) {
+		Array arr = v;
+		for (int i = 0; i < arr.size(); ++i) {
+			apply_str(String(arr[i]));
+		}
+	} else if (v.get_type() == Variant::STRING || v.get_type() == Variant::STRING_NAME) {
+		apply_str(String(v));
+	} else if (v.get_type() == Variant::INT) {
+		flags = static_cast<uint32_t>(int(v)) & 0xFFu;
+	}
+	return flags;
 }
 
 using CraftTintResolverFn = uint32_t (*)(void *, const Dictionary &);
@@ -236,6 +259,54 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 		r_bp.default_mat_id = parse_variant_mat_id(p_dict["default_mat"], hf::HF_AMAT_LIVE_CLAY);
 	} else if (p_dict.has("default_mat_id")) {
 		r_bp.default_mat_id = parse_variant_mat_id(p_dict["default_mat_id"], hf::HF_AMAT_LIVE_CLAY);
+	}
+
+	// PhaseTree Blueprint Header ("sdf_backend": "phasetree" or "ir_version": 2 or "phases": [...])
+	if (p_dict.has("sdf_backend")) {
+		String sb = String(p_dict["sdf_backend"]).to_lower();
+		if (sb == "phasetree" || sb == "phase_tree" || sb == "multiphase") {
+			r_bp.is_phasetree = true;
+		}
+	}
+	if (p_dict.has("ir_version") && int(p_dict["ir_version"]) >= 2) {
+		r_bp.is_phasetree = true;
+	}
+	if (p_dict.has("phases") && p_dict["phases"].get_type() == Variant::ARRAY) {
+		r_bp.is_phasetree = true;
+		Array ph_arr = p_dict["phases"];
+		for (int pi = 0; pi < MIN(ph_arr.size(), int(hf::kMaxPhaseSlots)); ++pi) {
+			uint32_t mat_id = r_bp.default_mat_id;
+			uint32_t tint_id = 0u;
+			uint32_t pflags = 0u;
+			if (ph_arr[pi].get_type() == Variant::DICTIONARY) {
+				Dictionary pd = ph_arr[pi];
+				if (pd.has("mat")) mat_id = parse_variant_mat_id(pd["mat"], r_bp.default_mat_id);
+				else if (pd.has("mat_id")) mat_id = parse_variant_mat_id(pd["mat_id"], r_bp.default_mat_id);
+				if (pd.has("tint_id")) {
+					tint_id = static_cast<uint32_t>(CLAMP(int(pd["tint_id"]), 0, int(hf::kMaxCraftTints) - 1));
+				} else if (p_tint_fn != nullptr && (pd.has("tint") || pd.has("rough_bias") || pd.has("emissive_boost") || pd.has("metallic_bias") || pd.has("clearcoat_bias"))) {
+					tint_id = p_tint_fn(p_tint_ctx, pd);
+				}
+				if (pd.has("flags")) {
+					pflags = parse_phase_flags_variant(pd["flags"]);
+				}
+				if (mat_id == hf::HF_AMAT_GLASS_CONDUIT) {
+					pflags |= hf::kPtPhaseFlagGlass;
+				}
+				if (mat_id == hf::HF_AMAT_GLOWING_EMBERS_KILN) {
+					pflags |= hf::kPtPhaseFlagEmber;
+				}
+				if (mat_id == hf::HF_AMAT_GLOSS_LACQUER) {
+					pflags |= hf::kPtPhaseFlagLacquer;
+				}
+			} else {
+				mat_id = parse_variant_mat_id(ph_arr[pi], r_bp.default_mat_id);
+			}
+			if ((pflags & (hf::kPtPhaseFlagGlass | hf::kPtPhaseFlagWater)) != 0u) {
+				r_bp.has_transparent_phase = true;
+			}
+			r_bp.phase_palette[static_cast<size_t>(pi)] = (mat_id & 0xFFu) | ((tint_id & 0x7Fu) << 8u) | ((pflags & 0xFFu) << 16u);
+		}
 	}
 
 	// Parse named sockets (supports both Dictionary { name: { pos, rot_deg } } and Array [ { name, pos, rot_deg } ])
@@ -317,6 +388,8 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 			op.combine_op = parse_variant_combine_op(od["combine"]);
 		} else if (od.has("csg")) {
 			op.combine_op = parse_variant_combine_op(od["csg"]);
+		} else if (od.has("pt_op")) {
+			op.combine_op = parse_variant_combine_op(od["pt_op"]);
 		}
 		if (od.has("mat")) {
 			op.mat_id = parse_variant_mat_id(od["mat"], r_bp.default_mat_id);
@@ -331,6 +404,38 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 			uint32_t tid = p_tint_fn(p_tint_ctx, od);
 			if (tid > 0u) {
 				op.mat_id = (op.mat_id & 0xFFu) | ((tid & 0x7Fu) << 8u);
+			}
+		}
+
+		// PhaseTree per-op phase slot encoding in op.aux (bits 0..3 = phase, bits 4..7 = phase2, bits 8..15 = extra param)
+		// Also mirrors phase_palette[phase] into op.mat_id so Legacy Scalar Compat mode renders matching colors/materials!
+		if (r_bp.is_phasetree) {
+			uint32_t ph = 0u;
+			uint32_t ph2 = 0u;
+			bool has_ph = false;
+			if (od.has("phase")) { ph = static_cast<uint32_t>(CLAMP(int(od["phase"]), 0, 7)); has_ph = true; }
+			else if (od.has("target_phase")) { ph = static_cast<uint32_t>(CLAMP(int(od["target_phase"]), 0, 7)); has_ph = true; }
+			else if (od.has("from_phase")) { ph = static_cast<uint32_t>(CLAMP(int(od["from_phase"]), 0, 7)); has_ph = true; }
+
+			if (od.has("to_phase")) { ph2 = static_cast<uint32_t>(CLAMP(int(od["to_phase"]), 0, 7)); }
+			else if (od.has("phase2")) { ph2 = static_cast<uint32_t>(CLAMP(int(od["phase2"]), 0, 7)); }
+			else if (od.has("inner_phase")) {
+				int iph = int(od["inner_phase"]);
+				ph2 = (iph < 0) ? 8u : static_cast<uint32_t>(CLAMP(iph, 0, 7));
+			}
+
+			op.aux = (ph & 0xFu) | ((ph2 & 0xFu) << 4u);
+			if (od.has("contact_c")) {
+				uint32_t cq = static_cast<uint32_t>(CLAMP(int(std::round(float(od["contact_c"]) * 255.0f)), 1, 255));
+				op.aux |= (cq << 8u);
+			} else if (od.has("thickness") && op.combine_op == hf::HF_CSG_PT_THIN_SHELL) {
+				uint32_t tq = static_cast<uint32_t>(CLAMP(int(std::round(float(od["thickness"]) / 0.002f)), 1, 255));
+				op.aux |= (tq << 8u);
+			}
+			// Auto-fill op.mat_id from phase palette for seamless Legacy Scalar A/B compatibility!
+			if (has_ph && !od.has("mat") && !od.has("mat_id")) {
+				uint32_t pal_idx_use = (op.combine_op == hf::HF_CSG_PT_CHANGE) ? (ph2 & 7u) : (ph & 7u);
+				op.mat_id = r_bp.phase_palette[pal_idx_use] & 0x7FFFu;
 			}
 		}
 
@@ -422,6 +527,9 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 				if (od.has("bore_r")) op.p1[2] = float(od["bore_r"]);
 				if (od.has("teeth")) op.p1[3] = float(od["teeth"]);
 				else if (od.has("n_teeth")) op.p1[3] = float(od["n_teeth"]);
+				if (od.has("trapezoidal") && bool(od["trapezoidal"])) {
+					op.aux |= (1u << 16u);
+				}
 			} break;
 			case hf::HF_OP_SPLINE_TUBE: {
 				if (od.has("a")) extract_vec3(od["a"], op.p0);
@@ -430,6 +538,80 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 				if (od.has("r0")) op.p0[3] = float(od["r0"]);
 				else if (od.has("r")) op.p0[3] = float(od["r"]);
 				if (od.has("r1")) op.p1[3] = float(od["r1"]);
+			} break;
+			case hf::HF_OP_SPLINE_RIBBON: {
+				if (od.has("a")) extract_vec3(od["a"], op.p0);
+				if (od.has("b")) extract_vec3(od["b"], op.p1);
+				if (od.has("c")) extract_vec3(od["c"], op.p2);
+				float w0 = od.has("w0") ? float(od["w0"]) : (od.has("width") ? float(od["width"]) : 0.045f);
+				float t0 = od.has("t0") ? float(od["t0"]) : (od.has("thickness") ? float(od["thickness"]) : 0.012f);
+				op.p0[3] = w0;
+				op.p1[3] = t0;
+				float w1 = od.has("w1") ? float(od["w1"]) : w0;
+				float w1_ratio = CLAMP(w1 / MAX(w0, 0.002f), 0.05f, 2.0f);
+				uint32_t w1_q = static_cast<uint32_t>(CLAMP(int(std::round(w1_ratio * 127.5f)), 1, 255));
+				float twist_rad = 0.0f;
+				if (od.has("twist_deg")) twist_rad = float(od["twist_deg"]) * kDeg2Rad;
+				else if (od.has("twist_rad")) twist_rad = float(od["twist_rad"]);
+				uint32_t tw_q = static_cast<uint32_t>(CLAMP(int(std::round((twist_rad / 6.2831853f + 0.5f) * 255.0f)), 1, 255));
+				op.aux = (op.aux & 0xFFFFu) | (w1_q << 16u) | (tw_q << 24u);
+			} break;
+			case hf::HF_OP_ARCH_VAULT: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				op.p0[3] = od.has("span_w") ? float(od["span_w"]) : 0.8f;
+				op.p1[0] = od.has("wall_h") ? float(od["wall_h"]) : 1.2f;
+				op.p1[1] = od.has("depth") ? float(od["depth"]) : 0.5f;
+				op.p1[2] = od.has("arch_r") ? float(od["arch_r"]) : 0.45f;
+				op.p1[3] = od.has("round") ? float(od["round"]) : 0.025f;
+			} break;
+			case hf::HF_OP_CYLINDER: {
+				if (od.has("a")) extract_vec3(od["a"], op.p0);
+				else if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				if (od.has("b")) extract_vec3(od["b"], op.p1);
+				if (od.has("r")) op.p0[3] = float(od["r"]);
+				else if (od.has("radius")) op.p0[3] = float(od["radius"]);
+				if (od.has("round")) op.p1[3] = float(od["round"]);
+			} break;
+			case hf::HF_OP_PT_LAYERED:
+			case hf::HF_OP_PT_SMOOTH_LAYERED: {
+				if (od.has("thickness")) op.p0[3] = float(od["thickness"]);
+				else if (od.has("t")) op.p0[3] = float(od["t"]);
+				if (od.has("r")) op.p2[3] = float(od["r"]);
+				if (od.has("phase")) {
+					uint32_t ph = static_cast<uint32_t>(CLAMP(int(od["phase"]), 0, 7));
+					op.aux = ph;
+					if (r_bp.is_phasetree) op.mat_id = r_bp.phase_palette[ph] & 0x7FFFu;
+				}
+			} break;
+			case hf::HF_OP_PT_SHRINK: {
+				if (od.has("r")) op.p0[3] = float(od["r"]);
+				else if (od.has("radius")) op.p0[3] = float(od["radius"]);
+			} break;
+			case hf::HF_OP_PT_REMOVE: {
+				if (od.has("phase")) op.aux = static_cast<uint32_t>(CLAMP(int(od["phase"]), 0, 7));
+			} break;
+			case hf::HF_OP_PT_INTERFACE: {
+				op.p0[3] = od.has("eps") ? float(od["eps"]) : 0.012f;
+				uint32_t pa = od.has("phase_a") ? static_cast<uint32_t>(CLAMP(int(od["phase_a"]), 0, 7)) : 0u;
+				uint32_t pb = od.has("phase_b") ? static_cast<uint32_t>(CLAMP(int(od["phase_b"]), 0, 7)) : 1u;
+				op.aux = pa | (pb << 4u);
+			} break;
+			case hf::HF_OP_PT_VORONOI_CHIP: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				op.p0[3] = od.has("radius") ? float(od["radius"]) : (od.has("r") ? float(od["r"]) : 0.0f);
+				op.p1[0] = od.has("scale") ? float(od["scale"]) : (od.has("chip_scale") ? float(od["chip_scale"]) : 4.5f);
+				op.p1[1] = od.has("thresh") ? float(od["thresh"]) : (od.has("vein_width") ? float(od["vein_width"]) : 0.14f);
+				op.p1[2] = od.has("seed") ? float(od["seed"]) : 1.0f;
+				bool is_vein = (od.has("mode") && String(od["mode"]).to_lower() == "veins") || od.has("to_phase");
+				op.p1[3] = is_vein ? 1.0f : 0.0f;
+			} break;
+			case hf::HF_OP_PT_DRIP_MASK: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				op.p0[3] = od.has("y_base") ? float(od["y_base"]) : (od.has("drip_y") ? float(od["drip_y"]) : 0.45f);
+				op.p1[0] = od.has("amp") ? float(od["amp"]) : (od.has("drip_amp") ? float(od["drip_amp"]) : 0.12f);
+				op.p1[1] = od.has("freq") ? float(od["freq"]) : (od.has("drip_freq") ? float(od["drip_freq"]) : 5.0f);
+				op.p1[2] = od.has("seed") ? float(od["seed"]) : 0.0f;
+				op.p1[3] = (od.has("keep_above") && !bool(od["keep_above"])) ? -1.0f : 1.0f;
 			} break;
 			case hf::HF_OP_ASYM_WARP: {
 				if (od.has("seed")) op.p0[3] = float(od["seed"]);
@@ -525,6 +707,41 @@ HFLuisaRenderer *HFLuisaRenderer::singleton = nullptr;
 HFLuisaRenderer::HFLuisaRenderer() {
 	singleton = this;
 	output_texture.instantiate();
+	_parse_cmdline_sdf_flags();
+}
+
+void HFLuisaRenderer::_parse_cmdline_sdf_flags() {
+	OS *os = OS::get_singleton();
+	if (!os) {
+		return;
+	}
+	auto process_args = [&](const List<String> &args) {
+		for (const String &raw : args) {
+			if (raw.begins_with("--sdf-backend=")) {
+				String v = raw.substr(14);
+				spike2_params.sdf_backend = hf::parse_sdf_backend_mode(std::string(v.utf8().get_data()));
+			} else if (raw.begins_with("--hf-sdf-backend=")) {
+				String v = raw.substr(17);
+				spike2_params.sdf_backend = hf::parse_sdf_backend_mode(std::string(v.utf8().get_data()));
+			} else if (raw == "--legacy-sdf") {
+				spike2_params.sdf_backend = hf::HF_SDF_BACKEND_LEGACY;
+			} else if (raw == "--phasetree") {
+				spike2_params.sdf_backend = hf::HF_SDF_BACKEND_PHASETREE_BRICK;
+			} else if (raw.begins_with("--phasetree-refract=")) {
+				String v = raw.substr(20).to_lower();
+				if (v == "0" || v == "false" || v == "off") spike2_params.pt_flags &= ~hf::kPtOptRefract;
+				else spike2_params.pt_flags |= hf::kPtOptRefract;
+			} else if (raw.begins_with("--phasetree-cross-shade=")) {
+				String v = raw.substr(24).to_lower();
+				if (v == "0" || v == "false" || v == "off") spike2_params.pt_flags &= ~hf::kPtOptCrossPhaseShade;
+				else spike2_params.pt_flags |= hf::kPtOptCrossPhaseShade;
+			} else if (raw.begins_with("--phasetree-split=")) {
+				spike2_params.compare_split_x = CLAMP(raw.substr(18).to_float(), 0.0f, 1.0f);
+			}
+		}
+	};
+	process_args(os->get_cmdline_args());
+	process_args(os->get_cmdline_user_args());
 }
 
 HFLuisaRenderer::~HFLuisaRenderer() {
@@ -1661,6 +1878,14 @@ Dictionary HFLuisaRenderer::_build_perf_dict_locked() const {
 		d["visible_instances_last"] = static_cast<int>(sc.visible_instances_last);
 		d["blueprint_count"] = static_cast<int>(sc.blueprint_count);
 		d["baked_local_bricks"] = static_cast<int>(sc.baked_local_bricks);
+		d["sdf_backend"] = String::utf8(hf::sdf_backend_mode_name(spike2_params.sdf_backend));
+		d["pt_blueprint_count"] = static_cast<int>(sc.pt_blueprint_count);
+		d["pt_baked_blueprints"] = static_cast<int>(sc.pt_baked_blueprints);
+		d["pt_pool_used_bricks"] = static_cast<int>(sc.pt_pool_used_bricks);
+		d["pt_pool_capacity"] = static_cast<int>(sc.pt_pool_capacity);
+		d["pt_logical_bricks"] = static_cast<int>(sc.pt_logical_bricks);
+		d["pt_vram_mb"] = static_cast<int>(sc.pt_vram_mb);
+		d["pt_last_bake_ms"] = sc.pt_last_bake_ms;
 		d["last_cpu_sync_ms"] = sc.last_cpu_sync_ms;
 		d["last_reload_ms"] = sc.last_reload_ms;
 	} else {
@@ -1889,7 +2114,110 @@ void HFLuisaRenderer::set_debug_view(int p_view_mode) {
 void HFLuisaRenderer::set_debug_view_mode(int p_view_mode) {
 	MutexLock lock(params_mtx);
 	sparse_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 4));
-	spike2_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 12));
+	spike2_params.debug_view = static_cast<uint32_t>(CLAMP(p_view_mode, 0, 14));
+}
+
+void HFLuisaRenderer::set_sdf_backend(const Variant &p_mode) {
+	MutexLock lock(params_mtx);
+	if (p_mode.get_type() == Variant::STRING || p_mode.get_type() == Variant::STRING_NAME) {
+		CharString utf8 = String(p_mode).utf8();
+		spike2_params.sdf_backend = hf::parse_sdf_backend_mode(std::string(utf8.get_data()));
+	} else {
+		spike2_params.sdf_backend = static_cast<uint32_t>(CLAMP(int(p_mode), 0, 2));
+	}
+}
+
+String HFLuisaRenderer::get_sdf_backend() const {
+	MutexLock lock(params_mtx);
+	return String::utf8(hf::sdf_backend_mode_name(spike2_params.sdf_backend));
+}
+
+void HFLuisaRenderer::set_phasetree_options(const Dictionary &p_opts) {
+	MutexLock lock(params_mtx);
+	if (p_opts.has("sdf_backend")) {
+		Variant v = p_opts["sdf_backend"];
+		if (v.get_type() == Variant::STRING || v.get_type() == Variant::STRING_NAME) {
+			spike2_params.sdf_backend = hf::parse_sdf_backend_mode(std::string(String(v).utf8().get_data()));
+		} else {
+			spike2_params.sdf_backend = static_cast<uint32_t>(CLAMP(int(v), 0, 2));
+		}
+	}
+	if (p_opts.has("refract_enabled")) {
+		if (bool(p_opts["refract_enabled"])) spike2_params.pt_flags |= hf::kPtOptRefract;
+		else spike2_params.pt_flags &= ~hf::kPtOptRefract;
+	}
+	if (p_opts.has("cross_phase_shading")) {
+		if (bool(p_opts["cross_phase_shading"])) spike2_params.pt_flags |= hf::kPtOptCrossPhaseShade;
+		else spike2_params.pt_flags &= ~hf::kPtOptCrossPhaseShade;
+	}
+	if (p_opts.has("compare_split_x")) {
+		spike2_params.compare_split_x = CLAMP(float(p_opts["compare_split_x"]), 0.0f, 1.0f);
+	}
+}
+
+Dictionary HFLuisaRenderer::get_phasetree_options() const {
+	MutexLock lock(params_mtx);
+	Dictionary d;
+	d["sdf_backend"] = String::utf8(hf::sdf_backend_mode_name(spike2_params.sdf_backend));
+	d["sdf_backend_id"] = static_cast<int>(spike2_params.sdf_backend);
+	d["refract_enabled"] = (spike2_params.pt_flags & hf::kPtOptRefract) != 0u;
+	d["cross_phase_shading"] = (spike2_params.pt_flags & hf::kPtOptCrossPhaseShade) != 0u;
+	d["compare_split_x"] = spike2_params.compare_split_x;
+	return d;
+}
+
+void HFLuisaRenderer::_rt_flush_phasetree_bakes() {
+	if (!initialized || !luisa_stream || !scene_manager.is_ready()) {
+		pt_bake_ms_cache = 0.0;
+		return;
+	}
+	pt_bake_ms_cache = scene_manager.flush_phasetree_bakes_sync(*luisa_stream);
+}
+
+void HFLuisaRenderer::_rt_refresh_pt_counters() {
+	if (!initialized || !luisa_stream || !scene_manager.is_ready()) {
+		return;
+	}
+	scene_manager.refresh_gpu_counters(*luisa_stream);
+}
+
+double HFLuisaRenderer::flush_phasetree_bakes() {
+	if (!initialized) {
+		return 0.0;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_flush_phasetree_bakes));
+		rs->sync();
+	} else {
+		_rt_flush_phasetree_bakes();
+	}
+	return pt_bake_ms_cache;
+}
+
+Dictionary HFLuisaRenderer::get_phasetree_stats() {
+	if (initialized) {
+		RenderingServer *rs = RenderingServer::get_singleton();
+		if (rs && !rs->is_on_render_thread()) {
+			rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_refresh_pt_counters));
+			rs->sync();
+		} else {
+			_rt_refresh_pt_counters();
+		}
+	}
+	hf::HFSceneManagerStats sc = scene_manager.get_stats();
+	Dictionary d = get_phasetree_options();
+	d["pt_blueprint_count"] = static_cast<int>(sc.pt_blueprint_count);
+	d["pt_baked_blueprints"] = static_cast<int>(sc.pt_baked_blueprints);
+	d["pt_pool_used_bricks"] = static_cast<int>(sc.pt_pool_used_bricks);
+	d["pt_pool_capacity"] = static_cast<int>(sc.pt_pool_capacity);
+	d["pt_logical_bricks"] = static_cast<int>(sc.pt_logical_bricks);
+	double sparse_r = (sc.pt_logical_bricks > 0u) ? (double(sc.pt_pool_used_bricks) / double(sc.pt_logical_bricks)) : 0.0;
+	d["pt_sparse_ratio"] = sparse_r;
+	d["pt_compression_ratio"] = (sparse_r > 1e-6) ? (1.0 / sparse_r) : 0.0;
+	d["pt_vram_mb"] = static_cast<int>(sc.pt_vram_mb);
+	d["pt_last_bake_ms"] = sc.pt_last_bake_ms;
+	return d;
 }
 
 void HFLuisaRenderer::set_stress_brushes_enabled(bool p_enabled) {
@@ -2064,7 +2392,7 @@ uint32_t HFLuisaRenderer::_intern_craft_tint(const Dictionary &p_op_dict) {
 		desc.clearcoat_bias = CLAMP(float(p_op_dict["clearcoat_bias"]), -1.0f, 1.0f);
 	}
 
-	String key = vformat("%.3f,%.3f,%.3f|%.3f|%.3f|%.3f|%.3f|%.3f",
+	String key = vformat("%.2f,%.2f,%.2f|%.2f|%.2f|%.2f|%.2f|%.2f",
 			desc.albedo[0], desc.albedo[1], desc.albedo[2],
 			desc.replace_mix, desc.rough_delta, desc.emissive_boost,
 			desc.metallic_bias, desc.clearcoat_bias);
@@ -2519,6 +2847,12 @@ Dictionary HFLuisaRenderer::get_scene_stats() const {
 	d["last_cpu_sync_ms"] = sc.last_cpu_sync_ms;
 	d["last_reload_ms"] = sc.last_reload_ms;
 	d["vram_scene_mb"] = static_cast<int>(sc.vram_scene_mb);
+	d["pt_blueprint_count"] = static_cast<int>(sc.pt_blueprint_count);
+	d["pt_baked_blueprints"] = static_cast<int>(sc.pt_baked_blueprints);
+	d["pt_pool_used_bricks"] = static_cast<int>(sc.pt_pool_used_bricks);
+	d["pt_pool_capacity"] = static_cast<int>(sc.pt_pool_capacity);
+	d["pt_vram_mb"] = static_cast<int>(sc.pt_vram_mb);
+	d["pt_last_bake_ms"] = sc.pt_last_bake_ms;
 	d["compile_ms"] = scene_manager.get_compile_ms();
 	return d;
 }
@@ -3764,6 +4098,11 @@ Dictionary HFLuisaRenderer::get_stats() const {
 	d["initialized"] = initialized;
 	d["backend"] = "luisa-vk-xir";
 	d["pipeline"] = spike2_active ? "spike2-3cascade-gbuffer" : "spike1-dualpath";
+	{
+		MutexLock lock(params_mtx);
+		d["sdf_backend"] = String::utf8(hf::sdf_backend_mode_name(spike2_params.sdf_backend));
+		d["compare_split_x"] = spike2_params.compare_split_x;
+	}
 	d["gpu_name"] = String::utf8(gpu_profiler.get_gpu_name().c_str());
 	d["api_version"] = vformat("%d.%d.%d",
 			VK_API_VERSION_MAJOR(negotiated_api_version),
@@ -3929,6 +4268,13 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_debug_view_mode", "view_mode"), &HFLuisaRenderer::set_debug_view_mode);
 	ClassDB::bind_method(D_METHOD("set_stress_brushes_enabled", "enabled"), &HFLuisaRenderer::set_stress_brushes_enabled);
 	ClassDB::bind_method(D_METHOD("set_dirty_brick_budget", "max_bricks_per_frame"), &HFLuisaRenderer::set_dirty_brick_budget);
+
+	ClassDB::bind_method(D_METHOD("set_sdf_backend", "mode"), &HFLuisaRenderer::set_sdf_backend);
+	ClassDB::bind_method(D_METHOD("get_sdf_backend"), &HFLuisaRenderer::get_sdf_backend);
+	ClassDB::bind_method(D_METHOD("set_phasetree_options", "opts"), &HFLuisaRenderer::set_phasetree_options);
+	ClassDB::bind_method(D_METHOD("get_phasetree_options"), &HFLuisaRenderer::get_phasetree_options);
+	ClassDB::bind_method(D_METHOD("get_phasetree_stats"), &HFLuisaRenderer::get_phasetree_stats);
+	ClassDB::bind_method(D_METHOD("flush_phasetree_bakes"), &HFLuisaRenderer::flush_phasetree_bakes);
 
 	ClassDB::bind_method(D_METHOD("submit_clay_brush", "pos", "radius", "op_type", "smooth_k", "wetness", "dry_crack"), &HFLuisaRenderer::submit_clay_brush, DEFVAL(0), DEFVAL(0.14f), DEFVAL(0.85f), DEFVAL(0.0f));
 	ClassDB::bind_method(D_METHOD("clear_clay_brushes"), &HFLuisaRenderer::clear_clay_brushes);

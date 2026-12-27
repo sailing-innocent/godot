@@ -76,6 +76,8 @@ LUISA_STRUCT(HFGpuProjectedInst, tile_rect, inst_idx) {};
 LUISA_STRUCT(HFGpuStampDesc, inv_row0, inv_row1, inv_row2, aabb_min_scale, aabb_max_k, op_meta) {};
 LUISA_STRUCT(HFGpuInstanceMotion, delta_row0, delta_row1, delta_row2, motion_meta) {};
 
+#include "hf_phasetree_dsl.h"
+
 namespace hf {
 
 struct HFSceneGpuView {
@@ -88,7 +90,13 @@ struct HFSceneGpuView {
 	luisa::compute::Buffer<uint> *tile_lists_buf = nullptr;
 	luisa::compute::Volume<float> *local_brick_sdf = nullptr;
 	luisa::compute::Volume<float> *local_brick_mat = nullptr;
+	// PhaseTree Multiphase Palette & Sparse 64^3 Top-2 Object-Local PhaseBrick Pool
+	luisa::compute::Buffer<uint> *phase_palette_buf = nullptr;
+	luisa::compute::Buffer<uint> *pt_top_grid_buf = nullptr;
+	luisa::compute::Buffer<float> *pt_coarse_sdf_buf = nullptr;
+	luisa::compute::Buffer<luisa::uint2> *pt_brick_pool_buf = nullptr;
 	uint32_t instance_count = 0u;
+	uint32_t pt_instance_count = 0u;
 	uint32_t tile_x = 0u;
 	uint32_t tile_y = 0u;
 };
@@ -194,6 +202,24 @@ inline auto make_eval_sdf_ir_grow_callable() {
 				Float wall = max(op.p1.w, 0.005f);
 				d = abs(d - off) - wall;
 			}
+			// Legacy Scalar Compatibility Degradation for PhaseTree Tree Ops (enables apples-to-apples A/B!)
+			$elif (code == uint(HF_OP_PT_LAYERED) | code == uint(HF_OP_PT_SMOOTH_LAYERED)) {
+				// Scalar SDF cannot preserve inner core separately from outer coat: best legacy approximation is inflating shell & overwriting mat!
+				Float thick = max(op.p0.w, 0.004f);
+				Float d_coat = d - thick;
+				$if (d_coat < d) {
+					d = d_coat;
+					out_mat = cast<float>(op.meta.z & 0x7FFFu);
+				};
+			}
+			$elif (code == uint(HF_OP_PT_SHRINK)) {
+				d += op.p0.w;
+			}
+			$elif (code == uint(HF_OP_PT_REMOVE) | code == uint(HF_OP_PT_INTERFACE) |
+					code == uint(HF_OP_PT_PUSH) | code == uint(HF_OP_PT_POP_OVER) | code == uint(HF_OP_PT_POP_UNDER) |
+					code == uint(HF_OP_PT_VORONOI_CHIP) | code == uint(HF_OP_PT_DRIP_MASK)) {
+				// Scalar SDF has no per-phase isolation -> safely no-op in Legacy compat mode (clearly reveals PhaseTree value in A/B!)
+			}
 			$else {
 				// 2. Compute domain-transformed evaluation point q
 				Float3 q = def(local_p);
@@ -226,118 +252,24 @@ inline auto make_eval_sdf_ir_grow_callable() {
 					scale_corr *= 0.72f;
 				};
 
-				// 3. Evaluate geometric primitive (with SEM-08 growth_t scaling when active!)
-				Float pd = def(1e5f);
+				// 3. Evaluate geometric primitive via shared high-craft library (with SEM-08 growth_t scaling!)
 				UInt comb = def(op.meta.y);
 				Float k_val = max(op.p2.w, 0.005f);
 				Float op_frac = cast<float>(i) / max(cast<float>(op_count), 1.0f);
 				Float bloom_s = def(1.0f);
 				$if (grow_active) {
-					// Staggered progressive petal/leaf bloom curve along op order & polar wreath angle!
 					Float stagger = ite(polar_cnt >= 2.0f, 0.18f + polar_sector_norm * 0.58f, op_frac * 0.62f);
 					bloom_s = smoothstep(stagger, min(stagger + 0.34f, 1.0f), g_clamped);
 				};
-
-				$if (code == uint(HF_OP_SPHERE)) {
-					$if (grow_active & bloom_s < 0.02f) {
-						pd = 1e4f;
-					}
-					$else {
-						pd = length(q - op.p0.xyz()) - op.p0.w * bloom_s;
-					};
-				}
-				$elif (code == uint(HF_OP_ELLIPSOID)) {
-					$if (grow_active & bloom_s < 0.02f) {
-						pd = 1e4f;
-					}
-					$else {
-						Float3 rad = max(op.p1.xyz() * bloom_s, make_float3(0.004f));
-						Float3 ep = q - op.p0.xyz();
-						Float k0 = length(ep / rad);
-						Float k1 = length(ep / (rad * rad));
-						pd = ite(k0 > 1e-5f, k0 * (k0 - 1.0f) / max(k1, 1e-5f), -min(rad.x, min(rad.y, rad.z)));
-					};
-				}
-				$elif (code == uint(HF_OP_CAPSULE)) {
-					pd = sd_capsule_fn(q, op.p0.xyz(), op.p1.xyz(), op.p0.w * bloom_s);
-				}
-				$elif (code == uint(HF_OP_ROUNDED_CONE)) {
-					pd = sd_capped_cone_fn(q - op.p0.xyz(), op.p0.w, op.p1.x, op.p1.y) - op.p1.w;
-				}
-				$elif (code == uint(HF_OP_ROUNDED_BOX)) {
-					Float3 bv = abs(q - op.p0.xyz()) - op.p1.xyz();
-					pd = length(max(bv, make_float3(0.0f))) + min(max(bv.x, max(bv.y, bv.z)), 0.0f) - op.p1.w;
-				}
-				$elif (code == uint(HF_OP_TORUS)) {
-					Float3 tp = q - op.p0.xyz();
-					Float t_scale = ite(grow_active, max(smoothstep(0.0f, 0.38f, g_clamped), 0.01f), 1.0f);
-					Float2 tq = make_float2(length(tp.xz()) - op.p0.w * t_scale, tp.y);
-					pd = ite(grow_active & g_clamped < 0.01f, 1e4f, length(tq) - op.p1.x * t_scale);
-				}
-				$elif (code == uint(HF_OP_HEX_PRISM)) {
-					Float3 hp = abs(q - op.p0.xyz());
-					Float2 k_hex = make_float2(-0.8660254f, 0.5f);
-					Float2 pxz = make_float2(hp.x, hp.z);
-					pxz -= 2.0f * min(dot(k_hex, pxz), 0.0f) * k_hex;
-					Float h_r = op.p0.w;
-					Float2 d2 = make_float2(
-							length(pxz - make_float2(clamp(pxz.x, -0.57735027f * h_r, 0.57735027f * h_r), h_r)) * ite(pxz.y < h_r, -1.0f, 1.0f),
-							hp.y - op.p1.x);
-					pd = min(max(d2.x, d2.y), 0.0f) + length(max(d2, make_float2(0.0f))) - op.p1.w;
-				}
-				$elif (code == uint(HF_OP_GEAR_WHEEL)) {
-					Float3 gp = q - op.p0.xyz();
-					Float pitch_r = op.p0.w;
-					Float half_th = max(op.p1.x, 0.01f);
-					Float tooth_d = op.p1.y;
-					Float bore_r = op.p1.z;
-					Float n_teeth = max(op.p1.w, 4.0f);
-					Float bevel = max(op.p2.w, 0.005f);
-					Float rad = length(gp.xz());
-					Float ang = atan2(gp.z, gp.x);
-					Float tooth_w = clamp(cos(ang * n_teeth) * 2.2f, -1.0f, 1.0f) * 0.5f + 0.5f;
-					Float outer_r = pitch_r + tooth_w * tooth_d;
-					Float d_rad = max((rad - outer_r) * 0.72f, bore_r - rad);
-					Float d_ax = abs(gp.y) - half_th;
-					Float2 gw = make_float2(d_rad, d_ax);
-					pd = min(max(gw.x, gw.y), 0.0f) + length(max(gw, make_float2(0.0f))) - bevel;
-				}
-				$elif (code == uint(HF_OP_SPLINE_TUBE)) {
-					// 4-segment piecewise capsule quadratic Bezier tube supporting SEM-08 growth_t in [0, 1]!
-					Float3 pA = op.p0.xyz();
-					Float3 pB = op.p1.xyz();
-					Float3 pC = op.p2.xyz();
-					Float r0 = op.p0.w;
-					Float r1 = ite(op.p1.w > 1e-4f, op.p1.w, r0);
-					Float t_max_seg = ite(grow_active, clamp((g_clamped - op_frac * 0.35f) / max(1.0f - op_frac * 0.35f, 0.15f), 0.0f, 1.0f), 1.0f);
-					$if (t_max_seg <= 0.015f) {
-						pd = 1e4f;
-					}
-					$else {
-						Float3 prev_pt = pA;
-						Float best_t = def(1e5f);
-						$for (seg, 4u) {
-							Float t1 = cast<float>(seg + 1u) * 0.25f * t_max_seg;
-							Float omt = 1.0f - t1;
-							Float3 next_pt = (omt * omt) * pA + (2.0f * omt * t1) * pB + (t1 * t1) * pC;
-							Float seg_mid = (cast<float>(seg) + 0.5f) * 0.25f;
-							// Taper tip into a tender sprout bud when growing!
-							Float tip_taper = ite(grow_active, lerp(1.0f, 0.45f, smoothstep(0.65f, 1.0f, seg_mid)), 1.0f);
-							Float r_seg = lerp(r0, r1, seg_mid * t_max_seg) * tip_taper;
-							best_t = min(best_t, sd_capsule_fn(q, prev_pt, next_pt, max(r_seg, 0.004f)));
-							prev_pt = next_pt;
-						};
-						pd = best_t;
-					};
-				}
-				$elif (code == uint(HF_OP_THUMB_INDENT)) {
-					pd = length(q - op.p0.xyz()) - op.p0.w;
+				Float pd = pt_dsl::eval_hf_primitive_dsl(code, q, op.p0, op.p1, op.p2, op.meta.w, grow_active, g_clamped, bloom_s, op_frac);
+				$if (code == uint(HF_OP_THUMB_INDENT)) {
 					comb = uint(HF_CSG_SMAX);
 				};
 
 				pd *= scale_corr;
 
 				// 4. CSG Combination & Material + Per-Op Craft Tint Tracking (low 8b = mat_id, bits 8..14 = tint_id)
+				// Includes Legacy Scalar fallback mappings for PhaseTree combine ops (8..15)!
 				Float prev_d = d;
 				Float op_mat = cast<float>(op.meta.z & 0x7FFFu);
 				$if (!has_d) {
@@ -345,22 +277,31 @@ inline auto make_eval_sdf_ir_grow_callable() {
 					out_mat = op_mat;
 					has_d = true;
 				}
-				$elif (comb == uint(HF_CSG_UNION)) {
+				$elif (comb == uint(HF_CSG_UNION) | comb == uint(HF_CSG_PT_OVER) | comb == uint(HF_CSG_PT_UNDER)) {
 					$if (pd < d) {
 						d = pd;
 						out_mat = op_mat;
 					};
 				}
-				$elif (comb == uint(HF_CSG_SUBTRACT)) {
+				$elif (comb == uint(HF_CSG_PT_THIN_SHELL)) {
+					UInt th_q = (op.meta.w >> 8u) & 0xFFu;
+					Float wall_t = ite(th_q > 0u, cast<float>(th_q) * 0.002f, max(k_val, 0.012f));
+					Float sd_sh = abs(pd) - wall_t;
+					$if (sd_sh < d) {
+						d = sd_sh;
+						out_mat = op_mat;
+					};
+				}
+				$elif (comb == uint(HF_CSG_SUBTRACT) | comb == uint(HF_CSG_PT_PHASE_DIFF)) {
 					d = max(d, -pd);
 				}
-				$elif (comb == uint(HF_CSG_INTERSECT)) {
+				$elif (comb == uint(HF_CSG_INTERSECT) | comb == uint(HF_CSG_PT_PHASE_INTERSECT)) {
 					$if (pd > d) {
 						d = pd;
 						out_mat = op_mat;
 					};
 				}
-				$elif (comb == uint(HF_CSG_SMIN)) {
+				$elif (comb == uint(HF_CSG_SMIN) | comb == uint(HF_CSG_PT_PHASE_SMOOTH_OVER) | comb == uint(HF_CSG_PT_CONTACT_SMOOTH)) {
 					d = smin_fn(d, pd, k_val);
 					$if (pd < prev_d + k_val * 0.35f) {
 						out_mat = op_mat;
@@ -379,6 +320,12 @@ inline auto make_eval_sdf_ir_grow_callable() {
 				$elif (comb == uint(HF_CSG_SINTERSECT)) {
 					d = smax_fn(d, pd, k_val);
 					$if (pd > prev_d) {
+						out_mat = op_mat;
+					};
+				}
+				$elif (comb == uint(HF_CSG_PT_CHANGE)) {
+					// Legacy scalar approximation: overwrite surface material inside `pd < 0`
+					$if (pd < 0.0f) {
 						out_mat = op_mat;
 					};
 				};

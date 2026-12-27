@@ -128,6 +128,7 @@ struct HFGBufferPipeline::Impl {
 	Image<uint> gbuf2_mat_id;           // INT1   (R32U)       : mat_id | porosity | cascade | palette | flags
 	Image<float> gbuf3a_env_moist;      // BYTE4  (RGBA8_UNORM): wetness, thermal, snow_frost, dry_crack_scorch
 	Image<float> gbuf3b_coat_shelter;   // BYTE4  (RGBA8_UNORM): paint_cover, shell_integrity, shelter_factor, emissive_accent
+	Image<float> gbuf_pt_overlay;       // HALF4  (RGBA16F)    : PhaseTree transparent Fresnel/specular overlay (rgb) + transmittance (a)
 	Image<float> lit_hdr;               // HALF4  (RGBA16F)    : Pass 2B opaque PBR HDR lighting + AO in alpha
 	Image<float> lit_hdr_atmo;          // HALF4  (RGBA16F)    : Pass 2C transparent glass/water + atmosphere HDR
 
@@ -155,16 +156,19 @@ struct HFGBufferPipeline::Impl {
 	double compile_ms = 0.0;
 	bool ready = false;
 
-	// Pass 1 · SparseVoxelVisibility (3-Cascade WorldBrickField + 16x16 Tiled Dynamic SDF w/ Spike 5 Deform + 512 GPU Debris -> Unified G-Buffer)
-	std::optional<Shader2D<
+	// Pass 1 · SparseVoxelVisibility: 3 Specialized Variants (Zero-Overhead Legacy, Fast O(1) Sparse PhaseBrick, Full Analytic Phase8)
+	using VisShaderT = Shader2D<
 			Volume<float>, Volume<float>, Volume<float>,
 			Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>,
 			Buffer<HFGpuSdfOp>, Buffer<HFGpuBlueprintDesc>, Buffer<HFGpuDynamicInstance>,
 			Buffer<uint>, Buffer<uint>, Volume<float>, Volume<float>,
+			Buffer<uint>, Buffer<uint>, Buffer<float>, Buffer<luisa::uint2>,
 			Buffer<HFGpuInstanceDeform>, Buffer<HFGpuDebris>, Buffer<uint>, Buffer<uint>,
-			Image<float>, Image<uint>, Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>,
-			HFSpike2Uniforms>>
-			sh_visibility;
+			Image<float>, Image<uint>, Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>, Image<float>,
+			HFSpike2Uniforms, HFGpuPhaseTreeUniforms>;
+	std::optional<VisShaderT> sh_visibility;             // p_pt_mode=0: Legacy & non-PT scenes (0.00ms regression!)
+	std::optional<VisShaderT> sh_visibility_pt_brick;    // p_pt_mode=2: O(1) Sparse 64^3 PhaseBrick + Refraction + Split (ZERO Phase8 VGPRs!)
+	std::optional<VisShaderT> sh_visibility_pt_analytic; // p_pt_mode=1: Full Exact Analytic Phase8 + Refraction + Split
 
 	// Diagnostic helpers: 1-pixel pick, G-Buffer seam continuity probe, and ART-BENCH-02 GPU silhouette analyzer
 	std::optional<Shader1D<
@@ -184,8 +188,8 @@ struct HFGBufferPipeline::Impl {
 
 	uint32_t vram_gbuffer_mb() const noexcept {
 		const uint64_t px = uint64_t(screen_w) * uint64_t(screen_h);
-		// gbuf0(4+4) + gbuf1(8) + gbuf2(8+4) + gbuf3a(4) + gbuf3b(4) + lit_hdr(8) + lit_hdr_atmo(8) = 52 B/px
-		const uint64_t bytes = px * 52ull;
+		// gbuf0(4+4) + gbuf1(8) + gbuf2(8+4) + gbuf3a(4) + gbuf3b(4) + gbuf_pt_overlay(8) + lit_hdr(8) + lit_hdr_atmo(8) = 60 B/px
+		const uint64_t bytes = px * 60ull;
 		const uint32_t gb_mb = static_cast<uint32_t>((bytes + (1024ull * 1024ull - 1ull)) / (1024ull * 1024ull));
 		return gb_mb + lighting_atmo.get_vram_mb() + post_process.get_vram_mb() + deformation_system.get_stats().vram_deform_mb + spatial_query.get_stats().vram_query_mb;
 	}
@@ -439,9 +443,10 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 	};
 
 	// ========================================================================
-	// Pass 1 · SparseVoxelVisibility (WorldBrickField + 16x16 Tiled Dynamic SDF w/ Spike 5 Deform + 512 Debris)
+	// Pass 1 · SparseVoxelVisibility (WorldBrickField + 16x16 Tiled Dynamic SDF / PhaseTree + 512 Debris)
 	// ========================================================================
 	Callable eval_ir_vis = dsl_ir::make_eval_sdf_ir_grow_callable();
+	Callable eval_pt_vis = pt_dsl::make_eval_phasetree_ir_callable();
 	Callable sample_lbrick_vis = dsl_ir::make_sample_local_brick_callable();
 
 	Callable rot_inv_euler_deb = [](Float3 v, Float3 e) noexcept {
@@ -461,7 +466,8 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 		return make_float3(r2.x * cz - r2.y * sz, r2.x * sz + r2.y * cz, r2.z);
 	};
 
-	Kernel2D k_visibility_3cascade = [&](VolumeFloat sdf_tex,
+	auto make_visibility_kernel = [&](int p_pt_mode) {
+		return Kernel2D([&, p_pt_mode](VolumeFloat sdf_tex,
 											 VolumeFloat attr_a_tex,
 											 VolumeFloat attr_b_tex,
 											 BufferUInt ind_grid,
@@ -475,6 +481,10 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 											 BufferUInt tile_lists,
 											 VolumeFloat local_brick_sdf,
 											 VolumeFloat local_brick_mat,
+											 BufferUInt phase_palettes,
+											 BufferUInt pt_top_grid,
+											 BufferFloat pt_coarse_sdf,
+											 BufferVar<luisa::uint2> pt_brick_pool,
 											 BufferVar<HFGpuInstanceDeform> deform_buf,
 											 BufferVar<HFGpuDebris> debris_buf,
 											 BufferUInt tile_debris_counts,
@@ -486,7 +496,9 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 											 ImageUInt out_mat_id,
 											 ImageFloat out_gbuf3a,
 											 ImageFloat out_gbuf3b,
-											 Var<HFSpike2Uniforms> u) noexcept {
+											 ImageFloat out_pt_overlay,
+											 Var<HFSpike2Uniforms> u,
+											 Var<HFGpuPhaseTreeUniforms> ptu) noexcept {
 		set_block_size(16u, 16u, 1u);
 		UInt2 px = dispatch_id().xy();
 		UInt2 res = dispatch_size().xy();
@@ -575,7 +587,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			};
 		};
 
-		// ---- Spike 3 + 5: 16x16 Tiled Dynamic SDF (Deform / Shell-Peel / Split / Growth) + 512 GPU Debris ----
+		// ---- Spike 3 + 5 + PhaseTree: 16x16 Tiled Dynamic SDF / Multiphase PhaseTree + 512 GPU Debris ----
 		Bool dyn_hit = def(false);
 		Bool debris_hit = def(false);
 		Float t_best = def(ite(hit, t_hit, t_max));
@@ -583,6 +595,21 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 		UInt best_debris_idx = def(0u);
 		Float3 best_local_p = def(make_float3(0.0f));
 		Float best_dyn_mat = def(float(HF_AMAT_LIVE_CLAY));
+
+		// PhaseTree hit & transparent interior refraction state
+		Bool best_is_pt = def(false);
+		UInt best_pt_phase = def(pt_dsl::kPtEmptyPhase);
+		Float best_pt_d1 = def(10.0f);
+		Float best_pt_prox_w = def(0.0f);
+		Float best_pt_prox_e = def(0.0f);
+		Float3 pt_ov_rgb = def(make_float3(0.0f));
+		Float pt_ov_trans = def(1.0f);
+
+		// Resolve active SDF backend (supports live split-screen A/B wipe: left=Legacy, right=PhaseTree!)
+		Float split_x = ptu.split_params.x;
+		UInt eff_backend = ite((split_x > 0.01f) & (uv.x < split_x), 0u, ptu.mode_flags.x);
+		Bool pt_refract_on = (ptu.mode_flags.y & kPtOptRefract) != 0u;
+		Bool pt_cross_shade_on = (ptu.mode_flags.y & kPtOptCrossPhaseShade) != 0u;
 
 		UInt tile_x = max(u.mark_offsets_cnt.x, 1u);
 		UInt tile_y = max(u.mark_offsets_cnt.y, 1u);
@@ -707,69 +734,358 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 
 						$if (ta < tb) {
 							UInt brick_slot = bp.brick_meta.x;
+							UInt bp_flags = bp.brick_meta.z;
+							UInt pt_slot = bp.brick_meta.w;
 							UInt op_off = as<uint>(bp.bmin_op_off.w);
 							UInt op_cnt = as<uint>(bp.bmax_op_cnt.w);
 							Float peek_r = df.peek_cutaway.w;
 							Float3 peek_focus = df.peek_cutaway.xyz();
 
-							Float t_cur = def(ta);
-							$for (m_step, 48u) {
-								Float3 lp = l_ro + l_rd_raw * t_cur;
-								Float dummy_sc = def(1.0f);
-								Float2 ir = eval_inst_local_deformed(lp, df, brick_slot, bp_min, bp_max, op_off, op_cnt, dummy_sc);
-								Float d_inst = ir.x * scale_u;
-								Float d_w = def(d_inst);
-								Float h_smin = def(1.0f);
-								Float wd_hit = def(10.0f);
-								Bool smin_used = def(false);
+							auto march_legacy_inst = [&]() {
+								Float t_cur = def(ta);
+								$for (m_step, 48u) {
+									Float3 lp = l_ro + l_rd_raw * t_cur;
+									Float dummy_sc = def(1.0f);
+									Float2 ir = eval_inst_local_deformed(lp, df, brick_slot, bp_min, bp_max, op_off, op_cnt, dummy_sc);
+									Float d_inst = ir.x * scale_u;
+									Float d_w = def(d_inst);
+									Float h_smin = def(1.0f);
+									Float wd_hit = def(10.0f);
+									Bool smin_used = def(false);
 
-								// Pass 1-only Architectural Canopy Peek Cutaway (Pass 2A shadow stays 100% solid!)
-								$if (peek_r > 0.01f) {
-									Float3 wp_c = ro + rd * t_cur;
-									Float3 pa_c = wp_c - peek_focus;
-									Float3 ba_c = ro - peek_focus;
-									Float h_cap = clamp(dot(pa_c, ba_c) / max(dot(ba_c, ba_c), 1e-4f), 0.0f, 1.0f);
-									Float d_cut_cap = length(pa_c - ba_c * h_cap) - peek_r;
-									Float k_cut = 0.08f;
-									Float h_cm = clamp(0.5f - 0.5f * (-d_cut_cap - d_w) / k_cut, 0.0f, 1.0f);
-									d_w = lerp(-d_cut_cap, d_w, h_cm) + k_cut * h_cm * (1.0f - h_cm);
-									d_inst = d_w;
-								};
-
-								$if (smin_k > 1e-4f & abs(d_inst) < smin_k * 1.55f) {
-									Float3 wp = ro + rd * t_cur;
-									Float2 wd = sample_world_sdf_3c(wp, 0u, sdf_tex, ind_grid, u);
-									$if (wd.y > 0.5f) {
-										Float h_s = clamp(0.5f + 0.5f * (wd.x - d_inst) / smin_k, 0.0f, 1.0f);
-										d_w = lerp(wd.x, d_inst, h_s) - smin_k * h_s * (1.0f - h_s);
-										h_smin = h_s;
-										wd_hit = wd.x;
-										smin_used = true;
+									// Pass 1-only Architectural Canopy Peek Cutaway (Pass 2A shadow stays 100% solid!)
+									$if (peek_r > 0.01f) {
+										Float3 wp_c = ro + rd * t_cur;
+										Float3 pa_c = wp_c - peek_focus;
+										Float3 ba_c = ro - peek_focus;
+										Float h_cap = clamp(dot(pa_c, ba_c) / max(dot(ba_c, ba_c), 1e-4f), 0.0f, 1.0f);
+										Float d_cut_cap = length(pa_c - ba_c * h_cap) - peek_r;
+										Float k_cut = 0.08f;
+										Float h_cm = clamp(0.5f - 0.5f * (-d_cut_cap - d_w) / k_cut, 0.0f, 1.0f);
+										d_w = lerp(-d_cut_cap, d_w, h_cm) + k_cut * h_cm * (1.0f - h_cm);
+										d_inst = d_w;
 									};
-								};
-								total_steps += 1u;
-								Float eps = max(0.0016f, t_cur * pixel_cone * 0.75f);
-								$if (d_w < eps) {
-									// Guard against smin hijacking the flat static floor outside the genuine contact fillet!
-									Bool floor_hijack = smin_used & (d_inst >= eps) & ((h_smin <= 0.04f) | (wd_hit <= 0.0015f));
-									$if (floor_hijack) {
+
+									$if (smin_k > 1e-4f & abs(d_inst) < smin_k * 1.55f) {
+										Float3 wp = ro + rd * t_cur;
+										Float2 wd = sample_world_sdf_3c(wp, 0u, sdf_tex, ind_grid, u);
+										$if (wd.y > 0.5f) {
+											Float h_s = clamp(0.5f + 0.5f * (wd.x - d_inst) / smin_k, 0.0f, 1.0f);
+											d_w = lerp(wd.x, d_inst, h_s) - smin_k * h_s * (1.0f - h_s);
+											h_smin = h_s;
+											wd_hit = wd.x;
+											smin_used = true;
+										};
+									};
+									total_steps += 1u;
+									Float eps = max(0.0016f, t_cur * pixel_cone * 0.75f);
+									$if (d_w < eps) {
+										// Guard against smin hijacking the flat static floor outside the genuine contact fillet!
+										Bool floor_hijack = smin_used & (d_inst >= eps) & ((h_smin <= 0.04f) | (wd_hit <= 0.0015f));
+										$if (floor_hijack) {
+											$break;
+										};
+										Float t_snap = clamp(t_cur + clamp(d_w, -0.02f, 0.01f), ta, tb);
+										dyn_hit = true;
+										debris_hit = false;
+										best_is_pt = false;
+										t_best = t_snap;
+										best_inst_idx = idx;
+										best_local_p = l_ro + l_rd_raw * t_snap;
+										best_dyn_mat = ir.y;
 										$break;
 									};
-									Float t_snap = clamp(t_cur + clamp(d_w, -0.02f, 0.01f), ta, tb);
-									dyn_hit = true;
-									debris_hit = false;
-									t_best = t_snap;
-									best_inst_idx = idx;
-									best_local_p = l_ro + l_rd_raw * t_snap;
-									best_dyn_mat = ir.y;
-									$break;
-								};
-								Float step_fac = ite(smin_k > 1e-4f, 0.78f, 0.88f);
-								t_cur += max(d_w * step_fac, eps * 0.85f);
-								$if (t_cur > tb) {
-									$break;
+									Float step_fac = ite(smin_k > 1e-4f, 0.78f, 0.88f);
+									t_cur += max(d_w * step_fac, eps * 0.85f);
+									$if (t_cur > tb) {
+										$break;
+									};
 								};
 							};
+
+							if (p_pt_mode > 0) {
+							Bool is_pt_bp = ((bp_flags & kBpFlagPhaseTree) != 0u) & (eff_backend > 0u);
+							if (p_pt_mode == 2) {
+								is_pt_bp = is_pt_bp & (pt_slot != 0xFFFFFFFFu);
+							}
+
+							$if (is_pt_bp) {
+								// ---- PhaseTree 1-Lipschitz Multiphase Path (Analytic Phase8 or Sparse 64^3 Top-2 PhaseBrick) ----
+								Bool has_topo_def_pt = (((dflags & kDeformFlagShellVoronoi) != 0u) &
+										((as<uint>(df.deform0.x) != 0xFFFFFFFFu) | (as<uint>(df.deform0.y) != 0xFFFFFFFFu))) |
+										(df.deform0.z > 0.002f) |
+										(((dflags & kDeformFlagGrowthEnabled) != 0u) & (df.deform0.w < 0.998f));
+								Bool use_pt_brick = (p_pt_mode == 2) ? def(true) : ((eff_backend == uint(HF_SDF_BACKEND_PHASETREE_BRICK)) & (pt_slot != 0xFFFFFFFFu) & !has_topo_def_pt);
+								UInt bp_idx = inst.ids_meta.y;
+								Float3 l_rd_unit = normalize(l_rd_raw);
+								Float inv_scale_u = inst.fwd_row2.w;
+
+								auto eval_pt_cell = [&](Float3 lp_q) {
+									Float s_corr = def(1.0f);
+									Float3 q_def = deform_dsl::warp_local_point_deform(lp_q, df, s_corr);
+									pt_dsl::HFSampledPhaseCell cell;
+									cell.d0 = pt_dsl::kPtInf;
+									cell.d1 = pt_dsl::kPtInf;
+									cell.m0 = pt_dsl::kPtEmptyPhase;
+									cell.m1 = pt_dsl::kPtEmptyPhase;
+									cell.prox_a = 0.0f;
+									cell.prox_b = 0.0f;
+									cell.is_uniform = false;
+									cell.safe_step = 0.02f;
+									if (p_pt_mode == 2) {
+										cell = pt_dsl::sample_pt_local_brick_dsl(q_def, bp_min, bp_max, pt_slot, pt_top_grid, pt_coarse_sdf, pt_brick_pool);
+										cell.d0 *= s_corr;
+										cell.d1 *= s_corr;
+										cell.safe_step *= s_corr;
+									} else {
+										$if (use_pt_brick) {
+											cell = pt_dsl::sample_pt_local_brick_dsl(q_def, bp_min, bp_max, pt_slot, pt_top_grid, pt_coarse_sdf, pt_brick_pool);
+											cell.d0 *= s_corr;
+											cell.d1 *= s_corr;
+											cell.safe_step *= s_corr;
+										}
+										$else {
+											Float grow_v = ite(((dflags & kDeformFlagGrowthEnabled) != 0u) & (df.deform0.w < 0.998f), df.deform0.w, 1.0f);
+											Float4 lo = def(make_float4(pt_dsl::kPtInf));
+											Float4 hi = def(make_float4(pt_dsl::kPtInf));
+											eval_pt_vis(q_def, scene_ops, op_off, op_cnt, grow_v, lo, hi);
+											pt_dsl::HFPhase8 ph;
+											ph.lo = lo;
+											ph.hi = hi;
+											Float4 t2 = pt_dsl::pt8_top2(ph);
+											cell.d0 = t2.x * s_corr;
+											cell.d1 = t2.y * s_corr;
+											cell.m0 = cast<uint>(t2.z + 0.5f);
+											cell.m1 = cast<uint>(t2.w + 0.5f);
+											cell.safe_step = min(abs(cell.d0), abs(cell.d1));
+											$if (pt_cross_shade_on) {
+												Float min_dw = def(pt_dsl::kPtInf);
+												Float min_de = def(pt_dsl::kPtInf);
+												Bool has_w = def(false);
+												Bool has_e = def(false);
+												$for (pk, kMaxPhaseSlots) {
+													UInt pf = (phase_palettes.read(bp_idx * kMaxPhaseSlots + pk) >> 16u) & 0xFFu;
+													$if ((pf & kPtPhaseFlagWater) != 0u) {
+														min_dw = min(min_dw, max(pt_dsl::pt8_get(ph, pk), 0.0f));
+														has_w = true;
+													};
+													$if ((pf & kPtPhaseFlagEmber) != 0u) {
+														min_de = min(min_de, max(pt_dsl::pt8_get(ph, pk), 0.0f));
+														has_e = true;
+													};
+												};
+												cell.prox_a = ite(has_w, exp(-min_dw / 0.28f), 0.0f);
+												cell.prox_b = ite(has_e, exp(-min_de / 0.55f), 0.0f);
+											};
+										};
+									}
+									return cell;
+								};
+
+								auto eval_pt_phase_normal_loc = [&](Float3 lp_q, UInt target_ph, Float e_n) {
+									Float3 k0 = make_float3(1.0f, -1.0f, -1.0f);
+									Float3 k1 = make_float3(-1.0f, -1.0f, 1.0f);
+									Float3 k2 = make_float3(-1.0f, 1.0f, -1.0f);
+									Float3 k3 = make_float3(1.0f, 1.0f, 1.0f);
+									auto sp_fn = [&](Float3 qn) {
+										Float sc_n = def(1.0f);
+										Float3 q_d = deform_dsl::warp_local_point_deform(qn, df, sc_n);
+										Float rv = def(0.0f);
+										if (p_pt_mode == 2) {
+											rv = pt_dsl::sample_pt_brick_specific_phase_dsl(q_d, target_ph, bp_min, bp_max, pt_slot, pt_top_grid, pt_coarse_sdf, pt_brick_pool) * sc_n;
+										} else {
+											$if (use_pt_brick) {
+												rv = pt_dsl::sample_pt_brick_specific_phase_dsl(q_d, target_ph, bp_min, bp_max, pt_slot, pt_top_grid, pt_coarse_sdf, pt_brick_pool) * sc_n;
+											}
+											$else {
+												Float grow_n = ite(((dflags & kDeformFlagGrowthEnabled) != 0u) & (df.deform0.w < 0.998f), df.deform0.w, 1.0f);
+												Float4 lo_n = def(make_float4(pt_dsl::kPtInf));
+												Float4 hi_n = def(make_float4(pt_dsl::kPtInf));
+												eval_pt_vis(q_d, scene_ops, op_off, op_cnt, grow_n, lo_n, hi_n);
+												pt_dsl::HFPhase8 ph_n;
+												ph_n.lo = lo_n;
+												ph_n.hi = hi_n;
+												rv = pt_dsl::pt8_get(ph_n, target_ph) * sc_n;
+											};
+										}
+										return rv;
+									};
+									Float3 g = k0 * sp_fn(lp_q + k0 * e_n) + k1 * sp_fn(lp_q + k1 * e_n) + k2 * sp_fn(lp_q + k2 * e_n) + k3 * sp_fn(lp_q + k3 * e_n);
+									Float gl = length(g);
+									return ite(gl > 1e-6f, g / gl, make_float3(0.0f, 1.0f, 0.0f));
+								};
+
+								Float t_cur = def(ta);
+								$for (m_step, 56u) {
+									Float3 lp = l_ro + l_rd_raw * t_cur;
+									pt_dsl::HFSampledPhaseCell cell = eval_pt_cell(lp);
+									Float d_inst = cell.d0 * scale_u;
+									Float d_w = def(d_inst);
+									Float h_smin = def(1.0f);
+									Float wd_hit = def(10.0f);
+									Bool smin_used = def(false);
+
+									$if (smin_k > 1e-4f & abs(d_inst) < smin_k * 1.55f) {
+										Float3 wp = ro + rd * t_cur;
+										Float2 wd = sample_world_sdf_3c(wp, 0u, sdf_tex, ind_grid, u);
+										$if (wd.y > 0.5f) {
+											Float h_s = clamp(0.5f + 0.5f * (wd.x - d_inst) / smin_k, 0.0f, 1.0f);
+											d_w = lerp(wd.x, d_inst, h_s) - smin_k * h_s * (1.0f - h_s);
+											h_smin = h_s;
+											wd_hit = wd.x;
+											smin_used = true;
+										};
+									};
+
+									total_steps += 1u;
+									Float eps = max(0.0014f, t_cur * pixel_cone * 0.72f);
+									$if (!cell.is_uniform & d_w < eps) {
+										Bool floor_hijack = smin_used & (d_inst >= eps) & ((h_smin <= 0.04f) | (wd_hit <= 0.0015f));
+										$if (floor_hijack) {
+											$break;
+										};
+										Float t_snap = clamp(t_cur + clamp(d_w, -0.02f, 0.01f), ta, tb);
+										Float3 hit_lp = l_ro + l_rd_raw * t_snap;
+										UInt hit_m = cell.m0;
+										UInt pal_u = phase_palettes.read(bp_idx * kMaxPhaseSlots + min(hit_m, kMaxPhaseSlots - 1u));
+										UInt pflags = (pal_u >> 16u) & 0xFFu;
+										Bool is_trans_phase = pt_refract_on & ((pflags & (kPtPhaseFlagGlass | kPtPhaseFlagWater)) != 0u);
+
+										$if (is_trans_phase) {
+											// True Multiphase Interior Refraction (Glass spindle with paint streams / Water in clay bowl!)
+											Bool is_glass = (pflags & kPtPhaseFlagGlass) != 0u;
+											Float ior = ite(is_glass, 1.50f, 1.333f);
+											Float e_tn = max(0.004f, length(bp_max - bp_min) * 0.008f);
+											Float3 n_loc_t = eval_pt_phase_normal_loc(hit_lp, hit_m, e_tn);
+											$if (dot(n_loc_t, l_rd_unit) > 0.0f) {
+												n_loc_t = -n_loc_t;
+											};
+											Float3 n_w_t = normalize(make_float3(
+													dot(inst.fwd_row0.xyz(), n_loc_t),
+													dot(inst.fwd_row1.xyz(), n_loc_t),
+													dot(inst.fwd_row2.xyz(), n_loc_t)));
+											Float cos_i = clamp(-dot(rd, n_w_t), 0.0f, 1.0f);
+											Float r0_f = (1.0f - ior) / (1.0f + ior);
+											r0_f = r0_f * r0_f;
+											Float fres = r0_f + (1.0f - r0_f) * pow(1.0f - cos_i, 4.2f);
+											Float rim = pow(1.0f - cos_i, 2.4f);
+											Float3 refl_w = reflect(rd, n_w_t);
+											Float3 key_approx = normalize(make_float3(0.55f, 0.72f, 0.42f));
+											Float spec_hl = pow(max(dot(refl_w, key_approx), 0.0f), ite(is_glass, 110.0f, 75.0f)) * ite(is_glass, 2.6f, 1.9f);
+											Float3 sky_r = lerp(make_float3(0.45f, 0.52f, 0.60f), make_float3(0.95f, 0.90f, 0.84f), clamp(refl_w.y * 0.5f + 0.5f, 0.0f, 1.0f));
+											Float3 tint_glass = ite(is_glass, make_float3(0.84f, 0.94f, 0.98f), make_float3(0.62f, 0.78f, 0.80f));
+											Float3 entry_add = sky_r * (fres * 0.85f) + make_float3(1.0f, 0.96f, 0.88f) * (spec_hl * 0.55f) + tint_glass * (rim * ite(is_glass, 0.34f, 0.22f));
+											Float entry_tr = clamp((1.0f - fres * 0.65f) * ite(is_glass, 0.86f, 0.76f), 0.25f, 0.94f);
+
+											// Refract ray inside PhaseTree volume and march to find opaque interior phase!
+											Float3 refr_loc = pt_dsl::pt_refract(l_rd_unit, n_loc_t, 1.0f / ior);
+											Float3 r_dir_loc = ite(dot(refr_loc, refr_loc) > 1e-4f, normalize(refr_loc), l_rd_unit);
+											Float3 r_pos = hit_lp + r_dir_loc * (e_tn * 2.5f);
+											UInt cur_in_ph = def(hit_m);
+											Bool hit_inner_opaque = def(false);
+											Float t_inner_acc = def(t_snap);
+											Float3 inner_lp = def(hit_lp);
+											UInt inner_m = def(hit_m);
+											Float inner_d1 = def(cell.d1);
+											Float inner_pw = def(cell.prox_a);
+											Float inner_pe = def(cell.prox_b);
+
+											$for (rs, 36u) {
+												// Stop if outside local AABB
+												Bool out_box = (r_pos.x < bp_min.x - 0.03f) | (r_pos.y < bp_min.y - 0.03f) | (r_pos.z < bp_min.z - 0.03f) |
+														(r_pos.x > bp_max.x + 0.03f) | (r_pos.y > bp_max.y + 0.03f) | (r_pos.z > bp_max.z + 0.03f);
+												$if (out_box) {
+													$break;
+												};
+												pt_dsl::HFSampledPhaseCell ic = eval_pt_cell(r_pos);
+												UInt ic_ph = ite(ic.d0 < 0.0f, ic.m0, pt_dsl::kPtEmptyPhase);
+												total_steps += 1u;
+												$if (ic_ph != cur_in_ph) {
+													$if (ic_ph == pt_dsl::kPtEmptyPhase) {
+														// Exited glass wall into hollow interior cavity (e.g. air inside glass tube!) -> continue marching for inner paint streams!
+														cur_in_ph = pt_dsl::kPtEmptyPhase;
+														Float st_air = max(ic.d0 * 0.85f, e_tn * 1.4f);
+														r_pos += r_dir_loc * st_air;
+														t_inner_acc += st_air * scale_u;
+													}
+													$else {
+														UInt ipal = phase_palettes.read(bp_idx * kMaxPhaseSlots + min(ic_ph, kMaxPhaseSlots - 1u));
+														UInt ipf = (ipal >> 16u) & 0xFFu;
+														Bool ip_trans = (ipf & (kPtPhaseFlagGlass | kPtPhaseFlagWater)) != 0u;
+														$if (ip_trans) {
+															// Entered back wall of glass shell -> skip through it cleanly
+															cur_in_ph = ic_ph;
+															r_pos += r_dir_loc * max(ic.safe_step * 0.85f, e_tn * 1.6f);
+															t_inner_acc += max(ic.safe_step * 0.85f, e_tn * 1.6f) * scale_u;
+														}
+														$else {
+															// Hit opaque interior geometry (swirling paint stream inside glass OR clay bowl floor under water!)
+															hit_inner_opaque = true;
+															inner_lp = r_pos;
+															inner_m = ic_ph;
+															inner_d1 = ic.d1;
+															inner_pw = max(ic.prox_a, ite(!is_glass, 0.88f, 0.0f));
+															inner_pe = ic.prox_b;
+															$break;
+														};
+													};
+												}
+												$else {
+													Float st_in = ite(cur_in_ph == pt_dsl::kPtEmptyPhase, max(ic.d0 * 0.90f, e_tn * 1.2f), max(ic.safe_step * 0.90f, e_tn * 1.2f));
+													r_pos += r_dir_loc * st_in;
+													t_inner_acc += st_in * scale_u;
+												};
+											};
+
+											// Always record glass/water Fresnel overlay (transparent front-to-back over whatever lies behind!)
+											pt_ov_rgb += pt_ov_trans * entry_add;
+											pt_ov_trans *= entry_tr;
+											$if (hit_inner_opaque) {
+												UInt ipal_hit = phase_palettes.read(bp_idx * kMaxPhaseSlots + min(inner_m, kMaxPhaseSlots - 1u));
+												dyn_hit = true;
+												debris_hit = false;
+												best_is_pt = true;
+												t_best = min(t_inner_acc, tb);
+												best_inst_idx = idx;
+												best_local_p = inner_lp;
+												best_dyn_mat = cast<float>(ipal_hit & 0x7FFFu);
+												best_pt_phase = inner_m;
+												best_pt_d1 = inner_d1;
+												best_pt_prox_w = inner_pw;
+												best_pt_prox_e = inner_pe;
+											};
+											$break;
+										}
+										$else {
+											// Opaque PhaseTree surface hit!
+											dyn_hit = true;
+											debris_hit = false;
+											best_is_pt = true;
+											t_best = t_snap;
+											best_inst_idx = idx;
+											best_local_p = hit_lp;
+											best_dyn_mat = cast<float>(pal_u & 0x7FFFu);
+											best_pt_phase = hit_m;
+											best_pt_d1 = cell.d1;
+											best_pt_prox_w = cell.prox_a;
+											best_pt_prox_e = cell.prox_b;
+											$break;
+										};
+									};
+
+									Float step_loc = ite(cell.is_uniform, cell.safe_step * scale_u, d_w * ite(smin_k > 1e-4f, 0.78f, 0.90f));
+									t_cur += max(step_loc, eps * 0.85f);
+									$if (t_cur > tb) {
+										$break;
+									};
+								};
+							}
+							$else {
+								march_legacy_inst();
+							};
+							} else {
+								march_legacy_inst();
+							}
 						};
 					};
 				};
@@ -864,6 +1180,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			out_mat_id.write(px, make_uint4(packed_mat, 0u, 0u, 0u));
 			out_gbuf3a.write(px, make_float4(0.0f, 0.50f, 0.0f, dry_sc));
 			out_gbuf3b.write(px, make_float4(paint_c, 1.0f, 0.0f, emissive_acc));
+			out_pt_overlay.write(px, make_float4(pt_ov_rgb, pt_ov_trans));
 		}
 		$elif (dyn_hit) {
 			Var<HFGpuDynamicInstance> inst = scene_insts.read(best_inst_idx);
@@ -872,6 +1189,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			UInt dflags = as<uint>(df.deform1.w);
 			Var<HFGpuBlueprintDesc> bp = scene_bps.read(inst.ids_meta.y);
 			UInt brick_slot = bp.brick_meta.x;
+			UInt pt_slot = bp.brick_meta.w;
 			UInt op_off = as<uint>(bp.bmin_op_off.w);
 			UInt op_cnt = as<uint>(bp.bmax_op_cnt.w);
 			Float3 bp_min = bp.bmin_op_off.xyz();
@@ -881,8 +1199,18 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			Float slump_smin = ite((dflags & kDeformFlagSlumpEnabled) != 0u, df.anim0.y * 0.24f, 0.0f);
 			Float smin_k = inst.fwd_row1.w + slump_smin;
 
+			Bool has_topo_def_h = (((dflags & kDeformFlagShellVoronoi) != 0u) &
+					((as<uint>(df.deform0.x) != 0xFFFFFFFFu) | (as<uint>(df.deform0.y) != 0xFFFFFFFFu))) |
+					(df.deform0.z > 0.002f) |
+					(((dflags & kDeformFlagGrowthEnabled) != 0u) & (df.deform0.w < 0.998f));
+			Bool use_pt_brick_h = best_is_pt & (eff_backend == uint(HF_SDF_BACKEND_PHASETREE_BRICK)) & (pt_slot != 0xFFFFFFFFu) & !has_topo_def_h;
+
 			Float e_loc = max(0.0022f, t_best * pixel_cone * 0.72f * inv_scale);
-			$if (brick_slot != 0xFFFFFFFFu) {
+			$if (use_pt_brick_h) {
+				Float3 ext_p = max(bp_max - bp_min, make_float3(0.05f));
+				e_loc = max(e_loc, max(ext_p.x, max(ext_p.y, ext_p.z)) * (0.28f / float(kPtSubGridDim * kPtSubBrickDim)));
+			}
+			$elif (!best_is_pt & brick_slot != 0xFFFFFFFFu) {
 				Float3 ext = max(bp_max - bp_min, make_float3(0.05f));
 				e_loc = max(e_loc, max(ext.x, max(ext.y, ext.z)) * (0.55f / float(kLocalBrickDim)));
 			};
@@ -892,9 +1220,40 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			Float3 hit_wp = ro + rd * t_best;
 
 			auto eval_dyn_d = [&](Float3 q_loc) {
-				Float dmy_sc = def(1.0f);
-				Float2 r = eval_inst_local_deformed(q_loc, df, brick_slot, bp_min, bp_max, op_off, op_cnt, dmy_sc);
-				Float dw = r.x * scale_u;
+				Float dw = def(0.0f);
+				if (p_pt_mode > 0) {
+					$if (best_is_pt) {
+						// Single-phase exact normal evaluation on `best_pt_phase` -> ZERO normal smear across multi-material seams!
+						Float sc_h = def(1.0f);
+						Float3 q_d = deform_dsl::warp_local_point_deform(q_loc, df, sc_h);
+						if (p_pt_mode == 2) {
+							dw = pt_dsl::sample_pt_brick_specific_phase_dsl(q_d, best_pt_phase, bp_min, bp_max, pt_slot, pt_top_grid, pt_coarse_sdf, pt_brick_pool) * sc_h * scale_u;
+						} else {
+							$if (use_pt_brick_h) {
+								dw = pt_dsl::sample_pt_brick_specific_phase_dsl(q_d, best_pt_phase, bp_min, bp_max, pt_slot, pt_top_grid, pt_coarse_sdf, pt_brick_pool) * sc_h * scale_u;
+							}
+							$else {
+								Float grow_h = ite(((dflags & kDeformFlagGrowthEnabled) != 0u) & (df.deform0.w < 0.998f), df.deform0.w, 1.0f);
+								Float4 lo_h = def(make_float4(pt_dsl::kPtInf));
+								Float4 hi_h = def(make_float4(pt_dsl::kPtInf));
+								eval_pt_vis(q_d, scene_ops, op_off, op_cnt, grow_h, lo_h, hi_h);
+								pt_dsl::HFPhase8 ph_h;
+								ph_h.lo = lo_h;
+								ph_h.hi = hi_h;
+								dw = pt_dsl::pt8_get(ph_h, best_pt_phase) * sc_h * scale_u;
+							};
+						}
+					}
+					$else {
+						Float dmy_sc = def(1.0f);
+						Float2 r = eval_inst_local_deformed(q_loc, df, brick_slot, bp_min, bp_max, op_off, op_cnt, dmy_sc);
+						dw = r.x * scale_u;
+					};
+				} else {
+					Float dmy_sc = def(1.0f);
+					Float2 r = eval_inst_local_deformed(q_loc, df, brick_slot, bp_min, bp_max, op_off, op_cnt, dmy_sc);
+					dw = r.x * scale_u;
+				}
 				Float3 wp_off = make_float3(
 						dot(inst.fwd_row0.xyz(), q_loc - best_local_p),
 						dot(inst.fwd_row1.xyz(), q_loc - best_local_p),
@@ -938,6 +1297,20 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			Float lap = ((d0 + d1 + d2 + d3) * 0.25f - dc) / max(e_loc * scale_u, 1e-4f);
 			Float curv = clamp(0.5f - lap * 1.8f, 0.0f, 1.0f);
 
+			// PhaseTree Cross-Phase Micro-Bevel Contact Crevice AO (sharp stop-motion seam relief at phase boundaries!)
+			Float4 env_out = clamp(df.env_state, 0.0f, 1.0f);
+			$if (best_is_pt & pt_cross_shade_on) {
+				Float seam_ao = 1.0f - smoothstep(0.002f, 0.028f, max(best_pt_d1, 0.0f));
+				curv = clamp(curv - seam_ao * 0.34f, 0.05f, 1.0f);
+				// Cross-phase capillary moisture (prox_w) & kiln warmth (prox_e) flow straight into unified Spike 4 env modifier!
+				env_out.x = clamp(max(env_out.x, best_pt_prox_w * 0.88f), 0.0f, 1.0f);
+				UInt bp_pal_e = phase_palettes.read(inst.ids_meta.y * kMaxPhaseSlots + min(best_pt_phase, kMaxPhaseSlots - 1u));
+				Bool is_self_ember = ((bp_pal_e >> 16u) & kPtPhaseFlagEmber) != 0u;
+				$if (!is_self_ember & best_pt_prox_e > 0.15f) {
+					env_out.y = clamp(max(env_out.y, 0.50f + best_pt_prox_e * 0.42f), 0.0f, 1.0f);
+				};
+			};
+
 			UInt mat_ov_enc = (inst.ids_meta.z >> 12u) & 0xFFu;
 			UInt raw_dyn_mat = cast<uint>(floor(best_dyn_mat + 0.5f));
 			UInt op_mat_id = raw_dyn_mat & 0xFFu;
@@ -967,13 +1340,45 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 				emissive_acc = max(emissive_acc, lip_m * 0.46f);
 			};
 
+			// Diagnostic PhaseTree debug views (13=PHASE_ID, 14=PHASE_PROX) packed cleanly into gbuf_pt_overlay!
+			Float4 ov_write = make_float4(pt_ov_rgb, pt_ov_trans);
+			UInt dbg_v = u.view_screen.x;
+			$if (dbg_v == uint(HF_S2_DEBUG_PHASE_ID)) {
+				Float lamb = 0.42f + 0.58f * clamp(dot(nor_w, normalize(make_float3(0.55f, 0.70f, 0.45f))), 0.0f, 1.0f);
+				Float3 ph_col = make_float3(0.55f, 0.52f, 0.48f);
+				$if (best_is_pt) {
+					UInt p_i = best_pt_phase & 7u;
+					ph_col = ite(p_i == 0u, make_float3(0.86f, 0.54f, 0.34f),
+							ite(p_i == 1u, make_float3(0.90f, 0.20f, 0.18f),
+									ite(p_i == 2u, make_float3(0.96f, 0.78f, 0.16f),
+											ite(p_i == 3u, make_float3(0.16f, 0.44f, 0.90f),
+													ite(p_i == 4u, make_float3(0.24f, 0.84f, 0.88f),
+															ite(p_i == 5u, make_float3(0.28f, 0.76f, 0.34f),
+																	ite(p_i == 6u, make_float3(0.96f, 0.44f, 0.10f), make_float3(0.78f, 0.44f, 0.88f))))))));
+					Float contour = 1.0f - smoothstep(0.002f, 0.014f, max(best_pt_d1, 0.0f));
+					ph_col = lerp(ph_col * lamb, make_float3(1.0f, 0.98f, 0.92f), contour * 0.85f);
+				}
+				$else {
+					ph_col = make_float3(0.32f, 0.34f, 0.38f) * lamb;
+				};
+				ov_write = make_float4(ph_col, 0.0f);
+			}
+			$elif (dbg_v == uint(HF_S2_DEBUG_PHASE_PROX)) {
+				Float d1_vis = 1.0f - smoothstep(0.0f, 0.12f, max(best_pt_d1, 0.0f));
+				Float3 pr_col = ite(best_is_pt,
+						make_float3(d1_vis * 0.95f + best_pt_prox_e * 0.65f, d1_vis * 0.35f + best_pt_prox_w * 0.65f, best_pt_prox_w * 0.95f + 0.12f),
+						make_float3(0.12f, 0.12f, 0.15f));
+				ov_write = make_float4(clamp(pr_col, 0.0f, 1.0f), 0.0f);
+			};
+
 			out_depth.write(px, make_float4(t_best, 0.0f, 0.0f, 0.0f));
 			out_entity.write(px, make_uint4(packed_entity, 0u, 0u, 0u));
 			out_normal_curv.write(px, make_float4(nor_w, curv));
 			out_local_pos.write(px, make_float4(best_local_p, steps_norm));
 			out_mat_id.write(px, make_uint4(packed_mat, 0u, 0u, 0u));
-			out_gbuf3a.write(px, clamp(df.env_state, 0.0f, 1.0f));
+			out_gbuf3a.write(px, env_out);
 			out_gbuf3b.write(px, make_float4(clamp(df.coat_state.x, 0.0f, 1.0f), clamp(df.deform1.z, 0.0f, 1.0f), clamp(df.coat_state.z, 0.0f, 1.0f), emissive_acc));
+			out_pt_overlay.write(px, ov_write);
 		}
 		$elif (hit) {
 			Float3 pos = ro + rd * t_hit;
@@ -1017,6 +1422,11 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			out_mat_id.write(px, make_uint4(packed_mat, 0u, 0u, 0u));
 			out_gbuf3a.write(px, make_float4(wetness, thermal, snow_frost, dry_scorch));
 			out_gbuf3b.write(px, make_float4(paint_cover, 1.0f, shelter, emissive_acc));
+			UInt dbg_st = u.view_screen.x;
+			Float4 ov_st = ite((dbg_st == uint(HF_S2_DEBUG_PHASE_ID)) | (dbg_st == uint(HF_S2_DEBUG_PHASE_PROX)),
+					make_float4(make_float3(0.22f, 0.23f, 0.25f) * (0.45f + 0.55f * clamp(nc.y, 0.0f, 1.0f)), 0.0f),
+					make_float4(pt_ov_rgb, pt_ov_trans));
+			out_pt_overlay.write(px, ov_st);
 		}
 		$else {
 			out_depth.write(px, make_float4(-1.0f, 0.0f, 0.0f, 0.0f));
@@ -1026,8 +1436,17 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			out_mat_id.write(px, make_uint4(0u, 0u, 0u, 0u));
 			out_gbuf3a.write(px, make_float4(0.0f, 0.5f, 0.0f, 0.0f));
 			out_gbuf3b.write(px, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
+			UInt dbg_sk = u.view_screen.x;
+			Float4 ov_sk = ite((dbg_sk == uint(HF_S2_DEBUG_PHASE_ID)) | (dbg_sk == uint(HF_S2_DEBUG_PHASE_PROX)),
+					make_float4(make_float3(0.14f, 0.16f, 0.20f), 0.0f),
+					make_float4(pt_ov_rgb, pt_ov_trans));
+			out_pt_overlay.write(px, ov_sk);
 		};
+		});
 	};
+	auto k_visibility_legacy = make_visibility_kernel(0);
+	auto k_visibility_pt_brick = make_visibility_kernel(2);
+	auto k_visibility_pt_analytic = make_visibility_kernel(1);
 
 	// ========================================================================
 	// Diagnostic Kernels: 1-Pixel G-Buffer Pick & Seam Continuity Probe
@@ -1231,7 +1650,9 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 		mask_buf.write(idx, out_val);
 	};
 
-	impl->sh_visibility.emplace(p_device.compile(k_visibility_3cascade));
+	impl->sh_visibility.emplace(p_device.compile(k_visibility_legacy));
+	impl->sh_visibility_pt_brick.emplace(p_device.compile(k_visibility_pt_brick));
+	impl->sh_visibility_pt_analytic.emplace(p_device.compile(k_visibility_pt_analytic));
 	impl->sh_pick_pixel.emplace(p_device.compile(k_pick_pixel));
 	impl->sh_probe_seams.emplace(p_device.compile(k_probe_seams));
 	impl->sh_sil_bounds.emplace(p_device.compile(k_sil_bounds));
@@ -1279,6 +1700,7 @@ bool HFGBufferPipeline::ensure_screen_targets(Device &p_device, uint32_t p_width
 	impl->gbuf2_mat_id = p_device.create_image<uint>(PixelStorage::INT1, p_width, p_height);
 	impl->gbuf3a_env_moist = p_device.create_image<float>(PixelStorage::BYTE4, p_width, p_height);
 	impl->gbuf3b_coat_shelter = p_device.create_image<float>(PixelStorage::BYTE4, p_width, p_height);
+	impl->gbuf_pt_overlay = p_device.create_image<float>(PixelStorage::HALF4, p_width, p_height);
 	impl->lit_hdr = p_device.create_image<float>(PixelStorage::HALF4, p_width, p_height);
 	impl->lit_hdr_atmo = p_device.create_image<float>(PixelStorage::HALF4, p_width, p_height);
 	impl->lighting_atmo.ensure_screen_targets(p_device, p_width, p_height);
@@ -1398,8 +1820,18 @@ void HFGBufferPipeline::dispatch_frame(
 	HFDeformGpuView dv = impl->deformation_system.get_gpu_view();
 	emit_mark(cmd_list, 2u, h_cnt, sz_cnt, h_gbuf0); // MARK_AFTER_PRIMARY_PREP
 
-	// ---- PASS 1: SPARSE VOXEL + TILED DYNAMIC SDF (DEFORM/SHELL/SPLIT/GROW) + 512 DEBRIS VISIBILITY ----
-	cmd_list << (*impl->sh_visibility)(
+	HFGpuPhaseTreeUniforms ptu = {};
+	ptu.mode_flags = make_uint4(cam_params.sdf_backend, cam_params.pt_flags, 0u, 0u);
+	ptu.split_params = make_float4(std::clamp(cam_params.compare_split_x, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f);
+
+	// ---- PASS 1: SPARSE VOXEL + TILED DYNAMIC SDF / PHASETREE + 512 DEBRIS VISIBILITY ----
+	// Route to the exact specialized kernel (0.00ms regression on Legacy/non-PT scenes; ZERO Phase8 VGPRs in Sparse Brick mode!)
+	auto &vis_shader = (cam_params.sdf_backend == uint32_t(HF_SDF_BACKEND_LEGACY) || sv.pt_instance_count == 0u)
+			? *impl->sh_visibility
+			: ((cam_params.sdf_backend == uint32_t(HF_SDF_BACKEND_PHASETREE_ANALYTIC))
+					? *impl->sh_visibility_pt_analytic
+					: *impl->sh_visibility_pt_brick);
+	cmd_list << vis_shader(
 			*gv.sdf_atlas,
 			*gv.attr_a_atlas,
 			*gv.attr_b_atlas,
@@ -1414,6 +1846,10 @@ void HFGBufferPipeline::dispatch_frame(
 			*sv.tile_lists_buf,
 			*sv.local_brick_sdf,
 			*sv.local_brick_mat,
+			*sv.phase_palette_buf,
+			*sv.pt_top_grid_buf,
+			*sv.pt_coarse_sdf_buf,
+			*sv.pt_brick_pool_buf,
 			*dv.deform_buf,
 			*dv.debris_buf,
 			*dv.tile_debris_counts_buf,
@@ -1425,14 +1861,16 @@ void HFGBufferPipeline::dispatch_frame(
 			impl->gbuf2_mat_id,
 			impl->gbuf3a_env_moist,
 			impl->gbuf3b_coat_shelter,
-			u)
+			impl->gbuf_pt_overlay,
+			u,
+			ptu)
 			.dispatch(p_width, p_height);
 	emit_mark(cmd_list, 3u, 0u, 0u, h_gbuf0); // MARK_AFTER_PRIMARY_CORE
 	emit_mark(cmd_list, 4u, 0u, 0u, h_gbuf0); // MARK_AFTER_PRIMARY_RESOLVE
 
-	// ---- PASS 2A/2B/2C: HALF-RES SHADOW/AO -> DEFERRED 9-MAT PBR + ENV MODIFIER + LIGHTS -> TRANSPARENT GLASS/WATER + ATMO ----
+	// ---- PASS 2A/2B/2C: HALF-RES SHADOW/AO -> DEFERRED 9-MAT PBR + ENV MODIFIER + LIGHTS -> TRANSPARENT GLASS/WATER + PHASETREE OVERLAY + ATMO ----
 	impl->lighting_atmo.record_pass2a_half_shadow_ao(
-			cmd_list, gv, sv, impl->gbuf0_depth, impl->gbuf1_normal_curv, impl->gbuf2_mat_id, u, p_width, p_height);
+			cmd_list, gv, sv, impl->gbuf0_depth, impl->gbuf1_normal_curv, impl->gbuf2_mat_id, u, ptu, p_width, p_height);
 	impl->lighting_atmo.record_pass2b_deferred_pbr(
 			cmd_list, gv, sv, dv,
 			impl->gbuf0_depth, impl->gbuf0_entity, impl->gbuf1_normal_curv,
@@ -1440,8 +1878,8 @@ void HFGBufferPipeline::dispatch_frame(
 			impl->lit_hdr, u, p_width, p_height);
 	impl->lighting_atmo.record_pass2c_transparent_and_atmo(
 			cmd_list, gv, impl->gbuf0_depth, impl->gbuf1_normal_curv, impl->gbuf2_mat_id,
-			impl->gbuf3a_env_moist, impl->gbuf3b_coat_shelter,
-			impl->lit_hdr, impl->lit_hdr_atmo, u, p_width, p_height);
+			impl->gbuf3a_env_moist, impl->gbuf3b_coat_shelter, impl->gbuf_pt_overlay,
+			impl->lit_hdr, impl->lit_hdr_atmo, u, ptu, p_width, p_height);
 	emit_mark(cmd_list, 5u, 0u, 0u, h_lit_atmo); // MARK_AFTER_SHADING
 
 	// ---- PASS 3: 5-LEVEL BLOOM + TILT-SHIFT DOF + AGX SOFT-SHOULDER + ACT GRADING + DEBUG OVERLAYS ----
@@ -1904,6 +2342,8 @@ void HFGBufferPipeline::release() noexcept {
 	impl->spatial_query.release();
 
 	impl->sh_visibility.reset();
+	impl->sh_visibility_pt_brick.reset();
+	impl->sh_visibility_pt_analytic.reset();
 	impl->sh_pick_pixel.reset();
 	impl->sh_probe_seams.reset();
 	impl->sh_sil_bounds.reset();
@@ -1916,6 +2356,7 @@ void HFGBufferPipeline::release() noexcept {
 	impl->gbuf2_mat_id = {};
 	impl->gbuf3a_env_moist = {};
 	impl->gbuf3b_coat_shelter = {};
+	impl->gbuf_pt_overlay = {};
 	impl->lit_hdr = {};
 	impl->lit_hdr_atmo = {};
 	impl->pick_out_buf = {};

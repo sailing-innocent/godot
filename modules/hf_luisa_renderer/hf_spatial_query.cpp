@@ -279,6 +279,7 @@ bool HFSpatialQuery::initialize(Device &p_device, double *r_compile_ms) {
 	// ========================================================================
 
 	auto eval_ir_grow = dsl_ir::make_eval_sdf_ir_grow_callable();
+	auto eval_pt_sq = pt_dsl::make_eval_phasetree_ir_callable();
 
 	Callable slot_to_atlas_origin = [](UInt slot) noexcept {
 		UInt slice = kPoolBX * kPoolBZ;
@@ -459,9 +460,21 @@ bool HFSpatialQuery::initialize(Device &p_device, double *r_compile_ms) {
 			UInt op_off = as<uint>(bp.bmin_op_off.w);
 			UInt op_cnt = as<uint>(bp.bmax_op_cnt.w);
 			Float grow_t = ite((dflags & kDeformFlagGrowthEnabled) != 0u, clamp(df.deform0.w, 0.0f, 1.0f), 1.0f);
-			Float2 dm = eval_ir_grow(q, ops, op_off, op_cnt, grow_t);
-			d_loc = dm.x * scale_corr;
-			m_loc = cast<float>(cast<uint>(floor(dm.y + 0.5f)) & 0xFFu);
+			$if ((bp.brick_meta.z & kBpFlagPhaseTree) != 0u) {
+				Float4 lo_sq = def(make_float4(pt_dsl::kPtInf));
+				Float4 hi_sq = def(make_float4(pt_dsl::kPtInf));
+				eval_pt_sq(q, ops, op_off, op_cnt, grow_t, lo_sq, hi_sq);
+				pt_dsl::HFPhase8 ph_sq;
+				ph_sq.lo = lo_sq;
+				ph_sq.hi = hi_sq;
+				d_loc = pt_dsl::pt8_min_phase(ph_sq) * scale_corr;
+				m_loc = cast<float>(bp.brick_meta.y & 0xFFu);
+			}
+			$else {
+				Float2 dm = eval_ir_grow(q, ops, op_off, op_cnt, grow_t);
+				d_loc = dm.x * scale_corr;
+				m_loc = cast<float>(cast<uint>(floor(dm.y + 0.5f)) & 0xFFu);
+			};
 			$if ((dflags & kDeformFlagShellVoronoi) != 0u) {
 				UInt mlo = as<uint>(df.deform0.x);
 				UInt mhi = as<uint>(df.deform0.y);

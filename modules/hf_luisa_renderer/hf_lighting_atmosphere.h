@@ -28,6 +28,7 @@ struct HFDeformGpuView;
 struct HFSpike2Uniforms;
 struct HFGpuEnvVolume;
 struct HFGpuEnvLightingUniforms;
+struct HFGpuPhaseTreeUniforms;
 
 // Render Spike 4 · Lighting, Half-Res Soft Shadow + Cone AO, 9-Material Deferred PBR,
 // Unified Weather/Day-Night/Water-Fire Env Modifiers, Transparent Glass/Water & 6-Preset Atmosphere.
@@ -89,6 +90,7 @@ public:
 			luisa::compute::Image<float> &p_gbuf1_normal_curv,
 			luisa::compute::Image<uint32_t> &p_gbuf2_mat_id,
 			const HFSpike2Uniforms &p_u,
+			const HFGpuPhaseTreeUniforms &p_ptu,
 			uint32_t p_width,
 			uint32_t p_height);
 
@@ -110,7 +112,7 @@ public:
 			uint32_t p_width,
 			uint32_t p_height);
 
-	// Pass 2C: Quarter-res Volumetrics (God-Rays + Bottom-Lit Water-Fire Steam) + Full-res Transparent Glass/Water + Living Kintsugi Arcs + 24h Sky/Starsea/Fog/Dry-Gated Rain/Snow -> out_lit_atmo.
+	// Pass 2C: Quarter-res Volumetrics + Full-res Transparent Glass/Water + PhaseTree Overlay + 24h Sky/Starsea/Fog/Rain/Snow -> out_lit_atmo.
 	void record_pass2c_transparent_and_atmo(
 			luisa::compute::CommandList &p_cmd_list,
 			const hf::HFWorldGpuView &p_wv,
@@ -119,9 +121,11 @@ public:
 			luisa::compute::Image<uint32_t> &p_gbuf2_mat_id,
 			luisa::compute::Image<float> &p_gbuf3a,
 			luisa::compute::Image<float> &p_gbuf3b,
+			luisa::compute::Image<float> &p_gbuf_pt_overlay,
 			luisa::compute::Image<float> &p_in_lit_hdr,
 			luisa::compute::Image<float> &p_out_lit_atmo,
 			const HFSpike2Uniforms &p_u,
+			const HFGpuPhaseTreeUniforms &p_ptu,
 			uint32_t p_width,
 			uint32_t p_height);
 

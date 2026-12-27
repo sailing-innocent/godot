@@ -328,8 +328,9 @@ bool HFPostProcess::initialize(Device &p_device, double *r_compile_ms) {
 			$return();
 		};
 
-		// ---- Spike 4 New Look-Dev Diagnostic Views (10, 11, 12) ----
-		$if (debug_view == uint(HF_S2_DEBUG_SHADOW_AO) | debug_view == uint(HF_S2_DEBUG_ALBEDO_ROUGH) | debug_view == uint(HF_S2_DEBUG_ENV_MODIFIER)) {
+		// ---- Spike 4 New Look-Dev Diagnostic Views (10, 11, 12) + PhaseTree Diagnostic Views (13, 14) ----
+		$if (debug_view == uint(HF_S2_DEBUG_SHADOW_AO) | debug_view == uint(HF_S2_DEBUG_ALBEDO_ROUGH) | debug_view == uint(HF_S2_DEBUG_ENV_MODIFIER) |
+				debug_view == uint(HF_S2_DEBUG_PHASE_ID) | debug_view == uint(HF_S2_DEBUG_PHASE_PROX)) {
 			Float3 v_dbg = clamp(lit_ao.xyz(), 0.0f, 1.0f);
 			$if (debug_view == uint(HF_S2_DEBUG_ALBEDO_ROUGH)) {
 				v_dbg = pow(v_dbg, make_float3(1.0f / 2.2f));

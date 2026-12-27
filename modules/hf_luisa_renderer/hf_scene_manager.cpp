@@ -153,6 +153,8 @@ struct BlueprintEntry {
 	uint32_t op_count = 0u;
 	uint32_t local_brick_slot = 0xFFFFFFFFu;
 	bool needs_brick_bake = false;
+	uint32_t pt_brick_slot = 0xFFFFFFFFu;
+	bool needs_pt_bake = false;
 };
 
 struct InstanceSlot {
@@ -190,11 +192,30 @@ struct HFSceneManager::Impl {
 	Volume<float> local_brick_sdf; // 136x136x136 HALF1 (~5 MB)
 	Volume<float> local_brick_mat; // 136x136x136 BYTE4 (~10 MB)
 
+	// PhaseTree Palette & Sparse 64^3 Top-2 Object-Local PhaseBrick Pool (~33 MB total)
+	Buffer<uint> phase_palette_buf;       // kMaxBlueprints * 8 uints (8 KB)
+	Buffer<uint> pt_top_grid_buf;         // kMaxPtBrickBlueprints * 512 uints (96 KB)
+	Buffer<float> pt_coarse_sdf_buf;      // kMaxPtBrickBlueprints * 512 floats (96 KB)
+	Buffer<luisa::uint2> pt_brick_pool_buf; // kMaxPtPoolBricks * 1000 uint2 (32.77 MB)
+	Buffer<uint> pt_dirty_bricks_buf;     // 512 uints per-blueprint dirty sub-brick list
+	Buffer<uint> pt_bake_counters_buf;    // 16 uints: [0]=pool_used, [1]=cur_bp_active, [2]=total_logical
+	IndirectDispatchBuffer pt_bake_indirect;
+
 	// Strict-XIR Kernels
 	std::optional<Shader3D<
 			Buffer<HFGpuSdfOp>, Volume<float>, Volume<float>,
 			float3, float3, uint, uint, uint>>
 			sh_bake_local_brick;
+	std::optional<Shader1D<Buffer<uint>, uint>> sh_pt_reset_bp_counter;
+	std::optional<Shader1D<
+			Buffer<HFGpuSdfOp>, Buffer<uint>, Buffer<float>, Buffer<uint>, Buffer<uint>,
+			float3, float3, uint, uint, uint>>
+			sh_pt_classify_bricks;
+	std::optional<Shader1D<Buffer<uint>, IndirectDispatchBuffer>> sh_pt_prep_bake_indirect;
+	std::optional<Shader1D<
+			Buffer<HFGpuSdfOp>, Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<luisa::uint2>,
+			float3, float3, uint, uint, uint, uint>>
+			sh_pt_bake_bricks;
 	std::optional<Shader1D<Buffer<uint>, Buffer<uint>, uint>> sh_clear_tiles;
 	std::optional<Shader1D<
 			Buffer<HFGpuDynamicInstance>, Buffer<HFGpuProjectedInst>, Buffer<uint>,
@@ -209,6 +230,8 @@ struct HFSceneManager::Impl {
 	// Persistent Host Staging Storage (kept alive across async GPU commits!)
 	std::vector<HFGpuSdfOp> host_ops;
 	std::vector<HFGpuBlueprintDesc> host_blueprints;
+	std::vector<uint32_t> host_phase_palettes;
+	std::array<uint32_t, 16u> host_pt_zero_counters = {};
 	std::vector<HFGpuDynamicInstance> host_instances;
 	std::array<uint32_t, kMaxDynamicInstances> host_id_to_idx = {};
 	std::vector<HFGpuInstanceMotion> host_motion;
@@ -219,6 +242,11 @@ struct HFSceneManager::Impl {
 	std::unordered_map<std::string, uint32_t> bp_name_to_idx;
 	std::vector<BlueprintEntry> blueprints;
 	uint32_t next_brick_slot = 0u;
+	bool pt_pool_needs_reset = false;
+	bool palettes_dirty = false;
+	uint32_t cached_pt_pool_used = 0u;
+	uint32_t cached_pt_logical_bricks = 0u;
+	double pt_last_bake_ms = 0.0;
 
 	std::unordered_map<uint32_t, uint32_t> id_to_slot;
 	std::vector<InstanceSlot> instance_slots;
@@ -229,6 +257,7 @@ struct HFSceneManager::Impl {
 	bool instances_dirty = false;
 
 	uint32_t active_instance_count = 0u;
+	uint32_t active_pt_instance_count = 0u;
 	uint32_t cached_visible_instances = 0u;
 	uint32_t static_stamp_count = 0u;
 	uint32_t current_tile_x = 0u;
@@ -242,11 +271,18 @@ struct HFSceneManager::Impl {
 		host_ops.clear();
 		host_blueprints.clear();
 		host_blueprints.resize(kMaxBlueprints);
+		host_phase_palettes.assign(kMaxBlueprints * kMaxPhaseSlots, HF_AMAT_LIVE_CLAY);
+
+		uint32_t next_pt_slot = 0u;
+		bool any_pt_cached = false;
 		for (uint32_t bi = 0u; bi < blueprints.size(); ++bi) {
 			BlueprintEntry &be = blueprints[bi];
 			be.gpu_index = bi;
 			be.op_offset = static_cast<uint32_t>(host_ops.size());
 			be.op_count = static_cast<uint32_t>(be.pod.ops.size());
+			for (uint32_t ph = 0u; ph < kMaxPhaseSlots; ++ph) {
+				host_phase_palettes[bi * kMaxPhaseSlots + ph] = be.pod.phase_palette[ph];
+			}
 			for (const HFSdfOpPod &op : be.pod.ops) {
 				if (host_ops.size() >= kMaxSdfOps) {
 					break;
@@ -259,30 +295,53 @@ struct HFSceneManager::Impl {
 				host_ops.push_back(g);
 			}
 
-			// Auto-assign Object-Local Brick slot for rigid complex blueprints (> 24 ops)!
-			if (be.pod.rigid && be.pod.allow_brick_cache && be.op_count > kAutoBakeOpThreshold) {
-				if (be.local_brick_slot == 0xFFFFFFFFu && next_brick_slot < kMaxLocalBrickSlots) {
-					be.local_brick_slot = next_brick_slot++;
-				}
-				if (be.local_brick_slot != 0xFFFFFFFFu) {
-					be.needs_brick_bake = true;
-				}
-			} else {
+			if (be.pod.is_phasetree) {
+				// PhaseTree blueprints use Sparse 64^3 Top-2 PhaseBrick pool (never the tint-dropping 32^3 legacy atlas)
 				be.local_brick_slot = 0xFFFFFFFFu;
 				be.needs_brick_bake = false;
+				if (be.pod.allow_brick_cache && next_pt_slot < kMaxPtBrickBlueprints) {
+					be.pt_brick_slot = next_pt_slot++;
+					be.needs_pt_bake = true;
+					any_pt_cached = true;
+				} else {
+					be.pt_brick_slot = 0xFFFFFFFFu;
+					be.needs_pt_bake = false;
+				}
+			} else {
+				be.pt_brick_slot = 0xFFFFFFFFu;
+				be.needs_pt_bake = false;
+				// Auto-assign legacy Object-Local Brick slot for rigid complex v1 blueprints (> 24 ops)!
+				if (be.pod.rigid && be.pod.allow_brick_cache && be.op_count > kAutoBakeOpThreshold) {
+					if (be.local_brick_slot == 0xFFFFFFFFu && next_brick_slot < kMaxLocalBrickSlots) {
+						be.local_brick_slot = next_brick_slot++;
+					}
+					if (be.local_brick_slot != 0xFFFFFFFFu) {
+						be.needs_brick_bake = true;
+					}
+				} else {
+					be.local_brick_slot = 0xFFFFFFFFu;
+					be.needs_brick_bake = false;
+				}
 			}
 
+			uint32_t bp_flags = (be.pod.rigid ? kBpFlagRigid : 0u) |
+					(be.pod.is_phasetree ? kBpFlagPhaseTree : 0u) |
+					(be.pod.has_transparent_phase ? kBpFlagHasTransparent : 0u);
 			HFGpuBlueprintDesc bd = {};
 			bd.bmin_op_off = make_float4(be.pod.bounds_min[0], be.pod.bounds_min[1], be.pod.bounds_min[2], uint_to_float_bits(be.op_offset));
 			bd.bmax_op_cnt = make_float4(be.pod.bounds_max[0], be.pod.bounds_max[1], be.pod.bounds_max[2], uint_to_float_bits(be.op_count));
-			bd.brick_meta = make_uint4(be.local_brick_slot, be.pod.default_mat_id, be.pod.rigid ? 1u : 0u, 0u);
+			bd.brick_meta = make_uint4(be.local_brick_slot, be.pod.default_mat_id, bp_flags, be.pt_brick_slot);
 			host_blueprints[bi] = bd;
 		}
 		if (host_ops.size() < kMaxSdfOps) {
 			host_ops.resize(kMaxSdfOps);
 		}
+		if (any_pt_cached) {
+			pt_pool_needs_reset = true;
+		}
 		ops_dirty = true;
 		blueprints_dirty = true;
+		palettes_dirty = true;
 	}
 
 	void solve_hierarchy_locked() {
@@ -400,6 +459,14 @@ struct HFSceneManager::Impl {
 		}
 
 		active_instance_count = static_cast<uint32_t>(host_instances.size());
+		uint32_t pt_cnt = 0u;
+		for (uint32_t ii = 0u; ii < active_instance_count; ++ii) {
+			uint32_t bpi = host_instances[ii].ids_meta.y;
+			if (bpi < blueprints.size() && blueprints[bpi].pod.is_phasetree) {
+				++pt_cnt;
+			}
+		}
+		active_pt_instance_count = pt_cnt;
 		if (host_instances.size() < kMaxDynamicInstances) {
 			host_instances.resize(kMaxDynamicInstances);
 		}
@@ -437,8 +504,18 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 	impl->local_brick_sdf = p_device.create_volume<float>(PixelStorage::HALF1, kLocalBrickAtlasDim, kLocalBrickAtlasDim, kLocalBrickAtlasDim);
 	impl->local_brick_mat = p_device.create_volume<float>(PixelStorage::BYTE4, kLocalBrickAtlasDim, kLocalBrickAtlasDim, kLocalBrickAtlasDim);
 
+	impl->phase_palette_buf = p_device.create_buffer<uint>(kMaxBlueprints * kMaxPhaseSlots);
+	impl->pt_top_grid_buf = p_device.create_buffer<uint>(kMaxPtBrickBlueprints * kPtSubBricksPerBp);
+	impl->pt_coarse_sdf_buf = p_device.create_buffer<float>(kMaxPtBrickBlueprints * kPtSubBricksPerBp);
+	impl->pt_brick_pool_buf = p_device.create_buffer<luisa::uint2>(kMaxPtPoolBricks * 1000u);
+	impl->pt_dirty_bricks_buf = p_device.create_buffer<uint>(kPtSubBricksPerBp);
+	impl->pt_bake_counters_buf = p_device.create_buffer<uint>(16u);
+	impl->pt_bake_indirect = p_device.create_indirect_dispatch_buffer(1u);
+
 	impl->host_ops.resize(kMaxSdfOps);
 	impl->host_blueprints.resize(kMaxBlueprints);
+	impl->host_phase_palettes.assign(kMaxBlueprints * kMaxPhaseSlots, HF_AMAT_LIVE_CLAY);
+	impl->host_pt_zero_counters.fill(0u);
 	impl->host_instances.resize(kMaxDynamicInstances);
 	impl->host_id_to_idx.fill(0xFFFFFFFFu);
 	impl->host_motion.resize(kMaxDynamicInstances);
@@ -450,10 +527,11 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 	}
 	impl->motion_had_nonzero = true; // Ensure identity motion buffer is uploaded on first frame!
 
-	// Shared HF-DSL v1 evaluator callable for Object-Local Brick baking
+	// Shared HF-DSL v1 & PhaseTree evaluators for Object-Local Brick baking
 	auto eval_ir = dsl_ir::make_eval_sdf_ir_callable();
+	auto eval_pt = pt_dsl::make_eval_phasetree_ir_callable();
 
-	// 1. Object-Local Brick Baker (34x34x34 padded rigid blueprint cache)
+	// 1. Legacy Object-Local Brick Baker (34x34x34 padded rigid blueprint cache)
 	Kernel3D k_bake_local_brick = [&](BufferVar<HFGpuSdfOp> ops,
 										  VolumeFloat out_sdf,
 										  VolumeFloat out_mat,
@@ -480,6 +558,198 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 		out_sdf.write(origin + tid, make_float4(dm.x, 0.0f, 0.0f, 0.0f));
 		Float pure_mat = cast<float>(cast<uint>(floor(dm.y + 0.5f)) & 0xFFu);
 		out_mat.write(origin + tid, make_float4(pure_mat * (1.0f / 255.0f), 0.0f, 0.0f, 0.0f));
+	};
+
+	// 1B. PhaseTree Sparse 64^3 Top-2 PhaseBrick Baker (3 micro-kernels: Reset -> Classify -> Bake!)
+	Kernel1D k_pt_reset_bp_counter = [&](BufferUInt cnt, UInt reset_pool) noexcept {
+		set_block_size(32u);
+		$if (dispatch_id().x == 0u) {
+			$if (reset_pool != 0u) {
+				cnt.write(0u, 0u);
+				cnt.write(2u, 0u);
+			};
+			cnt.write(1u, 0u);
+		};
+	};
+
+	Kernel1D k_pt_classify_bricks = [&](BufferVar<HFGpuSdfOp> ops,
+											BufferUInt top_grid,
+											BufferFloat coarse_sdf,
+											BufferUInt dirty_list,
+											BufferUInt cnt,
+											Float3 bmin,
+											Float3 bmax,
+											UInt op_offset,
+											UInt op_count,
+											UInt pt_slot) noexcept {
+		set_block_size(64u);
+		UInt sub_idx = dispatch_id().x;
+		$if (sub_idx >= kPtSubBricksPerBp) {
+			$return();
+		};
+		UInt bz = sub_idx / (kPtSubGridDim * kPtSubGridDim);
+		UInt rem = sub_idx - bz * (kPtSubGridDim * kPtSubGridDim);
+		UInt by = rem / kPtSubGridDim;
+		UInt bx = rem - by * kPtSubGridDim;
+
+		Float3 ext = max(bmax - bmin, make_float3(1e-3f));
+		Float3 brick_sz = ext * (1.0f / float(kPtSubGridDim));
+		Float3 center = bmin + (make_float3(cast<float>(bx) + 0.5f, cast<float>(by) + 0.5f, cast<float>(bz) + 0.5f)) * brick_sz;
+		Float half_diag = 0.5f * length(brick_sz);
+		Float voxel_sz = max(brick_sz.x, max(brick_sz.y, brick_sz.z)) * (1.0f / float(kPtSubBrickDim));
+		// Tight 1-Lipschitz culling radius (+1.15 voxels for halo safety, maximizes sparse empty/solid compression!)
+		Float safe_r = half_diag + voxel_sz * 1.15f;
+
+		Float4 lo = def(make_float4(pt_dsl::kPtInf));
+		Float4 hi = def(make_float4(pt_dsl::kPtInf));
+		eval_pt(center, ops, op_offset, op_count, 1.0f, lo, hi);
+		pt_dsl::HFPhase8 ph;
+		ph.lo = lo;
+		ph.hi = hi;
+
+		Float min_p = pt_dsl::pt8_min_phase(ph);
+		Float min_abs_if = pt_dsl::pt8_min_abs_interface(ph);
+		UInt flat_idx = pt_slot * kPtSubBricksPerBp + sub_idx;
+		coarse_sdf.write(flat_idx, min_p);
+
+		$if (sub_idx == 0u) {
+			cnt.atomic(2u).fetch_add(kPtSubBricksPerBp);
+		};
+
+		$if (min_abs_if > safe_r) {
+			// Guaranteed NO exterior surface AND NO internal phase interface inside this 8^3 sub-brick -> 0 pool bytes!
+			$if (min_p > 0.0f) {
+				top_grid.write(flat_idx, 0xFFFFFFFFu);
+			}
+			$else {
+				UInt solid_m = pt_dsl::pt8_min_index(ph);
+				top_grid.write(flat_idx, 0x80000000u | (solid_m & 0x7Fu));
+			};
+		}
+		$else {
+			UInt pool_slot = cnt.atomic(0u).fetch_add(1u);
+			$if (pool_slot < kMaxPtPoolBricks) {
+				top_grid.write(flat_idx, pool_slot);
+				UInt d_i = cnt.atomic(1u).fetch_add(1u);
+				$if (d_i < kPtSubBricksPerBp) {
+					dirty_list.write(d_i, (sub_idx & 0xFFFFu) | ((pool_slot & 0xFFFFu) << 16u));
+				};
+			}
+			$else {
+				// Graceful overflow fallback: mark empty/solid conservatively
+				top_grid.write(flat_idx, ite(min_p > 0.0f, 0xFFFFFFFFu, 0x80000000u | (pt_dsl::pt8_min_index(ph) & 0x7Fu)));
+			};
+		};
+	};
+
+	Kernel1D k_pt_prep_bake_indirect = [&](BufferUInt cnt, IndirectDispatchBufferVar ind_buf) noexcept {
+		set_block_size(32u);
+		$if (dispatch_id().x == 0u) {
+			UInt n = min(cnt.read(1u), kPtSubBricksPerBp);
+			$if (n == 0u) {
+				ind_buf->set_dispatch_count(0u);
+			}
+			$else {
+				ind_buf->set_dispatch_count(1u);
+				ind_buf->set_kernel(0u, make_uint3(256u, 1u, 1u), make_uint3(n * 256u, 1u, 1u));
+			};
+		};
+	};
+
+	Kernel1D k_pt_bake_bricks = [&](BufferVar<HFGpuSdfOp> ops,
+										BufferUInt phase_palettes,
+										BufferUInt dirty_list,
+										BufferUInt cnt,
+										BufferVar<luisa::uint2> brick_pool,
+										Float3 bmin,
+										Float3 bmax,
+										UInt op_offset,
+										UInt op_count,
+										UInt bp_index,
+										UInt pt_slot) noexcept {
+		(void)pt_slot;
+		set_block_size(256u);
+		UInt d_idx = block_id().x;
+		UInt tid = thread_id().x;
+		UInt active_cnt = min(cnt.read(1u), kPtSubBricksPerBp);
+		$if (d_idx >= active_cnt) {
+			$return();
+		};
+		UInt packed_ref = dirty_list.read(d_idx);
+		UInt sub_idx = packed_ref & 0xFFFFu;
+		UInt pool_slot = (packed_ref >> 16u) & 0xFFFFu;
+
+		UInt bz = sub_idx / (kPtSubGridDim * kPtSubGridDim);
+		UInt rem = sub_idx - bz * (kPtSubGridDim * kPtSubGridDim);
+		UInt by = rem / kPtSubGridDim;
+		UInt bx = rem - by * kPtSubGridDim;
+
+		Float3 ext = max(bmax - bmin, make_float3(1e-3f));
+		Float3 brick_sz = ext * (1.0f / float(kPtSubGridDim));
+		Float3 vox_sz = brick_sz * (1.0f / float(kPtSubBrickDim));
+		Float3 brick_orig = bmin + make_float3(cast<float>(bx), cast<float>(by), cast<float>(bz)) * brick_sz;
+
+		// Pre-fetch water & ember phase bitmasks for this blueprint from phase_palettes (8 reads total)
+		UInt water_mask = def(0u);
+		UInt ember_mask = def(0u);
+		$for (ph_k, kMaxPhaseSlots) {
+			UInt pal_u = phase_palettes.read(bp_index * kMaxPhaseSlots + ph_k);
+			UInt pflags = (pal_u >> 16u) & 0xFFu;
+			$if ((pflags & kPtPhaseFlagWater) != 0u) {
+				water_mask |= (1u << ph_k);
+			};
+			$if ((pflags & kPtPhaseFlagEmber) != 0u) {
+				ember_mask |= (1u << ph_k);
+			};
+		};
+
+		UInt base = pool_slot * 1000u;
+		$for (k, 4u) {
+			UInt linear = tid + k * 256u;
+			$if (linear < 1000u) {
+				UInt lz = linear / 100u;
+				UInt lrem = linear - lz * 100u;
+				UInt ly = lrem / 10u;
+				UInt lx = lrem - ly * 10u;
+				// Grid corner coordinates matching sample_pt_local_brick_dsl: px = c0 + 1 -> [0..9] covers [-1..8] voxels!
+				Float3 vp = brick_orig + make_float3(cast<float>(lx) - 1.0f, cast<float>(ly) - 1.0f, cast<float>(lz) - 1.0f) * vox_sz;
+				Float4 lo = def(make_float4(pt_dsl::kPtInf));
+				Float4 hi = def(make_float4(pt_dsl::kPtInf));
+				eval_pt(vp, ops, op_offset, op_count, 1.0f, lo, hi);
+				pt_dsl::HFPhase8 ph;
+				ph.lo = lo;
+				ph.hi = hi;
+
+				Float4 t2 = pt_dsl::pt8_top2(ph);
+				Float d0 = t2.x;
+				Float d1 = t2.y;
+				UInt m0 = cast<uint>(t2.z + 0.5f);
+				UInt m1 = cast<uint>(t2.w + 0.5f);
+
+				Float prox_a = def(0.0f);
+				Float prox_b = def(0.0f);
+				$if (water_mask != 0u) {
+					Float min_dw = def(pt_dsl::kPtInf);
+					$for (pi, kMaxPhaseSlots) {
+						$if ((water_mask & (1u << pi)) != 0u) {
+							min_dw = min(min_dw, max(pt_dsl::pt8_get(ph, pi), 0.0f));
+						};
+					};
+					prox_a = exp(-min_dw / 0.28f);
+				};
+				$if (ember_mask != 0u) {
+					Float min_de = def(pt_dsl::kPtInf);
+					$for (pi, kMaxPhaseSlots) {
+						$if ((ember_mask & (1u << pi)) != 0u) {
+							min_de = min(min_de, max(pt_dsl::pt8_get(ph, pi), 0.0f));
+						};
+					};
+					prox_b = exp(-min_de / 0.55f);
+				};
+
+				brick_pool.write(base + linear, pt_dsl::pack_pt_voxel(d0, d1, m0, m1, prox_a, prox_b));
+			};
+		};
 	};
 
 	// 2. Clear screen 16x16 tile counts & visible instance counter
@@ -633,6 +903,10 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 	};
 
 	impl->sh_bake_local_brick.emplace(p_device.compile(k_bake_local_brick));
+	impl->sh_pt_reset_bp_counter.emplace(p_device.compile(k_pt_reset_bp_counter));
+	impl->sh_pt_classify_bricks.emplace(p_device.compile(k_pt_classify_bricks));
+	impl->sh_pt_prep_bake_indirect.emplace(p_device.compile(k_pt_prep_bake_indirect));
+	impl->sh_pt_bake_bricks.emplace(p_device.compile(k_pt_bake_bricks));
 	impl->sh_clear_tiles.emplace(p_device.compile(k_clear_tiles));
 	impl->sh_project_instances.emplace(p_device.compile(k_project_instances));
 	impl->sh_prep_scatter_indirect.emplace(p_device.compile(k_prep_scatter_indirect));
@@ -749,6 +1023,7 @@ void HFSceneManager::clear_instances() {
 	impl->instance_slots.clear();
 	impl->id_to_slot.clear();
 	impl->active_instance_count = 0u;
+	impl->active_pt_instance_count = 0u;
 	impl->motion_reset_pending = true;
 	impl->motion_had_nonzero = true;
 	impl->instances_dirty = true;
@@ -998,6 +1273,93 @@ void HFSceneManager::flush_ops_to_gpu(Stream &p_stream) {
 		p_stream << impl->blueprints_buf.copy_from(impl->host_blueprints.data()) << synchronize();
 		impl->blueprints_dirty = false;
 	}
+	if (impl->palettes_dirty) {
+		p_stream << impl->phase_palette_buf.copy_from(impl->host_phase_palettes.data()) << synchronize();
+		impl->palettes_dirty = false;
+	}
+}
+
+double HFSceneManager::flush_phasetree_bakes_sync(Stream &p_stream) {
+	if (!impl || !impl->ready) {
+		return 0.0;
+	}
+	using Clock = std::chrono::steady_clock;
+	struct PendingPtBake {
+		float3 bmin;
+		float3 bmax;
+		uint32_t op_off;
+		uint32_t op_cnt;
+		uint32_t bp_idx;
+		uint32_t pt_slot;
+	};
+	std::vector<PendingPtBake> pt_bakes;
+	bool upload_ops = false;
+	bool upload_bps = false;
+	bool upload_pals = false;
+	bool reset_pool = false;
+	{
+		std::lock_guard<std::mutex> lock(impl->scene_mtx);
+		if (impl->ops_dirty) { upload_ops = true; impl->ops_dirty = false; }
+		if (impl->blueprints_dirty) { upload_bps = true; impl->blueprints_dirty = false; }
+		if (impl->palettes_dirty) { upload_pals = true; impl->palettes_dirty = false; }
+		if (impl->pt_pool_needs_reset) { reset_pool = true; impl->pt_pool_needs_reset = false; }
+		for (BlueprintEntry &be : impl->blueprints) {
+			if (be.needs_pt_bake && be.pt_brick_slot != 0xFFFFFFFFu) {
+				PendingPtBake pb;
+				pb.bmin = make_float3(be.pod.bounds_min[0], be.pod.bounds_min[1], be.pod.bounds_min[2]);
+				pb.bmax = make_float3(be.pod.bounds_max[0], be.pod.bounds_max[1], be.pod.bounds_max[2]);
+				pb.op_off = be.op_offset;
+				pb.op_cnt = be.op_count;
+				pb.bp_idx = be.gpu_index;
+				pb.pt_slot = be.pt_brick_slot;
+				pt_bakes.push_back(pb);
+				be.needs_pt_bake = false;
+			}
+		}
+	}
+	if (!upload_ops && !upload_bps && !upload_pals && pt_bakes.empty()) {
+		return 0.0;
+	}
+	CommandList cl;
+	if (upload_ops) cl << impl->ops_buf.copy_from(impl->host_ops.data());
+	if (upload_bps) cl << impl->blueprints_buf.copy_from(impl->host_blueprints.data());
+	if (upload_pals) cl << impl->phase_palette_buf.copy_from(impl->host_phase_palettes.data());
+	if (reset_pool) {
+		cl << (*impl->sh_pt_reset_bp_counter)(impl->pt_bake_counters_buf, 1u).dispatch(1u);
+	}
+	for (const PendingPtBake &pb : pt_bakes) {
+		cl << (*impl->sh_pt_reset_bp_counter)(impl->pt_bake_counters_buf, 0u).dispatch(1u)
+		   << (*impl->sh_pt_classify_bricks)(
+					  impl->ops_buf,
+					  impl->pt_top_grid_buf,
+					  impl->pt_coarse_sdf_buf,
+					  impl->pt_dirty_bricks_buf,
+					  impl->pt_bake_counters_buf,
+					  pb.bmin, pb.bmax, pb.op_off, pb.op_cnt, pb.pt_slot)
+					  .dispatch(kPtSubBricksPerBp)
+		   << (*impl->sh_pt_prep_bake_indirect)(impl->pt_bake_counters_buf, impl->pt_bake_indirect).dispatch(1u)
+		   << (*impl->sh_pt_bake_bricks)(
+					  impl->ops_buf,
+					  impl->phase_palette_buf,
+					  impl->pt_dirty_bricks_buf,
+					  impl->pt_bake_counters_buf,
+					  impl->pt_brick_pool_buf,
+					  pb.bmin, pb.bmax, pb.op_off, pb.op_cnt, pb.bp_idx, pb.pt_slot)
+					  .dispatch(impl->pt_bake_indirect, 0u, 1u);
+	}
+	auto t0 = Clock::now();
+	p_stream << cl.commit() << synchronize();
+	auto t1 = Clock::now();
+	double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+	std::array<uint32_t, 16u> pt_cnt = {};
+	p_stream << impl->pt_bake_counters_buf.copy_to(pt_cnt.data()) << synchronize();
+	{
+		std::lock_guard<std::mutex> lock(impl->scene_mtx);
+		impl->cached_pt_pool_used = pt_cnt[0];
+		impl->cached_pt_logical_bricks = pt_cnt[2];
+		impl->pt_last_bake_ms = ms;
+	}
+	return ms;
 }
 
 bool HFSceneManager::sync_and_record_tile_cull(
@@ -1017,6 +1379,8 @@ bool HFSceneManager::sync_and_record_tile_cull(
 
 	bool upload_ops = false;
 	bool upload_bps = false;
+	bool upload_pals = false;
+	bool reset_pt_pool = false;
 	bool upload_insts = false;
 	bool upload_motion = false;
 	uint32_t motion_upload_count = 0u;
@@ -1029,7 +1393,16 @@ bool HFSceneManager::sync_and_record_tile_cull(
 		uint32_t op_cnt;
 		uint32_t slot;
 	};
+	struct PendingPtBake {
+		float3 bmin;
+		float3 bmax;
+		uint32_t op_off;
+		uint32_t op_cnt;
+		uint32_t bp_idx;
+		uint32_t pt_slot;
+	};
 	std::vector<PendingBake> bakes;
+	std::vector<PendingPtBake> pt_bakes;
 
 	{
 		std::lock_guard<std::mutex> lock(impl->scene_mtx);
@@ -1041,6 +1414,14 @@ bool HFSceneManager::sync_and_record_tile_cull(
 			upload_bps = true;
 			impl->blueprints_dirty = false;
 		}
+		if (impl->palettes_dirty) {
+			upload_pals = true;
+			impl->palettes_dirty = false;
+		}
+		if (impl->pt_pool_needs_reset) {
+			reset_pt_pool = true;
+			impl->pt_pool_needs_reset = false;
+		}
 		for (BlueprintEntry &be : impl->blueprints) {
 			if (be.needs_brick_bake && be.local_brick_slot != 0xFFFFFFFFu) {
 				PendingBake pb;
@@ -1051,6 +1432,17 @@ bool HFSceneManager::sync_and_record_tile_cull(
 				pb.slot = be.local_brick_slot;
 				bakes.push_back(pb);
 				be.needs_brick_bake = false;
+			}
+			if (be.needs_pt_bake && be.pt_brick_slot != 0xFFFFFFFFu) {
+				PendingPtBake ptb;
+				ptb.bmin = make_float3(be.pod.bounds_min[0], be.pod.bounds_min[1], be.pod.bounds_min[2]);
+				ptb.bmax = make_float3(be.pod.bounds_max[0], be.pod.bounds_max[1], be.pod.bounds_max[2]);
+				ptb.op_off = be.op_offset;
+				ptb.op_cnt = be.op_count;
+				ptb.bp_idx = be.gpu_index;
+				ptb.pt_slot = be.pt_brick_slot;
+				pt_bakes.push_back(ptb);
+				be.needs_pt_bake = false;
 			}
 		}
 		if (impl->instances_dirty) {
@@ -1137,6 +1529,9 @@ bool HFSceneManager::sync_and_record_tile_cull(
 	if (upload_bps) {
 		p_cmd_list << impl->blueprints_buf.copy_from(impl->host_blueprints.data());
 	}
+	if (upload_pals) {
+		p_cmd_list << impl->phase_palette_buf.copy_from(impl->host_phase_palettes.data());
+	}
 	for (const PendingBake &pb : bakes) {
 		p_cmd_list << (*impl->sh_bake_local_brick)(
 				impl->ops_buf,
@@ -1148,6 +1543,39 @@ bool HFSceneManager::sync_and_record_tile_cull(
 				pb.op_cnt,
 				pb.slot)
 				.dispatch(kLocalBrickPad, kLocalBrickPad, kLocalBrickPad);
+	}
+	if (reset_pt_pool) {
+		p_cmd_list << (*impl->sh_pt_reset_bp_counter)(impl->pt_bake_counters_buf, 1u).dispatch(1u);
+	}
+	for (const PendingPtBake &ptb : pt_bakes) {
+		p_cmd_list
+				<< (*impl->sh_pt_reset_bp_counter)(impl->pt_bake_counters_buf, 0u).dispatch(1u)
+				<< (*impl->sh_pt_classify_bricks)(
+						   impl->ops_buf,
+						   impl->pt_top_grid_buf,
+						   impl->pt_coarse_sdf_buf,
+						   impl->pt_dirty_bricks_buf,
+						   impl->pt_bake_counters_buf,
+						   ptb.bmin,
+						   ptb.bmax,
+						   ptb.op_off,
+						   ptb.op_cnt,
+						   ptb.pt_slot)
+						   .dispatch(kPtSubBricksPerBp)
+				<< (*impl->sh_pt_prep_bake_indirect)(impl->pt_bake_counters_buf, impl->pt_bake_indirect).dispatch(1u)
+				<< (*impl->sh_pt_bake_bricks)(
+						   impl->ops_buf,
+						   impl->phase_palette_buf,
+						   impl->pt_dirty_bricks_buf,
+						   impl->pt_bake_counters_buf,
+						   impl->pt_brick_pool_buf,
+						   ptb.bmin,
+						   ptb.bmax,
+						   ptb.op_off,
+						   ptb.op_cnt,
+						   ptb.bp_idx,
+						   ptb.pt_slot)
+						   .dispatch(impl->pt_bake_indirect, 0u, 1u);
 	}
 	if (upload_insts) {
 		if (inst_cnt > 0u) {
@@ -1193,8 +1621,14 @@ void HFSceneManager::refresh_gpu_counters(Stream &p_stream) {
 		return;
 	}
 	std::array<uint32_t, 16u> host_c = {};
-	p_stream << impl->scene_counters.copy_to(host_c.data()) << synchronize();
+	std::array<uint32_t, 16u> pt_c = {};
+	p_stream
+			<< impl->scene_counters.copy_to(host_c.data())
+			<< impl->pt_bake_counters_buf.copy_to(pt_c.data())
+			<< synchronize();
 	impl->cached_visible_instances = host_c[0];
+	impl->cached_pt_pool_used = pt_c[0];
+	impl->cached_pt_logical_bricks = pt_c[2];
 }
 
 HFSceneGpuView HFSceneManager::get_gpu_view() const noexcept {
@@ -1209,7 +1643,12 @@ HFSceneGpuView HFSceneManager::get_gpu_view() const noexcept {
 		v.tile_lists_buf = &impl->tile_lists_buf;
 		v.local_brick_sdf = &impl->local_brick_sdf;
 		v.local_brick_mat = &impl->local_brick_mat;
+		v.phase_palette_buf = &impl->phase_palette_buf;
+		v.pt_top_grid_buf = &impl->pt_top_grid_buf;
+		v.pt_coarse_sdf_buf = &impl->pt_coarse_sdf_buf;
+		v.pt_brick_pool_buf = &impl->pt_brick_pool_buf;
 		v.instance_count = impl->active_instance_count;
+		v.pt_instance_count = impl->active_pt_instance_count;
 		v.tile_x = impl->current_tile_x;
 		v.tile_y = impl->current_tile_y;
 	}
@@ -1233,10 +1672,18 @@ HFSceneManagerStats HFSceneManager::get_stats() const noexcept {
 	s.blueprint_count = static_cast<uint32_t>(impl->blueprints.size());
 	uint32_t ops_sum = 0u;
 	uint32_t baked_sum = 0u;
+	uint32_t pt_bp_sum = 0u;
+	uint32_t pt_baked_sum = 0u;
 	for (const BlueprintEntry &be : impl->blueprints) {
 		ops_sum += be.op_count;
 		if (be.local_brick_slot != 0xFFFFFFFFu) {
 			++baked_sum;
+		}
+		if (be.pod.is_phasetree) {
+			++pt_bp_sum;
+			if (be.pt_brick_slot != 0xFFFFFFFFu) {
+				++pt_baked_sum;
+			}
 		}
 	}
 	s.total_ir_ops = ops_sum;
@@ -1246,8 +1693,15 @@ HFSceneManagerStats HFSceneManager::get_stats() const noexcept {
 	s.static_stamp_count = impl->static_stamp_count;
 	s.last_cpu_sync_ms = impl->last_cpu_sync_ms;
 	s.last_reload_ms = impl->last_reload_ms;
-	// 136^3 * 6B (~15 MB) + ops/instances/tile buffers (~7 MB) = ~22 MB
-	s.vram_scene_mb = 22u;
+	s.pt_blueprint_count = pt_bp_sum;
+	s.pt_baked_blueprints = pt_baked_sum;
+	s.pt_pool_used_bricks = impl->cached_pt_pool_used;
+	s.pt_pool_capacity = kMaxPtPoolBricks;
+	s.pt_logical_bricks = impl->cached_pt_logical_bricks;
+	s.pt_vram_mb = 33u; // 4096 * 1000 * 8B (32.77 MB) + 192 KB topgrid/coarse + 8 KB palettes
+	s.pt_last_bake_ms = impl->pt_last_bake_ms;
+	// 136^3 * 6B (~15 MB) + ops/instances/tile buffers (~7 MB) + PhaseBrick pool (33 MB) = 55 MB
+	s.vram_scene_mb = 22u + s.pt_vram_mb;
 	return s;
 }
 
@@ -1264,6 +1718,10 @@ void HFSceneManager::release() noexcept {
 		return;
 	}
 	impl->sh_bake_local_brick.reset();
+	impl->sh_pt_reset_bp_counter.reset();
+	impl->sh_pt_classify_bricks.reset();
+	impl->sh_pt_prep_bake_indirect.reset();
+	impl->sh_pt_bake_bricks.reset();
 	impl->sh_clear_tiles.reset();
 	impl->sh_project_instances.reset();
 	impl->sh_prep_scatter_indirect.reset();
@@ -1271,6 +1729,13 @@ void HFSceneManager::release() noexcept {
 
 	impl->ops_buf = {};
 	impl->blueprints_buf = {};
+	impl->phase_palette_buf = {};
+	impl->pt_top_grid_buf = {};
+	impl->pt_coarse_sdf_buf = {};
+	impl->pt_brick_pool_buf = {};
+	impl->pt_dirty_bricks_buf = {};
+	impl->pt_bake_counters_buf = {};
+	impl->pt_bake_indirect = {};
 	impl->instances_buf = {};
 	impl->inst_id_to_idx_buf = {};
 	impl->instance_motion_buf = {};
@@ -1312,6 +1777,7 @@ bool HFSceneManager::build_world_stamp_desc(const hf::HFWorldStampPod &, hf::HFG
 void HFSceneManager::record_static_stamp_count(uint32_t, bool) {}
 bool HFSceneManager::sync_and_record_tile_cull(luisa::compute::CommandList &, const hf::HFSpike2Params &, uint32_t, uint32_t) { return false; }
 void HFSceneManager::flush_ops_to_gpu(luisa::compute::Stream &) {}
+double HFSceneManager::flush_phasetree_bakes_sync(luisa::compute::Stream &) { return 0.0; }
 void HFSceneManager::refresh_gpu_counters(luisa::compute::Stream &) {}
 uint64_t HFSceneManager::get_tile_counts_handle() const noexcept { return 0u; }
 size_t HFSceneManager::get_tile_counts_size_bytes() const noexcept { return 0u; }

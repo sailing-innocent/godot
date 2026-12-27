@@ -91,6 +91,7 @@ class HFLuisaRenderer : public Object {
 	Dictionary deform_stats_cache;
 	Array roi_diff_result_cache;
 	hf::HFWorldStampPod pending_stamp_pod;
+	double pt_bake_ms_cache = 0.0;
 
 	// DSL blueprint file registry, static stamp records & hot-reload state (pure engine capability)
 	struct StaticStampRecord {
@@ -161,6 +162,9 @@ private:
 	void _rt_get_entity_physical_state(int p_entity_id);
 	void _rt_refresh_deform_stats();
 	void _rt_measure_roi_frame_diff(const Array &p_roi_rects, const Array &p_entity_filters, bool p_reset_reference);
+	void _rt_flush_phasetree_bakes();
+	void _rt_refresh_pt_counters();
+	void _parse_cmdline_sdf_flags();
 
 public:
 	static HFLuisaRenderer *get_singleton() { return singleton; }
@@ -192,6 +196,14 @@ public:
 	void set_debug_view_mode(int p_view_mode);
 	void set_stress_brushes_enabled(bool p_enabled);
 	void set_dirty_brick_budget(int p_max_bricks_per_frame);
+
+	// PhaseTree Multiphase SDF Backend Switch, Live A/B Split-Screen & Telemetry API
+	void set_sdf_backend(const Variant &p_mode);
+	String get_sdf_backend() const;
+	void set_phasetree_options(const Dictionary &p_opts);
+	Dictionary get_phasetree_options() const;
+	Dictionary get_phasetree_stats();
+	double flush_phasetree_bakes();
 
 	// Spike 1 Legacy Sculpting API
 	void submit_clay_brush(const Vector3 &p_pos, float p_radius, int p_op_type = 0, float p_smooth_k = 0.14f, float p_wetness = 0.85f, float p_dry_crack = 0.0f);

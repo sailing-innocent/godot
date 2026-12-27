@@ -29,6 +29,9 @@ uint32_t parse_sdf_op_code(const std::string &p_name) {
 	if (s == "HEX_PRISM" || s == "HEX") return HF_OP_HEX_PRISM;
 	if (s == "GEAR_WHEEL" || s == "GEAR") return HF_OP_GEAR_WHEEL;
 	if (s == "SPLINE_TUBE" || s == "SPLINE" || s == "TUBE") return HF_OP_SPLINE_TUBE;
+	if (s == "SPLINE_RIBBON" || s == "RIBBON") return HF_OP_SPLINE_RIBBON;
+	if (s == "ARCH_VAULT" || s == "ARCH" || s == "VAULT") return HF_OP_ARCH_VAULT;
+	if (s == "CYLINDER" || s == "CYL") return HF_OP_CYLINDER;
 	if (s == "ASYM_WARP" || s == "WARP") return HF_OP_ASYM_WARP;
 	if (s == "THUMB_INDENT" || s == "INDENT") return HF_OP_THUMB_INDENT;
 	if (s == "CLAY_ROUND" || s == "ROUND") return HF_OP_CLAY_ROUND;
@@ -36,18 +39,36 @@ uint32_t parse_sdf_op_code(const std::string &p_name) {
 	if (s == "SYMMETRY_MIRROR" || s == "MIRROR") return HF_OP_SYMMETRY_MIRROR;
 	if (s == "POLAR_REPEAT" || s == "POLAR") return HF_OP_POLAR_REPEAT;
 	if (s == "LOCAL_XFORM" || s == "XFORM" || s == "TRANSFORM") return HF_OP_LOCAL_XFORM;
+	if (s == "PT_LAYERED" || s == "LAYERED") return HF_OP_PT_LAYERED;
+	if (s == "PT_SMOOTH_LAYERED" || s == "SMOOTH_LAYERED") return HF_OP_PT_SMOOTH_LAYERED;
+	if (s == "PT_SHRINK" || s == "SHRINK") return HF_OP_PT_SHRINK;
+	if (s == "PT_REMOVE" || s == "REMOVE_PHASE") return HF_OP_PT_REMOVE;
+	if (s == "PT_INTERFACE" || s == "INTERFACE") return HF_OP_PT_INTERFACE;
+	if (s == "PT_PUSH" || s == "PUSH_PHASE") return HF_OP_PT_PUSH;
+	if (s == "PT_POP_OVER" || s == "POP_OVER") return HF_OP_PT_POP_OVER;
+	if (s == "PT_POP_UNDER" || s == "POP_UNDER") return HF_OP_PT_POP_UNDER;
+	if (s == "PT_VORONOI_CHIP" || s == "VORONOI_CHIP" || s == "PT_KINTSUGI_VEINS") return HF_OP_PT_VORONOI_CHIP;
+	if (s == "PT_DRIP_MASK" || s == "DRIP_MASK") return HF_OP_PT_DRIP_MASK;
 	return HF_OP_SPHERE;
 }
 
 uint32_t parse_sdf_combine_op(const std::string &p_name) {
 	std::string s = to_upper_ascii(p_name);
 	if (s == "UNION" || s == "ADD") return HF_CSG_UNION;
-	if (s == "SUBTRACT" || s == "SUB") return HF_CSG_SUBTRACT;
-	if (s == "INTERSECT") return HF_CSG_INTERSECT;
+	if (s == "SUBTRACT" || s == "SUB" || s == "PT_SUBTRACT" || s == "PT_DIFF") return HF_CSG_SUBTRACT;
+	if (s == "INTERSECT" || s == "PT_INTERSECT") return HF_CSG_INTERSECT;
 	if (s == "SMIN" || s == "SMOOTH_UNION") return HF_CSG_SMIN;
 	if (s == "SMAX" || s == "SMOOTH_SUBTRACT" || s == "SSUB") return HF_CSG_SMAX;
 	if (s == "CHAMFER_UNION" || s == "CHAMFER") return HF_CSG_CHAMFER_UNION;
 	if (s == "SINTERSECT" || s == "SMOOTH_INTERSECT") return HF_CSG_SINTERSECT;
+	if (s == "PT_OVER" || s == "OVER") return HF_CSG_PT_OVER;
+	if (s == "PT_UNDER" || s == "UNDER") return HF_CSG_PT_UNDER;
+	if (s == "PT_PHASE_SMOOTH_OVER" || s == "PHASE_SMOOTH_OVER" || s == "SMOOTH_OVER") return HF_CSG_PT_PHASE_SMOOTH_OVER;
+	if (s == "PT_CONTACT_SMOOTH" || s == "CONTACT_SMOOTH") return HF_CSG_PT_CONTACT_SMOOTH;
+	if (s == "PT_PHASE_DIFF" || s == "PHASE_DIFF" || s == "PHASE_DIFFERENCE") return HF_CSG_PT_PHASE_DIFF;
+	if (s == "PT_CHANGE" || s == "CHANGE") return HF_CSG_PT_CHANGE;
+	if (s == "PT_PHASE_INTERSECT" || s == "PHASE_INTERSECT") return HF_CSG_PT_PHASE_INTERSECT;
+	if (s == "PT_THIN_SHELL" || s == "THIN_SHELL") return HF_CSG_PT_THIN_SHELL;
 	return HF_CSG_UNION;
 }
 
@@ -74,6 +95,26 @@ uint32_t parse_asset_mat_id(const std::string &p_name) {
 	return HF_AMAT_LIVE_CLAY;
 }
 
+uint32_t parse_sdf_backend_mode(const std::string &p_name) {
+	std::string s = to_upper_ascii(p_name);
+	if (s == "LEGACY" || s == "SCALAR" || s == "V1" || s == "0") return HF_SDF_BACKEND_LEGACY;
+	if (s == "PHASETREE_ANALYTIC" || s == "PHASETREE-ANALYTIC" || s == "ANALYTIC" || s == "PT_ANALYTIC" || s == "1") return HF_SDF_BACKEND_PHASETREE_ANALYTIC;
+	if (s == "PHASETREE_BRICK" || s == "PHASETREE-BRICK" || s == "PHASETREE" || s == "PHASEBRICK" || s == "BRICK" || s == "PT_BRICK" || s == "2") return HF_SDF_BACKEND_PHASETREE_BRICK;
+	return HF_SDF_BACKEND_PHASETREE_BRICK;
+}
+
+const char *sdf_backend_mode_name(uint32_t p_mode) {
+	switch (p_mode) {
+		case HF_SDF_BACKEND_LEGACY:
+			return "legacy";
+		case HF_SDF_BACKEND_PHASETREE_ANALYTIC:
+			return "phasetree_analytic";
+		case HF_SDF_BACKEND_PHASETREE_BRICK:
+		default:
+			return "phasetree_brick";
+	}
+}
+
 bool validate_blueprint_pod(const HFBlueprintPod &p_bp, std::string &r_error) {
 	if (p_bp.blueprint_id.empty()) {
 		r_error = "blueprint_id must not be empty";
@@ -83,8 +124,8 @@ bool validate_blueprint_pod(const HFBlueprintPod &p_bp, std::string &r_error) {
 		r_error = "blueprint '" + p_bp.blueprint_id + "' has 0 SDF ops";
 		return false;
 	}
-	if (p_bp.ops.size() > 128u) {
-		r_error = "blueprint '" + p_bp.blueprint_id + "' exceeds max 128 ops";
+	if (p_bp.ops.size() > kMaxOpsPerBlueprint) {
+		r_error = "blueprint '" + p_bp.blueprint_id + "' exceeds max " + std::to_string(kMaxOpsPerBlueprint) + " ops";
 		return false;
 	}
 	for (int i = 0; i < 3; ++i) {

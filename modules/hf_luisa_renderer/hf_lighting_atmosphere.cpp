@@ -954,9 +954,18 @@ struct HFLightingAtmosphere::Impl {
 			Volume<float>, Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>,
 			Buffer<HFGpuSdfOp>, Buffer<HFGpuBlueprintDesc>, Buffer<HFGpuDynamicInstance>,
 			Buffer<uint>, Buffer<uint>, Volume<float>, Volume<float>,
+			Buffer<uint>, Buffer<uint>, Buffer<float>, Buffer<luisa::uint2>,
 			Image<float>, Image<float>, Image<uint>,
-			Image<float>, HFSpike2Uniforms, HFGpuEnvLightingUniforms>>
+			Image<float>, HFSpike2Uniforms, HFGpuEnvLightingUniforms, HFGpuPhaseTreeUniforms>>
 			sh_half_shadow_ao;
+	std::optional<Shader2D<
+			Volume<float>, Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>,
+			Buffer<HFGpuSdfOp>, Buffer<HFGpuBlueprintDesc>, Buffer<HFGpuDynamicInstance>,
+			Buffer<uint>, Buffer<uint>, Volume<float>, Volume<float>,
+			Buffer<uint>, Buffer<uint>, Buffer<float>, Buffer<luisa::uint2>,
+			Image<float>, Image<float>, Image<uint>,
+			Image<float>, HFSpike2Uniforms, HFGpuEnvLightingUniforms, HFGpuPhaseTreeUniforms>>
+			sh_half_shadow_ao_pt;
 
 	std::optional<Shader2D<
 			Volume<float>, Buffer<uint>,
@@ -977,9 +986,9 @@ struct HFLightingAtmosphere::Impl {
 
 	std::optional<Shader2D<
 			Buffer<HFGpuLightDesc>, Buffer<HFGpuEnvVolume>, Buffer<HFGpuVfxArc>,
-			Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>,
+			Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>, Image<float>,
 			Image<float>, Image<float>, Image<float>,
-			HFSpike2Uniforms, HFGpuEnvLightingUniforms>>
+			HFSpike2Uniforms, HFGpuEnvLightingUniforms, HFGpuPhaseTreeUniforms>>
 			sh_transparent_atmo;
 
 	std::optional<Shader1D<
@@ -1251,7 +1260,8 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 		return clamp(res, 0.0f, 1.0f);
 	};
 
-	Kernel2D k_half_shadow_ao = [&](VolumeFloat sdf_tex,
+	auto make_half_shadow_ao_kernel = [&](bool p_enable_pt_brick) {
+		return Kernel2D([&, p_enable_pt_brick](VolumeFloat sdf_tex,
 										BufferUInt ind_grid,
 										BufferUInt top_lo,
 										BufferUInt top_hi,
@@ -1263,12 +1273,17 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 										BufferUInt tile_lists,
 										VolumeFloat local_brick_sdf,
 										VolumeFloat local_brick_mat,
+										BufferUInt phase_palettes,
+										BufferUInt pt_top_grid,
+										BufferFloat pt_coarse_sdf,
+										BufferVar<luisa::uint2> pt_brick_pool,
 										ImageFloat in_depth,
 										ImageFloat in_normal_curv,
 										ImageUInt in_mat_id,
 										ImageFloat out_half_shadow_ao,
 										Var<HFSpike2Uniforms> u,
-										Var<HFGpuEnvLightingUniforms> eu) noexcept {
+										Var<HFGpuEnvLightingUniforms> eu,
+										Var<HFGpuPhaseTreeUniforms> ptu) noexcept {
 		set_block_size(16u, 16u, 1u);
 		UInt2 hpx = dispatch_id().xy();
 		UInt2 full_res = make_uint2(u.view_screen.y, u.view_screen.z);
@@ -1332,12 +1347,29 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 							dot(inst.inv_row2.xyz(), ao_p) + inst.inv_row2.w);
 					UInt brick_slot = bp.brick_meta.x;
 					Float2 ir = def(make_float2(1e4f, 0.0f));
-					$if (brick_slot != 0xFFFFFFFFu) {
-						ir = sample_lbrick_sha(lp, bp.bmin_op_off.xyz(), bp.bmax_op_cnt.xyz(), brick_slot, local_brick_sdf, local_brick_mat);
+					if (p_enable_pt_brick) {
+						UInt bp_flags = bp.brick_meta.z;
+						UInt pt_slot = bp.brick_meta.w;
+						Bool is_pt = ((bp_flags & kBpFlagPhaseTree) != 0u) & (ptu.mode_flags.x > 0u) & (pt_slot != 0xFFFFFFFFu);
+						$if (is_pt) {
+							pt_dsl::HFSampledPhaseCell pc = pt_dsl::sample_pt_local_brick_dsl(
+									lp, bp.bmin_op_off.xyz(), bp.bmax_op_cnt.xyz(), pt_slot, pt_top_grid, pt_coarse_sdf, pt_brick_pool);
+							ir = make_float2(pc.d0, 0.0f);
+						}
+						$elif (brick_slot != 0xFFFFFFFFu) {
+							ir = sample_lbrick_sha(lp, bp.bmin_op_off.xyz(), bp.bmax_op_cnt.xyz(), brick_slot, local_brick_sdf, local_brick_mat);
+						}
+						$else {
+							ir = eval_ir_sha(lp, scene_ops, as<uint>(bp.bmin_op_off.w), as<uint>(bp.bmax_op_cnt.w));
+						};
+					} else {
+						$if (brick_slot != 0xFFFFFFFFu) {
+							ir = sample_lbrick_sha(lp, bp.bmin_op_off.xyz(), bp.bmax_op_cnt.xyz(), brick_slot, local_brick_sdf, local_brick_mat);
+						}
+						$else {
+							ir = eval_ir_sha(lp, scene_ops, as<uint>(bp.bmin_op_off.w), as<uint>(bp.bmax_op_cnt.w));
+						};
 					}
-					$else {
-						ir = eval_ir_sha(lp, scene_ops, as<uint>(bp.bmin_op_off.w), as<uint>(bp.bmax_op_cnt.w));
-					};
 					Float dw = ir.x * inst.fwd_row0.w;
 					dyn_contact_occ = max(dyn_contact_occ, clamp((0.14f - dw) / 0.14f, 0.0f, 0.72f));
 				};
@@ -1384,6 +1416,9 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 									dot(inst.inv_row1.xyz(), lig_dir),
 									dot(inst.inv_row2.xyz(), lig_dir));
 							UInt brick_slot = bp.brick_meta.x;
+							UInt bp_flags = bp.brick_meta.z;
+							UInt pt_slot = bp.brick_meta.w;
+							Bool is_pt = ((bp_flags & kBpFlagPhaseTree) != 0u) & (ptu.mode_flags.x > 0u);
 							UInt op_off = as<uint>(bp.bmin_op_off.w);
 							UInt op_cnt = as<uint>(bp.bmax_op_cnt.w);
 							Float3 bp_min = bp.bmin_op_off.xyz();
@@ -1394,12 +1429,32 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 							$for (ss, 12u) {
 								Float3 lp = l_ro + l_rd * t_s;
 								Float2 ir = def(make_float2(1e4f, 0.0f));
-								$if (brick_slot != 0xFFFFFFFFu) {
-									ir = sample_lbrick_sha(lp, bp_min, bp_max, brick_slot, local_brick_sdf, local_brick_mat);
+								if (p_enable_pt_brick) {
+									$if (is_pt & pt_slot != 0xFFFFFFFFu) {
+										pt_dsl::HFSampledPhaseCell pc = pt_dsl::sample_pt_local_brick_dsl(
+												lp, bp_min, bp_max, pt_slot, pt_top_grid, pt_coarse_sdf, pt_brick_pool);
+										Float ds = pc.d0;
+										// Transparent glass/water phases let sunlight pass cleanly to interior/floor!
+										UInt pflags = (phase_palettes.read(inst.ids_meta.y * kMaxPhaseSlots + min(pc.m0, kMaxPhaseSlots - 1u)) >> 16u) & 0xFFu;
+										$if ((pflags & (kPtPhaseFlagGlass | kPtPhaseFlagWater)) != 0u) {
+											ds = max(pc.d1, 0.03f);
+										};
+										ir = make_float2(ds, 0.0f);
+									}
+									$elif (brick_slot != 0xFFFFFFFFu) {
+										ir = sample_lbrick_sha(lp, bp_min, bp_max, brick_slot, local_brick_sdf, local_brick_mat);
+									}
+									$else {
+										ir = eval_ir_sha(lp, scene_ops, op_off, op_cnt);
+									};
+								} else {
+									$if (brick_slot != 0xFFFFFFFFu) {
+										ir = sample_lbrick_sha(lp, bp_min, bp_max, brick_slot, local_brick_sdf, local_brick_mat);
+									}
+									$else {
+										ir = eval_ir_sha(lp, scene_ops, op_off, op_cnt);
+									};
 								}
-								$else {
-									ir = eval_ir_sha(lp, scene_ops, op_off, op_cnt);
-								};
 								Float dw = ir.x * scale_u;
 								sha = min(sha, clamp(softness * dw / max(t_s, 0.06f), 0.0f, 1.0f));
 								t_s += max(dw * 0.90f, 0.025f);
@@ -1453,7 +1508,10 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 		Float contact_ao = clamp(1.0f - (occ_near * 0.72f + dyn_contact_occ * 0.62f), 0.14f, 1.0f);
 		Float macro_ao = clamp(1.0f - occ_macro * 0.65f, 0.22f, 1.0f);
 		out_half_shadow_ao.write(hpx, make_float4(sha, contact_ao, macro_ao, t_hit));
+		});
 	};
+	auto k_half_shadow_ao = make_half_shadow_ao_kernel(false);
+	auto k_half_shadow_ao_pt = make_half_shadow_ao_kernel(true);
 
 	// ========================================================================
 	// Pass 2B · Full-Res 3x3 Joint Bilateral Upsample + 9-Material PBR +
@@ -1986,11 +2044,13 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 										  ImageUInt in_mat_id,
 										  ImageFloat in_gbuf3a,
 										  ImageFloat in_gbuf3b,
+										  ImageFloat in_pt_overlay,
 										  ImageFloat in_lit_hdr,
 										  ImageFloat in_vol_qtr,
 										  ImageFloat out_lit_atmo,
 										  Var<HFSpike2Uniforms> u,
-										  Var<HFGpuEnvLightingUniforms> eu) noexcept {
+										  Var<HFGpuEnvLightingUniforms> eu,
+										  Var<HFGpuPhaseTreeUniforms> ptu) noexcept {
 		set_block_size(16u, 16u, 1u);
 		UInt2 px = dispatch_id().xy();
 		UInt2 res = dispatch_size().xy();
@@ -2004,9 +2064,21 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 		UInt dbg = u.view_screen.x;
 
 		Float4 lit_ao = in_lit_hdr.read(px);
+		Float4 pt_ov = in_pt_overlay.read(px);
 		Float t_hit = in_depth.read(px).x;
 
-		// Bypass atmosphere/transparency on non-Lit diagnostic views!
+		// Pass through PhaseTree diagnostic views (13=PHASE_ID, 14=PHASE_PROX) directly from gbuf_pt_overlay!
+		$if (dbg == uint(HF_S2_DEBUG_PHASE_ID) | dbg == uint(HF_S2_DEBUG_PHASE_PROX)) {
+			Float3 dbg_c = pt_ov.xyz();
+			Float sx = ptu.split_params.x;
+			$if (sx > 0.01f & abs(uv.x - sx) * f_res.x < 1.6f) {
+				dbg_c = make_float3(1.0f, 0.84f, 0.28f);
+			};
+			out_lit_atmo.write(px, make_float4(dbg_c, lit_ao.w));
+			$return();
+		};
+
+		// Bypass atmosphere/transparency on other non-Lit diagnostic views!
 		$if (dbg != uint(HF_S2_DEBUG_LIT)) {
 			out_lit_atmo.write(px, lit_ao);
 			$return();
@@ -2014,6 +2086,8 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 
 		Float3 sky_bg = eval_sky_and_starsea(rd, t_sec, eu);
 		Float3 col = def(ite(t_hit > 0.0f, lit_ao.xyz(), sky_bg));
+		// Composite PhaseTree transparent glass/water Snell Fresnel & specular overlay over refracted interior / background!
+		col = col * clamp(pt_ov.w, 0.0f, 1.0f) + pt_ov.xyz();
 		Float t_scene = def(ite(t_hit > 0.0f, t_hit, u.cam_up_tmax.w));
 
 		// Helper: bilinear read of opaque lit_hdr for crisp glass refraction!
@@ -2446,6 +2520,12 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 			col += make_float3(0.84f, 0.90f, 0.96f) * (snow_acc * snow * 0.42f);
 		};
 
+		// Live A/B Split-Screen Divider Line (Legacy Scalar Left | PhaseTree Multiphase Right)
+		Float sx_div = ptu.split_params.x;
+		$if (sx_div > 0.01f & abs(uv.x - sx_div) * f_res.x < 1.6f) {
+			col = make_float3(2.2f, 1.75f, 0.45f);
+		};
+
 		out_lit_atmo.write(px, make_float4(max(col, make_float3(0.0f)), lit_ao.w));
 	};
 
@@ -2585,6 +2665,7 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 
 	impl->sh_cull_lights_tiles.emplace(p_device.compile(k_cull_lights_tiles));
 	impl->sh_half_shadow_ao.emplace(p_device.compile(k_half_shadow_ao));
+	impl->sh_half_shadow_ao_pt.emplace(p_device.compile(k_half_shadow_ao_pt));
 	impl->sh_deferred_pbr.emplace(p_device.compile(k_deferred_pbr));
 	impl->sh_volumetric_quarter.emplace(p_device.compile(k_volumetric_quarter));
 	impl->sh_transparent_atmo.emplace(p_device.compile(k_transparent_atmo));
@@ -2984,6 +3065,7 @@ void HFLightingAtmosphere::record_pass2a_half_shadow_ao(
 		Image<float> &p_gbuf1_normal_curv,
 		Image<uint32_t> &p_gbuf2_mat_id,
 		const HFSpike2Uniforms &p_u,
+		const HFGpuPhaseTreeUniforms &p_ptu,
 		uint32_t p_width,
 		uint32_t p_height) {
 	(void)p_width;
@@ -2991,7 +3073,9 @@ void HFLightingAtmosphere::record_pass2a_half_shadow_ao(
 	if (!impl || !impl->ready || !impl->half_shadow_ao) {
 		return;
 	}
-	p_cmd_list << (*impl->sh_half_shadow_ao)(
+	const bool use_pt_sha = (p_ptu.mode_flags.x > 0u) && (p_sv.pt_instance_count > 0u);
+	auto &sha_shader = use_pt_sha ? *impl->sh_half_shadow_ao_pt : *impl->sh_half_shadow_ao;
+	p_cmd_list << sha_shader(
 			*p_wv.sdf_atlas,
 			*p_wv.indirection_grid,
 			*p_wv.top_grid_lo,
@@ -3004,12 +3088,17 @@ void HFLightingAtmosphere::record_pass2a_half_shadow_ao(
 			*p_sv.tile_lists_buf,
 			*p_sv.local_brick_sdf,
 			*p_sv.local_brick_mat,
+			*p_sv.phase_palette_buf,
+			*p_sv.pt_top_grid_buf,
+			*p_sv.pt_coarse_sdf_buf,
+			*p_sv.pt_brick_pool_buf,
 			p_gbuf0_depth,
 			p_gbuf1_normal_curv,
 			p_gbuf2_mat_id,
 			impl->half_shadow_ao,
 			p_u,
-			impl->cached_gpu_eu)
+			impl->cached_gpu_eu,
+			p_ptu)
 			.dispatch(impl->half_w, impl->half_h);
 }
 
@@ -3067,9 +3156,11 @@ void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(
 		Image<uint32_t> &p_gbuf2_mat_id,
 		Image<float> &p_gbuf3a,
 		Image<float> &p_gbuf3b,
+		Image<float> &p_gbuf_pt_overlay,
 		Image<float> &p_in_lit_hdr,
 		Image<float> &p_out_lit_atmo,
 		const HFSpike2Uniforms &p_u,
+		const HFGpuPhaseTreeUniforms &p_ptu,
 		uint32_t p_width,
 		uint32_t p_height) {
 	if (!impl || !impl->ready || !impl->volumetric_quarter) {
@@ -3097,11 +3188,13 @@ void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(
 			p_gbuf2_mat_id,
 			p_gbuf3a,
 			p_gbuf3b,
+			p_gbuf_pt_overlay,
 			p_in_lit_hdr,
 			impl->volumetric_quarter,
 			p_out_lit_atmo,
 			p_u,
-			impl->cached_gpu_eu)
+			impl->cached_gpu_eu,
+			p_ptu)
 			.dispatch(p_width, p_height);
 }
 
@@ -3213,6 +3306,7 @@ void HFLightingAtmosphere::release() noexcept {
 	}
 	impl->sh_cull_lights_tiles.reset();
 	impl->sh_half_shadow_ao.reset();
+	impl->sh_half_shadow_ao_pt.reset();
 	impl->sh_deferred_pbr.reset();
 	impl->sh_volumetric_quarter.reset();
 	impl->sh_transparent_atmo.reset();
@@ -3259,9 +3353,9 @@ void HFLightingAtmosphere::set_lookdev_overrides(const hf::HFLookDevOverridePod 
 hf::HFAtmosphereParamsPod HFLightingAtmosphere::get_resolved_atmosphere(float, uint32_t, float *, hf::HFPostParamsPod *) { return {}; }
 hf::HFGlobalEnvStatePod HFLightingAtmosphere::get_global_env_state() const { return {}; }
 void HFLightingAtmosphere::sync_and_record_light_cull(luisa::compute::CommandList &, const HFSpike2Uniforms &, uint32_t, uint32_t, float, uint32_t) {}
-void HFLightingAtmosphere::record_pass2a_half_shadow_ao(luisa::compute::CommandList &, const hf::HFWorldGpuView &, const hf::HFSceneGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, const HFSpike2Uniforms &, uint32_t, uint32_t) {}
+void HFLightingAtmosphere::record_pass2a_half_shadow_ao(luisa::compute::CommandList &, const hf::HFWorldGpuView &, const hf::HFSceneGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, const HFSpike2Uniforms &, const HFGpuPhaseTreeUniforms &, uint32_t, uint32_t) {}
 void HFLightingAtmosphere::record_pass2b_deferred_pbr(luisa::compute::CommandList &, const hf::HFWorldGpuView &, const hf::HFSceneGpuView &, const hf::HFDeformGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, const HFSpike2Uniforms &, uint32_t, uint32_t) {}
-void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(luisa::compute::CommandList &, const hf::HFWorldGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, const HFSpike2Uniforms &, uint32_t, uint32_t) {}
+void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(luisa::compute::CommandList &, const hf::HFWorldGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, const HFSpike2Uniforms &, const HFGpuPhaseTreeUniforms &, uint32_t, uint32_t) {}
 hf::HFSurfaceSamplePod HFLightingAtmosphere::sample_surface_uv(luisa::compute::Stream &, const hf::HFSceneGpuView &, const hf::HFDeformGpuView &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<uint32_t> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, luisa::compute::Image<float> &, float, float, const HFSpike2Uniforms &) { return {}; }
 luisa::compute::Buffer<HFGpuEnvVolume> *HFLightingAtmosphere::get_env_vols_buffer() noexcept { return nullptr; }
 const HFGpuEnvLightingUniforms &HFLightingAtmosphere::get_cached_env_uniforms() const noexcept {
