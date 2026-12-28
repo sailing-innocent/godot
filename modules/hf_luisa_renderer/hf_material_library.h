@@ -893,6 +893,100 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 		s.albedo = s.albedo * weave_ao * (0.92f + 0.14f * curv);
 		s.normal = perturb_normal_from_grad(geom_nor, make_float3((strand - 0.5f) * 0.16f, 0.0f, (coil - 0.5f) * 0.16f) * hf_w, fwd_r0, fwd_r1, fwd_r2, is_dyn, det_str);
 		s.roughness = clamp(s.roughness + (1.0f - pat) * 0.08f, 0.28f, 0.94f);
+	}
+	$elif (mid == uint(HF_AMAT_STONEWARE_BISQUE)) {
+		// Concept v2 High-Craft MAT_STONEWARE_BISQUE: Fine matte sandy ceramic clay + dark kiln iron-oxide sesame
+		// speckles (铁锈芝麻点) + warm toasted-umber sculptural crevice staining!
+		Float hf_sw = 1.0f / (1.0f + pow(max(pixel_cone, 0.0f) * 115.0f, 1.75f));
+		Float clay_mottle = fbm2_f(sp * (4.2f * det_scale) + make_float3(0.7f, 1.3f, 2.1f));
+		Float fine_grog = lerp(0.5f, noise3_f(sp * (38.0f * det_scale)), hf_sw);
+
+		// Authentic sparse dark iron-oxide sesame flecks baked into stoneware body!
+		Float3 sc_p = sp * (36.0f * det_scale);
+		Float3 sc_cell = floor(sc_p);
+		Float3 sc_f = fract(sc_p) - 0.5f;
+		Float3 sc_h = hash33_f(sc_cell + make_float3(3.1f, 7.7f, 1.9f));
+		Float dot_d = length(sc_f - (sc_h - 0.5f) * 0.62f);
+		Float sesame = smoothstep(0.19f, 0.04f, dot_d) * smoothstep(0.62f, 0.92f, sc_h.z) * hf_sw;
+
+		// Subtle silky-matte fine stoneware sandy micro-grain (gentle! never bumpy walnut wrinkles on faces!)
+		Float e_sw = 0.008f;
+		Float h0_sw = noise3_f(sp * (9.5f * det_scale)) * 0.45f + noise3_f(sp * (42.0f * det_scale)) * (0.55f * hf_sw);
+		Float hx_sw = noise3_f((sp + make_float3(e_sw, 0.0f, 0.0f)) * (9.5f * det_scale)) * 0.45f + noise3_f((sp + make_float3(e_sw, 0.0f, 0.0f)) * (42.0f * det_scale)) * (0.55f * hf_sw);
+		Float hy_sw = noise3_f((sp + make_float3(0.0f, e_sw, 0.0f)) * (9.5f * det_scale)) * 0.45f + noise3_f((sp + make_float3(0.0f, e_sw, 0.0f)) * (42.0f * det_scale)) * (0.55f * hf_sw);
+		Float hz_sw = noise3_f((sp + make_float3(0.0f, 0.0f, e_sw)) * (9.5f * det_scale)) * 0.45f + noise3_f((sp + make_float3(0.0f, 0.0f, e_sw)) * (42.0f * det_scale)) * (0.55f * hf_sw);
+		Float3 g_sw = make_float3(hx_sw - h0_sw, hy_sw - h0_sw, hz_sw - h0_sw) / e_sw;
+		s.normal = perturb_normal_from_grad(geom_nor, g_sw * 0.0085f, fwd_r0, fwd_r1, fwd_r2, is_dyn, det_str);
+
+		// Warm kiln-toasted umber crevice staining + pale chalky convex highlights
+		Float crevice_st = 1.0f - smoothstep(0.18f, 0.50f, curv);
+		Float ridge_lift = smoothstep(0.58f, 0.88f, curv);
+		Float3 base_sw = s.albedo * lerp(0.92f, 1.08f, clay_mottle) * (1.0f + (fine_grog - 0.5f) * 0.07f);
+		base_sw = lerp(base_sw, base_sw * make_float3(0.52f, 0.39f, 0.30f), crevice_st * 0.65f);
+		base_sw *= (1.0f + ridge_lift * 0.06f);
+		base_sw = lerp(base_sw, base_sw * make_float3(0.28f, 0.20f, 0.16f), sesame * 0.72f);
+		s.albedo = base_sw;
+		s.roughness = clamp(s.roughness + (fine_grog - 0.5f) * 0.08f + crevice_st * 0.08f, 0.70f, 0.96f);
+		s.clearcoat = 0.0f;
+	}
+	$elif (mid == uint(HF_AMAT_CRACKLED_GLAZE)) {
+		// Concept v2 High-Craft MAT_CRACKLED_GLAZE: Satin hand-brushed antique stoneware glaze (N1 ivory coat &
+		// ochre-yellow hat!) with subtle glaze pooling, delicate tea-stained hairline craquelure, sparse iron flecks,
+		// and warm antique-umber rim patina along crevices & chipped glaze borders!
+		Float hf_cg = 1.0f / (1.0f + pow(max(pixel_cone, 0.0f) * 110.0f, 1.75f));
+		Float pool_n = fbm2_f(sp * (3.6f * det_scale) + make_float3(2.3f, 0.8f, 5.1f));
+		Float brush_n = noise3_f(make_float3(sp.x * 16.0f, sp.y * 42.0f, sp.z * 16.0f) * det_scale);
+
+		// Delicate antique stoneware hairline craquelure (开片)
+		Float3 vc_cg = voronoi3_edge(sp * (10.5f * det_scale) + make_float3(1.4f, 3.2f, 0.9f));
+		Float crack_line = (1.0f - smoothstep(0.006f, 0.020f, vc_cg.y)) * 0.17f * hf_cg;
+
+		// Subtle iron specks peeking through semi-opaque stoneware glaze
+		Float3 sp_c = sp * (32.0f * det_scale);
+		Float3 sp_h = hash33_f(floor(sp_c) + make_float3(5.2f, 2.7f, 8.1f));
+		Float speck = smoothstep(0.16f, 0.04f, length(fract(sp_c) - 0.5f - (sp_h - 0.5f) * 0.55f)) *
+				smoothstep(0.72f, 0.95f, sp_h.x) * 0.48f * hf_cg;
+
+		// Ultra-soft ceramic glaze undulation (gentle handmade kiln sheen, never noisy!)
+		Float e_cg = 0.012f;
+		Float h0_cg = fbm2_f(sp * (7.5f * det_scale)) + brush_n * (0.10f * hf_cg);
+		Float hx_cg = fbm2_f((sp + make_float3(e_cg, 0.0f, 0.0f)) * (7.5f * det_scale)) + brush_n * (0.10f * hf_cg);
+		Float hy_cg = fbm2_f((sp + make_float3(0.0f, e_cg, 0.0f)) * (7.5f * det_scale)) + brush_n * (0.10f * hf_cg);
+		Float hz_cg = fbm2_f((sp + make_float3(0.0f, 0.0f, e_cg)) * (7.5f * det_scale)) + brush_n * (0.10f * hf_cg);
+		s.normal = perturb_normal_from_grad(geom_nor, make_float3(hx_cg - h0_cg, hy_cg - h0_cg, hz_cg - h0_cg) / e_cg * 0.014f, fwd_r0, fwd_r1, fwd_r2, is_dyn, det_str);
+
+		// Crevice & chipped-glaze border warm tea-umber antique stain (works hand-in-hand with PhaseTree seam_ao!)
+		Float crevice_cg = 1.0f - smoothstep(0.16f, 0.48f, curv);
+		Float rim_thin = smoothstep(0.66f, 0.92f, curv);
+		Float3 gl_col = s.albedo * lerp(0.92f, 1.07f, pool_n);
+		gl_col = lerp(gl_col, gl_col * make_float3(0.54f, 0.41f, 0.29f), crevice_cg * 0.62f);
+		gl_col = lerp(gl_col, gl_col * make_float3(0.86f, 0.74f, 0.60f), rim_thin * 0.24f);
+		gl_col = lerp(gl_col, gl_col * make_float3(0.54f, 0.42f, 0.30f), crack_line);
+		gl_col = lerp(gl_col, gl_col * make_float3(0.32f, 0.23f, 0.17f), speck);
+		s.albedo = gl_col;
+		s.roughness = clamp(s.roughness + (0.5f - pool_n) * 0.10f + crack_line * 0.24f + crevice_cg * 0.14f, 0.24f, 0.85f);
+		s.clearcoat = clamp(s.clearcoat * (1.0f - crevice_cg * 0.65f - crack_line * 0.75f), 0.0f, 0.65f);
+	}
+	$elif (mid == uint(HF_AMAT_HAMMERED_BRONZE)) {
+		// Concept v2 High-Craft MAT_HAMMERED_BRONZE: Hand-hammered Voronoi dimples + oxidized patina hollows + burnished rim!
+		Float hf_br = 1.0f / (1.0f + pow(max(pixel_cone, 0.0f) * 105.0f, 1.75f));
+		Float3 bp_h = sp * (22.0f * det_scale);
+		Float e_b = 0.025f;
+		Float d0_b = voronoi3_edge(bp_h).x;
+		Float dx_b = voronoi3_edge(bp_h + make_float3(e_b, 0.0f, 0.0f)).x;
+		Float dy_b = voronoi3_edge(bp_h + make_float3(0.0f, e_b, 0.0f)).x;
+		Float dz_b = voronoi3_edge(bp_h + make_float3(0.0f, 0.0f, e_b)).x;
+		// Concave peen dimple gradient (dimple center is depressed, rim ridge is raised)
+		Float3 g_peen = make_float3(dx_b - d0_b, dy_b - d0_b, dz_b - d0_b) / e_b;
+		s.normal = perturb_normal_from_grad(geom_nor, g_peen * (0.14f * hf_br), fwd_r0, fwd_r1, fwd_r2, is_dyn, det_str);
+
+		Float patina_n = fbm2_f(sp * (7.5f * det_scale));
+		Float burnish = clamp(smoothstep(0.46f, 0.80f, curv) * 0.72f + smoothstep(0.32f, 0.68f, d0_b) * 0.35f, 0.0f, 1.0f);
+		Float3 dark_pat = md.accent_scale.xyz(); // Oxidized bronze #52391E
+		Float3 bright_br = s.albedo * 1.18f;
+		s.albedo = lerp(dark_pat, bright_br, clamp(burnish * 0.75f + patina_n * 0.32f, 0.0f, 1.0f));
+		s.metallic = lerp(0.68f, 0.94f, burnish);
+		s.roughness = lerp(0.52f, 0.24f, burnish);
 	};
 
 	// Freeze-lock pale crystalline ice crust sheen when entity is frozen solid (wetness>0.30 & thermal<0.28)!
@@ -910,9 +1004,11 @@ inline HFSurfaceBRDF evaluate_material_brdf(
 	return s;
 }
 
-// Wave 1 / Spike 9 · Zero-VRAM-overhead Per-Op Craft Tint application (runs before weather/fire modifier!)
+// Wave 1 / Spike 9 · Zero-VRAM-overhead Per-Op Craft Tint application (preserves procedural stoneware/glaze/bronze micro-detail!)
 inline void apply_craft_tint(
 		luisa::compute::UInt tint_id,
+		luisa::compute::UInt mat_id,
+		const luisa::compute::BufferVar<HFGpuMaterialDesc> &mat_buf,
 		const luisa::compute::BufferVar<HFGpuCraftTintDesc> &tint_buf,
 		HFSurfaceBRDF &io_surf) noexcept {
 	using namespace luisa::compute;
@@ -920,7 +1016,15 @@ inline void apply_craft_tint(
 		Var<HFGpuCraftTintDesc> td = tint_buf.read(tint_id);
 		Float3 tcol = td.albedo_rough.xyz();
 		Float r_mix = clamp(td.mix_emis_metal_cc.x, 0.0f, 1.0f);
-		io_surf.albedo = lerp(io_surf.albedo * tcol, tcol, r_mix);
+		// Recover procedural detail ratio (speckles, craquelure, kiln mottling, crevice staining) relative to base material albedo!
+		Float3 base_alb = mat_buf.read(min(mat_id, kMaxMaterials - 1u)).albedo_rough.xyz();
+		Float ref_luma = dot(base_alb, make_float3(0.299f, 0.587f, 0.114f));
+		Float cur_luma = dot(io_surf.albedo, make_float3(0.299f, 0.587f, 0.114f));
+		Float luma_mod = ite(ref_luma > 0.025f, clamp(cur_luma / max(ref_luma, 0.025f), 0.34f, 1.48f), 1.0f);
+		Float3 ch_mod = clamp(io_surf.albedo / max(base_alb, make_float3(0.04f)), make_float3(0.40f), make_float3(1.45f));
+		Float min_base = min(base_alb.x, min(base_alb.y, base_alb.z));
+		Float3 detail_mod = ite(min_base > 0.04f, lerp(make_float3(luma_mod), ch_mod, 0.58f), make_float3(luma_mod));
+		io_surf.albedo = lerp(io_surf.albedo * tcol, tcol * detail_mod, r_mix);
 		io_surf.roughness = clamp(io_surf.roughness + td.albedo_rough.w, 0.04f, 0.98f);
 		io_surf.metallic = clamp(io_surf.metallic + td.mix_emis_metal_cc.z, 0.0f, 1.0f);
 		io_surf.clearcoat = clamp(io_surf.clearcoat + td.mix_emis_metal_cc.w, 0.0f, 1.0f);

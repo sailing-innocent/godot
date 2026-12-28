@@ -32,6 +32,7 @@ uint32_t parse_sdf_op_code(const std::string &p_name) {
 	if (s == "SPLINE_RIBBON" || s == "RIBBON") return HF_OP_SPLINE_RIBBON;
 	if (s == "ARCH_VAULT" || s == "ARCH" || s == "VAULT") return HF_OP_ARCH_VAULT;
 	if (s == "CYLINDER" || s == "CYL") return HF_OP_CYLINDER;
+	if (s == "HOLLOW_BELL" || s == "BELL_SKIRT" || s == "ROBE_BELL" || s == "BELL") return HF_OP_HOLLOW_BELL;
 	if (s == "ASYM_WARP" || s == "WARP") return HF_OP_ASYM_WARP;
 	if (s == "THUMB_INDENT" || s == "INDENT") return HF_OP_THUMB_INDENT;
 	if (s == "CLAY_ROUND" || s == "ROUND") return HF_OP_CLAY_ROUND;
@@ -47,8 +48,9 @@ uint32_t parse_sdf_op_code(const std::string &p_name) {
 	if (s == "PT_PUSH" || s == "PUSH_PHASE") return HF_OP_PT_PUSH;
 	if (s == "PT_POP_OVER" || s == "POP_OVER") return HF_OP_PT_POP_OVER;
 	if (s == "PT_POP_UNDER" || s == "POP_UNDER") return HF_OP_PT_POP_UNDER;
-	if (s == "PT_VORONOI_CHIP" || s == "VORONOI_CHIP" || s == "PT_KINTSUGI_VEINS") return HF_OP_PT_VORONOI_CHIP;
+	if (s == "PT_VORONOI_CHIP" || s == "VORONOI_CHIP" || s == "PT_KINTSUGI_VEINS" || s == "PT_GLAZE_FLAKE") return HF_OP_PT_VORONOI_CHIP;
 	if (s == "PT_DRIP_MASK" || s == "DRIP_MASK") return HF_OP_PT_DRIP_MASK;
+	if (s == "PT_BOUND_SKIP" || s == "BOUND_SKIP") return HF_OP_PT_BOUND_SKIP;
 	return HF_OP_SPHERE;
 }
 
@@ -92,6 +94,9 @@ uint32_t parse_asset_mat_id(const std::string &p_name) {
 	if (s == "MAT_GLOWING_EMBERS_KILN" || s == "GLOWING_EMBERS" || s == "KILN_EMBERS" || s == "EMBERS") return HF_AMAT_GLOWING_EMBERS_KILN;
 	if (s == "MAT_TERRACOTTA_PAVING" || s == "TERRACOTTA_PAVING" || s == "PAVING") return HF_AMAT_TERRACOTTA_PAVING;
 	if (s == "MAT_WOVEN_CRAFT" || s == "WOVEN_CRAFT" || s == "WOVEN") return HF_AMAT_WOVEN_CRAFT;
+	if (s == "MAT_STONEWARE_BISQUE" || s == "STONEWARE_BISQUE" || s == "STONEWARE" || s == "BISQUE") return HF_AMAT_STONEWARE_BISQUE;
+	if (s == "MAT_CRACKLED_GLAZE" || s == "CRACKLED_GLAZE" || s == "STONEWARE_GLAZE" || s == "SATIN_GLAZE") return HF_AMAT_CRACKLED_GLAZE;
+	if (s == "MAT_HAMMERED_BRONZE" || s == "HAMMERED_BRONZE" || s == "BRONZE") return HF_AMAT_HAMMERED_BRONZE;
 	return HF_AMAT_LIVE_CLAY;
 }
 
@@ -99,8 +104,9 @@ uint32_t parse_sdf_backend_mode(const std::string &p_name) {
 	std::string s = to_upper_ascii(p_name);
 	if (s == "LEGACY" || s == "SCALAR" || s == "V1" || s == "0") return HF_SDF_BACKEND_LEGACY;
 	if (s == "PHASETREE_ANALYTIC" || s == "PHASETREE-ANALYTIC" || s == "ANALYTIC" || s == "PT_ANALYTIC" || s == "1") return HF_SDF_BACKEND_PHASETREE_ANALYTIC;
-	if (s == "PHASETREE_BRICK" || s == "PHASETREE-BRICK" || s == "PHASETREE" || s == "PHASEBRICK" || s == "BRICK" || s == "PT_BRICK" || s == "2") return HF_SDF_BACKEND_PHASETREE_BRICK;
-	return HF_SDF_BACKEND_PHASETREE_BRICK;
+	if (s == "PHASETREE_BRICK" || s == "PHASETREE-BRICK" || s == "PHASEBRICK" || s == "BRICK" || s == "PT_BRICK" || s == "2") return HF_SDF_BACKEND_PHASETREE_BRICK;
+	if (s == "PHASETREE_HYBRID" || s == "PHASETREE-HYBRID" || s == "PHASETREE" || s == "HYBRID" || s == "PT_HYBRID" || s == "3") return HF_SDF_BACKEND_PHASETREE_HYBRID;
+	return HF_SDF_BACKEND_PHASETREE_HYBRID;
 }
 
 const char *sdf_backend_mode_name(uint32_t p_mode) {
@@ -110,8 +116,10 @@ const char *sdf_backend_mode_name(uint32_t p_mode) {
 		case HF_SDF_BACKEND_PHASETREE_ANALYTIC:
 			return "phasetree_analytic";
 		case HF_SDF_BACKEND_PHASETREE_BRICK:
-		default:
 			return "phasetree_brick";
+		case HF_SDF_BACKEND_PHASETREE_HYBRID:
+		default:
+			return "phasetree_hybrid";
 	}
 }
 

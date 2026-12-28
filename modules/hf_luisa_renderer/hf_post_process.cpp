@@ -376,7 +376,7 @@ bool HFPostProcess::initialize(Device &p_device, double *r_compile_ms) {
 		Float curv = nc.w;
 		Float3 pos = lp_steps.xyz();
 		UInt packed_mat = in_mat_id.read(px).x;
-		UInt hit_c = (packed_mat >> 16u) & 0xFu;
+		UInt hit_c = (packed_mat >> 16u) & 3u;
 		Float lambert = 0.35f + 0.65f * clamp(dot(nor, normalize(make_float3(0.55f, 0.62f, 0.56f))), 0.0f, 1.0f);
 
 		$if (debug_view == uint(HF_S2_DEBUG_ENTITY_ID)) {

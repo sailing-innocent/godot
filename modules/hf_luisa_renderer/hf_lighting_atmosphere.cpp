@@ -566,7 +566,54 @@ std::array<HFMaterialDescPod, kMaxMaterials> make_default_material_library() {
 		m.detail_scale = 1.0f;
 		m.detail_strength = 1.0f;
 	}
-	for (uint32_t i = 18u; i < kMaxMaterials; ++i) {
+	// 18: MAT_STONEWARE_BISQUE (Fine matte sandy stoneware terracotta + dark kiln iron-oxide sesame speckles)
+	{
+		HFMaterialDescPod &m = lib[HF_AMAT_STONEWARE_BISQUE];
+		set_srgb(m.albedo, 0xCEAC89);
+		set_srgb(m.accent_color, 0x6E4C36);
+		set_srgb(m.sss_color, 0xE29265);
+		m.roughness = 0.87f;
+		m.metallic = 0.0f;
+		m.clearcoat = 0.0f;
+		m.clearcoat_roughness = 0.25f;
+		m.porosity = 0.92f;
+		m.sss_strength = 0.24f;
+		m.wet_albedo_scale = 0.56f;
+		m.detail_scale = 1.0f;
+		m.detail_strength = 0.90f;
+	}
+	// 19: MAT_CRACKLED_GLAZE (Hand-brushed satin antique stoneware glaze + fine hairline craquelure + umber chip rim patina)
+	{
+		HFMaterialDescPod &m = lib[HF_AMAT_CRACKLED_GLAZE];
+		set_srgb(m.albedo, 0xEAE1D0);
+		set_srgb(m.accent_color, 0x8F6D48);
+		set_srgb(m.sss_color, 0xF0DFC6);
+		m.roughness = 0.44f;
+		m.metallic = 0.0f;
+		m.clearcoat = 0.34f;
+		m.clearcoat_roughness = 0.28f;
+		m.porosity = 0.08f;
+		m.sss_strength = 0.14f;
+		m.wet_albedo_scale = 0.92f;
+		m.detail_scale = 1.0f;
+		m.detail_strength = 0.85f;
+	}
+	// 20: MAT_HAMMERED_BRONZE (Hand-hammered dimpled ritual bronze gong + oxidized hollows + burnished rim)
+	{
+		HFMaterialDescPod &m = lib[HF_AMAT_HAMMERED_BRONZE];
+		set_srgb(m.albedo, 0xBE8C42);
+		set_srgb(m.accent_color, 0x4E371C);
+		m.roughness = 0.34f;
+		m.metallic = 0.88f;
+		m.clearcoat = 0.06f;
+		m.clearcoat_roughness = 0.24f;
+		m.porosity = 0.0f;
+		m.sss_strength = 0.0f;
+		m.wet_albedo_scale = 1.0f;
+		m.detail_scale = 1.0f;
+		m.detail_strength = 1.0f;
+	}
+	for (uint32_t i = 21u; i < kMaxMaterials; ++i) {
 		lib[i] = lib[HF_AMAT_LIVE_CLAY];
 	}
 	return lib;
@@ -803,6 +850,41 @@ HFAtmosphereParamsPod make_atmosphere_preset(uint32_t p_preset_id, HFGlobalEnvSt
 			p.vignette = 0.12f;
 			break;
 		}
+		case HF_ATMO_CLAY_STUDIO: {
+			// Bright warm-ivory ceramic figurine museum photography studio (Concept v2 N1/N2/H1 tabletop look!)
+			a.key_dir[0] = -0.52f; a.key_dir[1] = 0.72f; a.key_dir[2] = 0.46f; normalize3(a.key_dir);
+			a.key_intensity = 2.05f;
+			set_srgb(a.key_color, 0xFFF7EB);
+			set_srgb(a.sky_zenith, 0xF3ECE3);
+			set_srgb(a.sky_horizon, 0xF7F1E9);
+			set_srgb(a.sky_ground, 0xE5D9C9);
+			a.ambient_intensity = 0.80f;
+			set_srgb(a.fog_color, 0xF5EFE6);
+			a.fog_density = 0.0005f;
+			a.fog_height_falloff = 0.04f;
+			a.fog_start_dist = 42.0f;
+			a.far_silhouette_preserve = 0.90f;
+			a.godray_strength = 0.0f;
+			a.starsea_intensity = 0.0f;
+			a.night_rim_floor = 0.05f;
+			a.shadow_softness = 3.2f;
+			a.ao_strength = 0.76f;
+
+			e.time_of_day_hours = 13.5f;
+			e.rain_intensity = 0.0f;
+			e.snow_intensity = 0.0f;
+			e.ambient_temp = 0.52f;
+
+			p.exposure = 0.90f;
+			p.bloom_strength = 0.04f;
+			p.bloom_threshold = 1.85f;
+			p.dof_strength = 0.0f;
+			p.saturation = 1.04f;
+			p.contrast = 1.04f;
+			p.vignette = 0.04f;
+			p.agx_shoulder = 1.15f;
+			break;
+		}
 		case HF_ATMO_ACT1_SUNSET:
 		default: {
 			// Wave 1 ENV_ACT1_SUNSET: Crisp golden-hour 22 deg sunset (#FFA85A) + cool slate sky fill + clear foreground (fog_start=17.5m)!
@@ -864,6 +946,7 @@ uint32_t parse_atmosphere_preset_id(const std::string &p_name) {
 	if (s == "ENV_ACT3_CLEANROOM" || s == "ACT3_CLEANROOM" || s == "CLEANROOM") return HF_ATMO_ACT3_CLEANROOM;
 	if (s == "ENV_FINALE_STARSEA" || s == "FINALE_STARSEA" || s == "STARSEA" || s == "FINALE") return HF_ATMO_FINALE_STARSEA;
 	if (s == "ENV_STUDIO_LOOKDEV" || s == "STUDIO" || s == "LOOKDEV") return HF_ATMO_STUDIO_LOOKDEV;
+	if (s == "ENV_CLAY_STUDIO" || s == "CLAY_STUDIO" || s == "CERAMIC_STUDIO" || s == "MUSEUM_STUDIO") return HF_ATMO_CLAY_STUDIO;
 	return HF_ATMO_ACT1_SUNSET;
 }
 
@@ -876,6 +959,7 @@ const char *atmosphere_preset_name(uint32_t p_preset_id) {
 		case HF_ATMO_ACT3_CLEANROOM: return "ENV_ACT3_CLEANROOM";
 		case HF_ATMO_FINALE_STARSEA: return "ENV_FINALE_STARSEA";
 		case HF_ATMO_STUDIO_LOOKDEV: return "ENV_STUDIO_LOOKDEV";
+		case HF_ATMO_CLAY_STUDIO: return "ENV_CLAY_STUDIO";
 		default: return "ENV_ACT1_SUNSET";
 	}
 }
@@ -1305,7 +1389,7 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 
 		Float3 nor = normalize(in_normal_curv.read(px).xyz());
 		UInt packed_mat = in_mat_id.read(px).x;
-		UInt hit_c = (packed_mat >> 16u) & 0xFu;
+		UInt hit_c = (packed_mat >> 16u) & 3u;
 
 		Float3 lig_dir = normalize(eu.key_dir_int.xyz());
 		Float softness = max(eu.key_col_soft.w, 1.5f);
@@ -1566,8 +1650,8 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 
 		UInt packed_mat = in_mat_id.read(px).x;
 		UInt mat_id = packed_mat & 0xFFu;
-		UInt tint_id = (packed_mat >> 8u) & 0x7Fu;
-		UInt hit_c = (packed_mat >> 16u) & 0xFu;
+		UInt tint_id = ((packed_mat >> 8u) & 0x7Fu) | (((packed_mat >> 19u) & 1u) << 7u);
+		UInt hit_c = (packed_mat >> 16u) & 3u;
 		UInt palette_idx = (packed_mat >> 20u) & 0xFFu;
 		UInt mat_flags = (packed_mat >> 28u) & 0xFu;
 		Bool is_dyn = (mat_flags & 8u) != 0u;
@@ -1655,8 +1739,21 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 				dry_in, shell_in, kint_glow, g3a.y, sm_12fps, mat_buf,
 				ent_fp_phase, kint_wave, ck0, ck1, ck_cnt, freeze_r, pixel_cone);
 
-		// Wave 1: Zero-VRAM-overhead Per-Op Craft Tint (gbuf2_mat_id[8..14] -> 128-slot color/roughness palette)
-		mat_lib::apply_craft_tint(tint_id, craft_tint_buf_in, surf);
+		// Wave 1: Zero-VRAM-overhead Per-Op Craft Tint (8-bit 256-slot palette preserving stoneware/glaze/bronze micro-detail!)
+		mat_lib::apply_craft_tint(tint_id, mat_id, mat_buf, craft_tint_buf_in, surf);
+
+		// Seamless warm-ivory museum photography tabletop sweep when ENV_CLAY_STUDIO is active!
+		$if (!is_dyn & mat_id == uint(HF_AMAT_FACTORY_STONE) & eu.wave1_fog_vfx.z > 0.5f) {
+			Float r_tab = length(pos.xz());
+			surf.albedo = make_float3(0.92f, 0.86f, 0.79f);
+			surf.roughness = 0.94f;
+			surf.metallic = 0.0f;
+			surf.clearcoat = 0.0f;
+			surf.normal = geom_nor;
+			// Match lit tabletop sweep smoothly into bright cyclorama horizon beyond 4m!
+			Float cyc_blend = smoothstep(3.8f, 11.5f, r_tab);
+			surf.emissive += eu.sky_hor_ao.xyz() * (cyc_blend * 0.38f);
+		};
 
 		mat_lib::apply_env_material_modifier(
 				pos, geom_nor, view_dir, eff_time,
@@ -1981,56 +2078,62 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 				lerp(sky_h, sky_z, pow(up, 0.58f)),
 				lerp(sky_h, sky_g, clamp(-rd.y * 3.5f, 0.0f, 1.0f)));
 
-		// Mie Sun / Moon halo + soft disc
-		Float sun_cos = clamp(dot(rd, key_dir), 0.0f, 1.0f);
-		Float halo = pow(sun_cos, 10.0f) * 0.42f + pow(sun_cos, 160.0f) * 1.85f;
-		sky += eu.key_col_soft.xyz() * (halo * clamp(eu.key_dir_int.w * 0.35f, 0.15f, 1.2f) * (1.0f - eu.env_rain_snow_temp.x * 0.75f));
+		// Pure serene warm-ivory studio cyclorama sweep when ENV_CLAY_STUDIO is active (luminance-matched to lit tabletop!)
+		$if (eu.wave1_fog_vfx.z > 0.5f) {
+			sky *= 1.48f;
+		}
+		$else {
+			// Mie Sun / Moon halo + soft disc
+			Float sun_cos = clamp(dot(rd, key_dir), 0.0f, 1.0f);
+			Float halo = pow(sun_cos, 10.0f) * 0.42f + pow(sun_cos, 160.0f) * 1.85f;
+			sky += eu.key_col_soft.xyz() * (halo * clamp(eu.key_dir_int.w * 0.35f, 0.15f, 1.2f) * (1.0f - eu.env_rain_snow_temp.x * 0.75f));
 
-		// Soft drifting sky clouds (above horizon)
-		$if (rd.y > 0.02f) {
-			Float2 cloud_uv = rd.xz() / (rd.y + 0.22f) * 0.55f + make_float2(t_sec * 0.015f, t_sec * 0.008f);
-			Float cn = mat_lib::fbm2_f(make_float3(cloud_uv.x * 2.2f, 1.5f, cloud_uv.y * 2.2f));
-			Float c_mask = smoothstep(0.42f, 0.82f, cn) * smoothstep(0.02f, 0.22f, rd.y) * (1.0f - star_int * 0.65f);
-			Float3 c_col = lerp(sky_h * 1.15f, eu.key_col_soft.xyz() * 0.95f, pow(sun_cos, 3.0f) * 0.65f);
-			sky = lerp(sky, c_col, c_mask * 0.55f);
-		};
+			// Soft drifting sky clouds (above horizon)
+			$if (rd.y > 0.02f) {
+				Float2 cloud_uv = rd.xz() / (rd.y + 0.22f) * 0.55f + make_float2(t_sec * 0.015f, t_sec * 0.008f);
+				Float cn = mat_lib::fbm2_f(make_float3(cloud_uv.x * 2.2f, 1.5f, cloud_uv.y * 2.2f));
+				Float c_mask = smoothstep(0.42f, 0.82f, cn) * smoothstep(0.02f, 0.22f, rd.y) * (1.0f - star_int * 0.65f);
+				Float3 c_col = lerp(sky_h * 1.15f, eu.key_col_soft.xyz() * 0.95f, pow(sun_cos, 3.0f) * 0.65f);
+				sky = lerp(sky, c_col, c_mask * 0.55f);
+			};
 
-		// Finale / S-03 Kiln Rim Horizon Cloud Sea (soft golden-rose billowing clouds along horizon)
-		$if (csea_str > 0.05f) {
-			Float band = exp(-abs(rd.y + 0.02f) * 11.0f);
-			Float2 cs_uv = make_float2(atan2(rd.z, rd.x) * 2.4f + t_sec * 0.02f, rd.y * 8.0f);
-			Float cs_n = mat_lib::fbm2_f(make_float3(cs_uv.x, cs_uv.y, 3.1f));
-			Float3 cs_col = lerp(make_float3(0.68f, 0.36f, 0.44f), make_float3(1.18f, 0.78f, 0.48f), smoothstep(0.35f, 0.85f, cs_n));
-			sky = lerp(sky, cs_col, band * smoothstep(0.25f, 0.78f, cs_n) * csea_str * 0.88f);
-		};
+			// Finale / S-03 Kiln Rim Horizon Cloud Sea (soft golden-rose billowing clouds along horizon)
+			$if (csea_str > 0.05f) {
+				Float band = exp(-abs(rd.y + 0.02f) * 11.0f);
+				Float2 cs_uv = make_float2(atan2(rd.z, rd.x) * 2.4f + t_sec * 0.02f, rd.y * 8.0f);
+				Float cs_n = mat_lib::fbm2_f(make_float3(cs_uv.x, cs_uv.y, 3.1f));
+				Float3 cs_col = lerp(make_float3(0.68f, 0.36f, 0.44f), make_float3(1.18f, 0.78f, 0.48f), smoothstep(0.35f, 0.85f, cs_n));
+				sky = lerp(sky, cs_col, band * smoothstep(0.25f, 0.78f, cs_n) * csea_str * 0.88f);
+			};
 
-		// Multi-Layer Anti-Flicker Deep-Space Starsea & Nebula (Night 23:30 & ENV_FINALE_STARSEA!)
-		$if (star_int > 0.02f & rd.y > -0.08f) {
-			Float horizon_fade = smoothstep(-0.04f, 0.16f, rd.y);
-			// Deep nebula silk band
-			Float neb_n = mat_lib::fbm2_f(rd * 3.4f + make_float3(1.2f, 0.5f, 2.7f));
-			Float neb_m = smoothstep(0.45f, 0.88f, neb_n) * horizon_fade * star_int;
-			Float3 neb_col = lerp(make_float3(0.06f, 0.12f, 0.32f), make_float3(0.26f, 0.14f, 0.38f), neb_n);
-			sky += neb_col * (neb_m * 0.65f);
+			// Multi-Layer Anti-Flicker Deep-Space Starsea & Nebula (Night 23:30 & ENV_FINALE_STARSEA!)
+			$if (star_int > 0.02f & rd.y > -0.08f) {
+				Float horizon_fade = smoothstep(-0.04f, 0.16f, rd.y);
+				// Deep nebula silk band
+				Float neb_n = mat_lib::fbm2_f(rd * 3.4f + make_float3(1.2f, 0.5f, 2.7f));
+				Float neb_m = smoothstep(0.45f, 0.88f, neb_n) * horizon_fade * star_int;
+				Float3 neb_col = lerp(make_float3(0.06f, 0.12f, 0.32f), make_float3(0.26f, 0.14f, 0.38f), neb_n);
+				sky += neb_col * (neb_m * 0.65f);
 
-			// 2 angular star layers (spherical cell-centered Gaussian dots -> 0 aliasing / anti-flicker!)
-			Float3 d_s1 = rd * 135.0f;
-			Float3 c1 = floor(d_s1);
-			Float3 f1 = fract(d_s1) - 0.5f;
-			Float3 h1 = mat_lib::hash33_f(c1);
-			Float sd1 = length(f1 - (h1 - 0.5f) * 0.65f);
-			Float bright1 = smoothstep(0.22f, 0.03f, sd1) * smoothstep(0.76f, 0.98f, h1.x);
-			Float twink1 = 0.78f + 0.22f * sin(t_sec * (1.8f + h1.y * 2.5f) + h1.z * 31.0f);
-			Float3 scol1 = lerp(make_float3(0.72f, 0.84f, 1.0f), make_float3(1.0f, 0.86f, 0.64f), h1.z);
+				// 2 angular star layers (spherical cell-centered Gaussian dots -> 0 aliasing / anti-flicker!)
+				Float3 d_s1 = rd * 135.0f;
+				Float3 c1 = floor(d_s1);
+				Float3 f1 = fract(d_s1) - 0.5f;
+				Float3 h1 = mat_lib::hash33_f(c1);
+				Float sd1 = length(f1 - (h1 - 0.5f) * 0.65f);
+				Float bright1 = smoothstep(0.22f, 0.03f, sd1) * smoothstep(0.76f, 0.98f, h1.x);
+				Float twink1 = 0.78f + 0.22f * sin(t_sec * (1.8f + h1.y * 2.5f) + h1.z * 31.0f);
+				Float3 scol1 = lerp(make_float3(0.72f, 0.84f, 1.0f), make_float3(1.0f, 0.86f, 0.64f), h1.z);
 
-			Float3 d_s2 = rd * 240.0f;
-			Float3 c2 = floor(d_s2);
-			Float3 f2 = fract(d_s2) - 0.5f;
-			Float3 h2 = mat_lib::hash33_f(c2 + 19.7f);
-			Float sd2 = length(f2 - (h2 - 0.5f) * 0.65f);
-			Float bright2 = smoothstep(0.20f, 0.04f, sd2) * smoothstep(0.84f, 0.99f, h2.x);
+				Float3 d_s2 = rd * 240.0f;
+				Float3 c2 = floor(d_s2);
+				Float3 f2 = fract(d_s2) - 0.5f;
+				Float3 h2 = mat_lib::hash33_f(c2 + 19.7f);
+				Float sd2 = length(f2 - (h2 - 0.5f) * 0.65f);
+				Float bright2 = smoothstep(0.20f, 0.04f, sd2) * smoothstep(0.84f, 0.99f, h2.x);
 
-			sky += (scol1 * (bright1 * twink1 * 2.4f) + make_float3(0.82f, 0.88f, 1.0f) * (bright2 * 1.15f)) * (horizon_fade * star_int);
+				sky += (scol1 * (bright1 * twink1 * 2.4f) + make_float3(0.82f, 0.88f, 1.0f) * (bright2 * 1.15f)) * (horizon_fade * star_int);
+			};
 		};
 
 		return max(sky, make_float3(0.0f));
@@ -3045,7 +3148,8 @@ void HFLightingAtmosphere::sync_and_record_light_cull(
 	uint32_t ld_flags = (ld_copy.enabled ? 1u : 0u) | (ld_copy.stop_motion_12fps ? 2u : 0u) | (env_copy.use_time_of_day ? 4u : 0u);
 	eu.lookdev_pcov_pal_lt_sm = make_float4(ld_copy.paint_cover_bias, uint_to_float_bits_la(ld_copy.paint_palette), atmo.storm_lightning, uint_to_float_bits_la(ld_flags));
 	eu.counts_flags = make_uint4(l_cnt, v_cnt, tx, ty);
-	eu.wave1_fog_vfx = make_float4(std::max(atmo.fog_start_dist, 0.0f), uint_to_float_bits_la(a_cnt), 0.0f, 0.0f);
+	float clay_studio_flag = (atmo.preset_id == HF_ATMO_CLAY_STUDIO) ? 1.0f : 0.0f;
+	eu.wave1_fog_vfx = make_float4(std::max(atmo.fog_start_dist, 0.0f), uint_to_float_bits_la(a_cnt), clay_studio_flag, 0.0f);
 	impl->cached_gpu_eu = eu;
 
 	p_cmd_list << (*impl->sh_cull_lights_tiles)(

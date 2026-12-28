@@ -176,7 +176,7 @@ struct HFSpike2Params {
 	uint32_t scene_variant = 0u; // 0 = TS-02 160m wasteland
 
 	// PhaseTree Multiphase SDF backend & live A/B comparison controls (feat/phasetree-sdf)
-	uint32_t sdf_backend = 2u;     // 0=legacy scalar, 1=phasetree_analytic, 2=phasetree_brick (Sparse 64^3 Top-2)
+	uint32_t sdf_backend = 3u;     // 0=legacy scalar, 1=phasetree_analytic, 2=phasetree_brick (64^3), 3=phasetree_hybrid (Brick+Exact narrow band)
 	uint32_t pt_flags = 3u;        // bit 0 = refract_enabled, bit 1 = cross_phase_shading
 	float compare_split_x = 0.0f;  // 0.0 = off; (0..1) = live split screen (left=Legacy Scalar, right=PhaseTree)
 };

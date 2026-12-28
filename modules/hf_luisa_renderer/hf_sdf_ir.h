@@ -11,8 +11,8 @@
 namespace hf {
 
 static constexpr uint32_t kMaxBlueprints = 256u;
-static constexpr uint32_t kMaxSdfOps = 32768u;
-static constexpr uint32_t kMaxOpsPerBlueprint = 256u;
+static constexpr uint32_t kMaxSdfOps = 65536u;
+static constexpr uint32_t kMaxOpsPerBlueprint = 384u;
 static constexpr uint32_t kMaxDynamicInstances = 4096u;
 static constexpr uint32_t kMaxLocalBrickSlots = 64u;
 static constexpr uint32_t kLocalBrickDim = 32u;
@@ -33,7 +33,8 @@ static constexpr uint32_t kMaxPtPoolBricks = 4096u;    // 4096 * 1000 * 8B = 32.
 enum HFSdfBackendMode : uint32_t {
 	HF_SDF_BACKEND_LEGACY = 0u,             // Classic HF-DSL v1 Scalar SDF + 32^3 LocalBrick (baseline parity)
 	HF_SDF_BACKEND_PHASETREE_ANALYTIC = 1u, // Exact 1-Lipschitz Phase8 Analytic evaluation + Legacy compat
-	HF_SDF_BACKEND_PHASETREE_BRICK = 2u,    // Exact Phase8 + Sparse 64^3 Top-2 PhaseBrick auto-cache (default)
+	HF_SDF_BACKEND_PHASETREE_BRICK = 2u,    // Exact Phase8 + Sparse 64^3 Top-2 PhaseBrick auto-cache
+	HF_SDF_BACKEND_PHASETREE_HYBRID = 3u,   // Sparse 64^3 PhaseBrick empty-skip + Exact narrow-band Phase8 surface & normal (default)
 };
 
 // PhaseTree blueprint flags packed into HFGpuBlueprintDesc::brick_meta.z
@@ -71,6 +72,7 @@ enum HFSdfOpCode : uint32_t {
 	HF_OP_SPLINE_RIBBON = 9u,   // Flattened/twisted quadratic Bezier ribbon (clay hair tufts, scarves, lapel folds)
 	HF_OP_ARCH_VAULT = 10u,     // Parametric arched brick vault / kiln doorway
 	HF_OP_CYLINDER = 11u,       // Exact 1-Lipschitz capped cylinder (top hats, bowls, glass spindles)
+	HF_OP_HOLLOW_BELL = 12u,    // Parametric concave-flared pleated ceramic bell skirt / sleeve / brim
 
 	// Hand-sculpted anti-plasticity & domain modifiers
 	HF_OP_ASYM_WARP = 16u,
@@ -90,8 +92,9 @@ enum HFSdfOpCode : uint32_t {
 	HF_OP_PT_PUSH = 37u,           // Push active Phase8 onto register stack (depth 3)
 	HF_OP_PT_POP_OVER = 38u,       // Pop parent A; cur = Over(A, cur)
 	HF_OP_PT_POP_UNDER = 39u,      // Pop parent A; cur = Under(A, cur)
-	HF_OP_PT_VORONOI_CHIP = 40u,   // 3D Voronoi organic glaze chip (PhaseDiff) or Kintsugi veins (Change)
+	HF_OP_PT_VORONOI_CHIP = 40u,   // 3D Voronoi organic glaze chip / fBm flake (PhaseDiff) or Kintsugi veins (Change)
 	HF_OP_PT_DRIP_MASK = 41u,      // Gravity-warped wavy lacquer drip skirt trim on target phase
+	HF_OP_PT_BOUND_SKIP = 42u,     // 1-Lipschitz bounding sphere early-out for hierarchical anatomical part groups
 };
 
 // HF-DSL v1/v2 CSG & PhaseTree Combine Operators
@@ -136,6 +139,10 @@ enum HFAssetMatId : uint32_t {
 	HF_AMAT_GLOWING_EMBERS_KILN = 15u, // 3D charred kiln charcoal chunks + deep incandescent orange-gold ember bed
 	HF_AMAT_TERRACOTTA_PAVING = 16u,   // Hand-sculpted terracotta plaza / radial stone brick paving
 	HF_AMAT_WOVEN_CRAFT = 17u,         // Interlaced bamboo/straw/clay-cloth woven micro-relief
+	// Concept v2 High-Craft Artisan Ceramic / Stoneware / Bronze Expansion
+	HF_AMAT_STONEWARE_BISQUE = 18u,    // Fine matte sandy stoneware terracotta + kiln iron-oxide sesame speckles + umber crevice patina
+	HF_AMAT_CRACKLED_GLAZE = 19u,      // Hand-brushed satin antique stoneware glaze + fine hairline craquelure + warm brown rim/chip patina
+	HF_AMAT_HAMMERED_BRONZE = 20u,     // Hand-hammered Voronoi dimpled ritual bronze + oxidized valleys + burnished golden rim wear
 };
 
 // Pure host POD for one compiled SDF IR instruction (matches GPU HFGpuSdfOp 1-to-1)
@@ -165,7 +172,7 @@ struct HFBlueprintPod {
 	bool is_phasetree = false;
 	bool has_transparent_phase = false;
 	uint32_t default_mat_id = HF_AMAT_LIVE_CLAY;
-	// Up to 8 logical phases -> packed (mat_id & 0xFF) | ((tint_id & 0x7F) << 8) | ((phase_flags & 0xFF) << 16)
+	// Up to 8 logical phases -> packed (mat_id & 0xFF) | ((tint_id & 0xFF) << 8) | ((phase_flags & 0xFF) << 16)
 	std::array<uint32_t, kMaxPhaseSlots> phase_palette = {
 		HF_AMAT_LIVE_CLAY, HF_AMAT_GLOSS_LACQUER, HF_AMAT_KINTSUGI_CLAY, HF_AMAT_PORCELAIN,
 		HF_AMAT_GLASS_CONDUIT, HF_AMAT_WASTELAND_EARTH, HF_AMAT_GLOWING_EMBERS_KILN, HF_AMAT_IRON_BRASS

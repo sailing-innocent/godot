@@ -305,7 +305,7 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 			if ((pflags & (hf::kPtPhaseFlagGlass | hf::kPtPhaseFlagWater)) != 0u) {
 				r_bp.has_transparent_phase = true;
 			}
-			r_bp.phase_palette[static_cast<size_t>(pi)] = (mat_id & 0xFFu) | ((tint_id & 0x7Fu) << 8u) | ((pflags & 0xFFu) << 16u);
+			r_bp.phase_palette[static_cast<size_t>(pi)] = (mat_id & 0xFFu) | ((tint_id & 0xFFu) << 8u) | ((pflags & 0xFFu) << 16u);
 		}
 	}
 
@@ -396,14 +396,14 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 		} else if (od.has("mat_id")) {
 			op.mat_id = parse_variant_mat_id(od["mat_id"], r_bp.default_mat_id);
 		}
-		// Wave 1 Per-Op Craft Tint: pack 7-bit tint_id (1..127) into op.mat_id[8..14]
+		// Wave 1 Per-Op Craft Tint: pack 8-bit tint_id (1..255) into op.mat_id[8..15]
 		if (od.has("tint_id")) {
 			uint32_t tid = static_cast<uint32_t>(CLAMP(int(od["tint_id"]), 0, int(hf::kMaxCraftTints) - 1));
-			op.mat_id = (op.mat_id & 0xFFu) | ((tid & 0x7Fu) << 8u);
+			op.mat_id = (op.mat_id & 0xFFu) | ((tid & 0xFFu) << 8u);
 		} else if (p_tint_fn != nullptr && (od.has("tint") || od.has("rough_bias") || od.has("emissive_boost") || od.has("metallic_bias") || od.has("clearcoat_bias"))) {
 			uint32_t tid = p_tint_fn(p_tint_ctx, od);
 			if (tid > 0u) {
-				op.mat_id = (op.mat_id & 0xFFu) | ((tid & 0x7Fu) << 8u);
+				op.mat_id = (op.mat_id & 0xFFu) | ((tid & 0xFFu) << 8u);
 			}
 		}
 
@@ -435,7 +435,7 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 			// Auto-fill op.mat_id from phase palette for seamless Legacy Scalar A/B compatibility!
 			if (has_ph && !od.has("mat") && !od.has("mat_id")) {
 				uint32_t pal_idx_use = (op.combine_op == hf::HF_CSG_PT_CHANGE) ? (ph2 & 7u) : (ph & 7u);
-				op.mat_id = r_bp.phase_palette[pal_idx_use] & 0x7FFFu;
+				op.mat_id = r_bp.phase_palette[pal_idx_use] & 0xFFFFu;
 			}
 		}
 
@@ -572,6 +572,22 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 				else if (od.has("radius")) op.p0[3] = float(od["radius"]);
 				if (od.has("round")) op.p1[3] = float(od["round"]);
 			} break;
+			case hf::HF_OP_HOLLOW_BELL: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				op.p0[3] = od.has("h") ? float(od["h"]) : (od.has("half_height") ? float(od["half_height"]) : 0.35f);
+				op.p1[0] = od.has("r_bot") ? float(od["r_bot"]) : (od.has("r1") ? float(od["r1"]) : 0.30f);
+				op.p1[1] = od.has("r_top") ? float(od["r_top"]) : (od.has("r2") ? float(od["r2"]) : 0.14f);
+				op.p1[2] = od.has("wall_t") ? float(od["wall_t"]) : (od.has("thickness") ? float(od["thickness"]) : 0.0f);
+				op.p1[3] = od.has("round") ? float(od["round"]) : 0.012f;
+				op.p2[0] = od.has("flare_pow") ? float(od["flare_pow"]) : 1.75f;
+				op.p2[1] = od.has("pleat_amp") ? float(od["pleat_amp"]) : 0.0f;
+				op.p2[2] = od.has("pleat_freq") ? float(od["pleat_freq"]) : 5.0f;
+				float ellip_z = od.has("ellip_z") ? CLAMP(float(od["ellip_z"]), 0.35f, 2.0f) : 1.0f;
+				uint32_t ez_q = static_cast<uint32_t>(CLAMP(int(std::round(ellip_z * 127.5f)), 1, 255));
+				float hem_wave = od.has("hem_wave") ? CLAMP(float(od["hem_wave"]), 0.0f, 0.25f) : 0.0f;
+				uint32_t hw_q = static_cast<uint32_t>(CLAMP(int(std::round(hem_wave * 1000.0f)), 0, 255));
+				op.aux = (op.aux & 0xFFFFu) | (ez_q << 16u) | (hw_q << 24u);
+			} break;
 			case hf::HF_OP_PT_LAYERED:
 			case hf::HF_OP_PT_SMOOTH_LAYERED: {
 				if (od.has("thickness")) op.p0[3] = float(od["thickness"]);
@@ -580,7 +596,7 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 				if (od.has("phase")) {
 					uint32_t ph = static_cast<uint32_t>(CLAMP(int(od["phase"]), 0, 7));
 					op.aux = ph;
-					if (r_bp.is_phasetree) op.mat_id = r_bp.phase_palette[ph] & 0x7FFFu;
+					if (r_bp.is_phasetree) op.mat_id = r_bp.phase_palette[ph] & 0xFFFFu;
 				}
 			} break;
 			case hf::HF_OP_PT_SHRINK: {
@@ -602,8 +618,25 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 				op.p1[0] = od.has("scale") ? float(od["scale"]) : (od.has("chip_scale") ? float(od["chip_scale"]) : 4.5f);
 				op.p1[1] = od.has("thresh") ? float(od["thresh"]) : (od.has("vein_width") ? float(od["vein_width"]) : 0.14f);
 				op.p1[2] = od.has("seed") ? float(od["seed"]) : 1.0f;
-				bool is_vein = (od.has("mode") && String(od["mode"]).to_lower() == "veins") || od.has("to_phase");
-				op.p1[3] = is_vein ? 1.0f : 0.0f;
+				String m_str = od.has("mode") ? String(od["mode"]).to_lower() : String("");
+				if (m_str == "flake_change" || m_str == "patina_flake") {
+					op.p1[3] = 3.0f;
+				} else if (m_str == "flake" || m_str == "glaze_flake" || m_str == "fbm_chip") {
+					op.p1[3] = 2.0f;
+				} else if (m_str == "veins" || (m_str.is_empty() && od.has("to_phase"))) {
+					op.p1[3] = 1.0f;
+				} else {
+					op.p1[3] = 0.0f;
+				}
+				op.p2[0] = od.has("warp_amp") ? float(od["warp_amp"]) : 0.0f;
+				op.p2[1] = od.has("warp_freq") ? float(od["warp_freq"]) : 2.3f;
+				if (od.has("y_min") && od.has("y_max")) {
+					op.p2[2] = float(od["y_min"]);
+					op.p2[3] = float(od["y_max"]);
+				} else {
+					op.p2[2] = 0.0f;
+					op.p2[3] = 0.0f;
+				}
 			} break;
 			case hf::HF_OP_PT_DRIP_MASK: {
 				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
@@ -612,6 +645,13 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 				op.p1[1] = od.has("freq") ? float(od["freq"]) : (od.has("drip_freq") ? float(od["drip_freq"]) : 5.0f);
 				op.p1[2] = od.has("seed") ? float(od["seed"]) : 0.0f;
 				op.p1[3] = (od.has("keep_above") && !bool(od["keep_above"])) ? -1.0f : 1.0f;
+			} break;
+			case hf::HF_OP_PT_BOUND_SKIP: {
+				if (od.has("center")) extract_vec3(od["center"], op.p0);
+				else if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				op.p0[3] = od.has("r") ? float(od["r"]) : (od.has("radius") ? float(od["radius"]) : 0.5f);
+				op.p1[0] = od.has("margin") ? float(od["margin"]) : (od.has("pad") ? float(od["pad"]) : 0.08f);
+				op.aux = od.has("skip_count") ? static_cast<uint32_t>(MAX(int(od["skip_count"]), 0)) : 0u;
 			} break;
 			case hf::HF_OP_ASYM_WARP: {
 				if (od.has("seed")) op.p0[3] = float(od["seed"]);
@@ -725,7 +765,9 @@ void HFLuisaRenderer::_parse_cmdline_sdf_flags() {
 				spike2_params.sdf_backend = hf::parse_sdf_backend_mode(std::string(v.utf8().get_data()));
 			} else if (raw == "--legacy-sdf") {
 				spike2_params.sdf_backend = hf::HF_SDF_BACKEND_LEGACY;
-			} else if (raw == "--phasetree") {
+			} else if (raw == "--phasetree" || raw == "--phasetree-hybrid") {
+				spike2_params.sdf_backend = hf::HF_SDF_BACKEND_PHASETREE_HYBRID;
+			} else if (raw == "--phasetree-brick") {
 				spike2_params.sdf_backend = hf::HF_SDF_BACKEND_PHASETREE_BRICK;
 			} else if (raw.begins_with("--phasetree-refract=")) {
 				String v = raw.substr(20).to_lower();
@@ -2123,7 +2165,7 @@ void HFLuisaRenderer::set_sdf_backend(const Variant &p_mode) {
 		CharString utf8 = String(p_mode).utf8();
 		spike2_params.sdf_backend = hf::parse_sdf_backend_mode(std::string(utf8.get_data()));
 	} else {
-		spike2_params.sdf_backend = static_cast<uint32_t>(CLAMP(int(p_mode), 0, 2));
+		spike2_params.sdf_backend = static_cast<uint32_t>(CLAMP(int(p_mode), 0, 3));
 	}
 }
 
@@ -2139,7 +2181,7 @@ void HFLuisaRenderer::set_phasetree_options(const Dictionary &p_opts) {
 		if (v.get_type() == Variant::STRING || v.get_type() == Variant::STRING_NAME) {
 			spike2_params.sdf_backend = hf::parse_sdf_backend_mode(std::string(String(v).utf8().get_data()));
 		} else {
-			spike2_params.sdf_backend = static_cast<uint32_t>(CLAMP(int(v), 0, 2));
+			spike2_params.sdf_backend = static_cast<uint32_t>(CLAMP(int(v), 0, 3));
 		}
 	}
 	if (p_opts.has("refract_enabled")) {
@@ -2401,7 +2443,7 @@ uint32_t HFLuisaRenderer::_intern_craft_tint(const Dictionary &p_op_dict) {
 		return static_cast<uint32_t>(int(craft_tint_key_to_id[key]));
 	}
 	if (next_craft_tint_slot >= hf::kMaxCraftTints) {
-		WARN_PRINT_ONCE("HFLuisaRenderer: craft tint palette full (127 slots); reusing slot 127.");
+		WARN_PRINT_ONCE("HFLuisaRenderer: craft tint palette full (255 slots); reusing slot 255.");
 		return hf::kMaxCraftTints - 1u;
 	}
 	uint32_t slot = next_craft_tint_slot++;

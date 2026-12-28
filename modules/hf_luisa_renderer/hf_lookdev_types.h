@@ -14,7 +14,7 @@
 namespace hf {
 
 static constexpr uint32_t kMaxMaterials = 24u;
-static constexpr uint32_t kMaxCraftTints = 128u;
+static constexpr uint32_t kMaxCraftTints = 256u;
 static constexpr uint32_t kMaxVfxArcs = 16u;
 static constexpr uint32_t kMaxLocalLights = 64u;
 static constexpr uint32_t kMaxLocalEnvVolumes = 128u;
@@ -42,7 +42,8 @@ enum HFAtmospherePresetId : uint32_t {
 	HF_ATMO_ACT3_CLEANROOM = 4u,
 	HF_ATMO_FINALE_STARSEA = 5u,
 	HF_ATMO_STUDIO_LOOKDEV = 6u,
-	HF_ATMO_PRESET_COUNT = 7u,
+	HF_ATMO_CLAY_STUDIO = 7u,
+	HF_ATMO_PRESET_COUNT = 8u,
 };
 
 // Host POD for one parameterized procedural PBR material (16 slots)

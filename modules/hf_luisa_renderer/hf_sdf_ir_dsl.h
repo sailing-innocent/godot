@@ -209,7 +209,7 @@ inline auto make_eval_sdf_ir_grow_callable() {
 				Float d_coat = d - thick;
 				$if (d_coat < d) {
 					d = d_coat;
-					out_mat = cast<float>(op.meta.z & 0x7FFFu);
+					out_mat = cast<float>(op.meta.z & 0xFFFFu);
 				};
 			}
 			$elif (code == uint(HF_OP_PT_SHRINK)) {
@@ -217,7 +217,8 @@ inline auto make_eval_sdf_ir_grow_callable() {
 			}
 			$elif (code == uint(HF_OP_PT_REMOVE) | code == uint(HF_OP_PT_INTERFACE) |
 					code == uint(HF_OP_PT_PUSH) | code == uint(HF_OP_PT_POP_OVER) | code == uint(HF_OP_PT_POP_UNDER) |
-					code == uint(HF_OP_PT_VORONOI_CHIP) | code == uint(HF_OP_PT_DRIP_MASK)) {
+					code == uint(HF_OP_PT_VORONOI_CHIP) | code == uint(HF_OP_PT_DRIP_MASK) |
+					code == uint(HF_OP_PT_BOUND_SKIP)) {
 				// Scalar SDF has no per-phase isolation -> safely no-op in Legacy compat mode (clearly reveals PhaseTree value in A/B!)
 			}
 			$else {
@@ -268,10 +269,10 @@ inline auto make_eval_sdf_ir_grow_callable() {
 
 				pd *= scale_corr;
 
-				// 4. CSG Combination & Material + Per-Op Craft Tint Tracking (low 8b = mat_id, bits 8..14 = tint_id)
+				// 4. CSG Combination & Material + Per-Op Craft Tint Tracking (low 8b = mat_id, bits 8..15 = tint_id)
 				// Includes Legacy Scalar fallback mappings for PhaseTree combine ops (8..15)!
 				Float prev_d = d;
-				Float op_mat = cast<float>(op.meta.z & 0x7FFFu);
+				Float op_mat = cast<float>(op.meta.z & 0xFFFFu);
 				$if (!has_d) {
 					d = pd;
 					out_mat = op_mat;
