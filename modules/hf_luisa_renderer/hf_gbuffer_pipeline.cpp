@@ -58,7 +58,7 @@ static inline HFSpike2Uniforms build_render_uniforms(
 
 	const float pitch_deg = std::clamp(p_params.camera_pitch_deg, 6.0f, 84.0f);
 	const float pitch_rad = pitch_deg * (kPi / 180.0f);
-	const float dist = std::clamp(p_params.camera_dist, 2.0f, 135.0f);
+	const float dist = std::clamp(p_params.camera_dist, 0.25f, 135.0f);
 	const float cp = std::cos(pitch_rad);
 	const float sp = std::sin(pitch_rad);
 	const float sy = std::sin(p_params.camera_yaw);
@@ -100,7 +100,7 @@ static inline HFSpike2Uniforms build_render_uniforms(
 	const float aspect = float(std::max(p_width, 1u)) / float(std::max(p_height, 1u));
 	float focal = 1.85f;
 	if (p_params.camera_fov_deg > 1.0f) {
-		const float half_fov_rad = std::clamp(p_params.camera_fov_deg, 18.0f, 68.0f) * 0.5f * (kPi / 180.0f);
+		const float half_fov_rad = std::clamp(p_params.camera_fov_deg, 12.0f, 68.0f) * 0.5f * (kPi / 180.0f);
 		focal = 1.0f / std::max(std::tan(half_fov_rad), 0.1f);
 	}
 	u.cam_ro_focal = make_float4(rox, roy, roz, focal);
@@ -129,6 +129,7 @@ struct HFGBufferPipeline::Impl {
 	Image<float> gbuf3a_env_moist;      // BYTE4  (RGBA8_UNORM): wetness, thermal, snow_frost, dry_crack_scorch
 	Image<float> gbuf3b_coat_shelter;   // BYTE4  (RGBA8_UNORM): paint_cover, shell_integrity, shelter_factor, emissive_accent
 	Image<float> gbuf_pt_overlay;       // HALF4  (RGBA16F)    : PhaseTree transparent Fresnel/specular overlay (rgb) + transmittance (a)
+	Image<float> gbuf_surf_uv;          // HALF4  (RGBA16F)    : Sculpt IR parametric UV (u_theta, s_arc_norm, pool_depth_m, has_uv)
 	Image<float> lit_hdr;               // HALF4  (RGBA16F)    : Pass 2B opaque PBR HDR lighting + AO in alpha
 	Image<float> lit_hdr_atmo;          // HALF4  (RGBA16F)    : Pass 2C transparent glass/water + atmosphere HDR
 
@@ -164,7 +165,7 @@ struct HFGBufferPipeline::Impl {
 			Buffer<uint>, Buffer<uint>, Volume<float>, Volume<float>,
 			Buffer<uint>, Buffer<uint>, Buffer<float>, Buffer<luisa::uint2>,
 			Buffer<HFGpuInstanceDeform>, Buffer<HFGpuDebris>, Buffer<uint>, Buffer<uint>,
-			Image<float>, Image<uint>, Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>, Image<float>,
+			Image<float>, Image<uint>, Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>, Image<float>, Image<float>,
 			HFSpike2Uniforms, HFGpuPhaseTreeUniforms>;
 	std::optional<VisShaderT> sh_visibility;             // p_pt_mode=0: Legacy & non-PT scenes (0.00ms regression!)
 	std::optional<VisShaderT> sh_visibility_pt_brick;    // p_pt_mode=2: O(1) Sparse 64^3 PhaseBrick + Refraction + Split (ZERO Phase8 VGPRs!)
@@ -189,8 +190,8 @@ struct HFGBufferPipeline::Impl {
 
 	uint32_t vram_gbuffer_mb() const noexcept {
 		const uint64_t px = uint64_t(screen_w) * uint64_t(screen_h);
-		// gbuf0(4+4) + gbuf1(8) + gbuf2(8+4) + gbuf3a(4) + gbuf3b(4) + gbuf_pt_overlay(8) + lit_hdr(8) + lit_hdr_atmo(8) = 60 B/px
-		const uint64_t bytes = px * 60ull;
+		// gbuf0(4+4) + gbuf1(8) + gbuf2(8+4) + gbuf3a(4) + gbuf3b(4) + gbuf_pt_overlay(8) + gbuf_surf_uv(8) + lit_hdr(8) + lit_hdr_atmo(8) = 68 B/px
+		const uint64_t bytes = px * 68ull;
 		const uint32_t gb_mb = static_cast<uint32_t>((bytes + (1024ull * 1024ull - 1ull)) / (1024ull * 1024ull));
 		return gb_mb + lighting_atmo.get_vram_mb() + post_process.get_vram_mb() + deformation_system.get_stats().vram_deform_mb + spatial_query.get_stats().vram_query_mb;
 	}
@@ -447,7 +448,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 	// Pass 1 · SparseVoxelVisibility (WorldBrickField + 16x16 Tiled Dynamic SDF / PhaseTree + 512 Debris)
 	// ========================================================================
 	Callable eval_ir_vis = dsl_ir::make_eval_sdf_ir_grow_callable();
-	Callable eval_pt_vis = pt_dsl::make_eval_phasetree_ir_callable();
+	Callable eval_pt_uv_vis = pt_dsl::make_eval_phasetree_ir_uv_callable();
 	Callable sample_lbrick_vis = dsl_ir::make_sample_local_brick_callable();
 
 	Callable rot_inv_euler_deb = [](Float3 v, Float3 e) noexcept {
@@ -498,6 +499,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 											 ImageFloat out_gbuf3a,
 											 ImageFloat out_gbuf3b,
 											 ImageFloat out_pt_overlay,
+											 ImageFloat out_surf_uv,
 											 Var<HFSpike2Uniforms> u,
 											 Var<HFGpuPhaseTreeUniforms> ptu) noexcept {
 		set_block_size(16u, 16u, 1u);
@@ -603,6 +605,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 		Float best_pt_d1 = def(10.0f);
 		Float best_pt_prox_w = def(0.0f);
 		Float best_pt_prox_e = def(0.0f);
+		Float4 best_pt_uv = def(make_float4(0.0f));
 		Float3 pt_ov_rgb = def(make_float3(0.0f));
 		Float pt_ov_trans = def(1.0f);
 
@@ -823,14 +826,18 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 								UInt bp_idx = inst.ids_meta.y;
 								Float3 l_rd_unit = normalize(l_rd_raw);
 								Float inv_scale_u = inst.fwd_row2.w;
-								Float hybrid_band = max(pt_voxel_sz * 1.15f, smin_k * 1.35f * inv_scale_u);
+								UInt lip_q_raw = (bp_flags >> 16u) & 0xFFu;
+								Float lip_b = max(ite(lip_q_raw >= 32u, cast<float>(lip_q_raw) * (1.0f / 32.0f), 1.0f), 1.0f);
+								Float inv_lip_b = 1.0f / lip_b;
+								Float hybrid_band = max(pt_voxel_sz * 1.15f * lip_b, smin_k * 1.35f * inv_scale_u);
 
 								auto eval_pt_analytic_cell = [&](Float3 q_def, Float s_corr, Bool reuse_prox, Float in_pa, Float in_pb) {
 									pt_dsl::HFSampledPhaseCell ac;
 									Float grow_v = ite(((dflags & kDeformFlagGrowthEnabled) != 0u) & (df.deform0.w < 0.998f), df.deform0.w, 1.0f);
 									Float4 lo = def(make_float4(pt_dsl::kPtInf));
 									Float4 hi = def(make_float4(pt_dsl::kPtInf));
-									eval_pt_vis(q_def, scene_ops, op_off, op_cnt, grow_v, lo, hi);
+									Float4 uv_tmp = def(make_float4(0.0f));
+									eval_pt_uv_vis(q_def, scene_ops, op_off, op_cnt, grow_v, lo, hi, uv_tmp);
 									pt_dsl::HFPhase8 ph;
 									ph.lo = lo;
 									ph.hi = hi;
@@ -938,7 +945,8 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 												Float grow_n = ite(((dflags & kDeformFlagGrowthEnabled) != 0u) & (df.deform0.w < 0.998f), df.deform0.w, 1.0f);
 												Float4 lo_n = def(make_float4(pt_dsl::kPtInf));
 												Float4 hi_n = def(make_float4(pt_dsl::kPtInf));
-												eval_pt_vis(q_d, scene_ops, op_off, op_cnt, grow_n, lo_n, hi_n);
+												Float4 uv_n = def(make_float4(0.0f));
+												eval_pt_uv_vis(q_d, scene_ops, op_off, op_cnt, grow_n, lo_n, hi_n, uv_n);
 												pt_dsl::HFPhase8 ph_n;
 												ph_n.lo = lo_n;
 												ph_n.hi = hi_n;
@@ -953,7 +961,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 								};
 
 								Float t_cur = def(ta);
-								$for (m_step, 56u) {
+								$for (m_step, 128u) {
 									Float3 lp = l_ro + l_rd_raw * t_cur;
 									pt_dsl::HFSampledPhaseCell cell = eval_pt_cell(lp);
 									Float d_inst = cell.d0 * scale_u;
@@ -975,13 +983,13 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 									};
 
 									total_steps += 1u;
-									Float eps = max(0.0014f, t_cur * pixel_cone * 0.72f);
+									Float eps = max(0.00018f, t_cur * pixel_cone * 0.60f);
 									$if (!cell.is_uniform & d_w < eps) {
 										Bool floor_hijack = smin_used & (d_inst >= eps) & ((h_smin <= 0.04f) | (wd_hit <= 0.0015f));
 										$if (floor_hijack) {
 											$break;
 										};
-										Float t_snap = clamp(t_cur + clamp(d_w, -0.02f, 0.01f), ta, tb);
+										Float t_snap = clamp(t_cur + clamp(d_w * inv_lip_b, -0.008f, 0.004f), ta, tb);
 										Float3 hit_lp = l_ro + l_rd_raw * t_snap;
 										UInt hit_m = cell.m0;
 										UInt pal_u = phase_palettes.read(bp_idx * kMaxPhaseSlots + min(hit_m, kMaxPhaseSlots - 1u));
@@ -1122,7 +1130,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 										};
 									};
 
-									Float step_loc = ite(cell.is_uniform, cell.safe_step * scale_u, d_w * ite(smin_k > 1e-4f, 0.78f, 0.94f));
+									Float step_loc = ite(cell.is_uniform, cell.safe_step * scale_u * inv_lip_b, d_w * ite(smin_k > 1e-4f, 0.78f, 0.92f) * inv_lip_b);
 									t_cur += max(step_loc, eps * 0.85f);
 									$if (t_cur > tb) {
 										$break;
@@ -1230,6 +1238,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			out_gbuf3a.write(px, make_float4(0.0f, 0.50f, 0.0f, dry_sc));
 			out_gbuf3b.write(px, make_float4(paint_c, 1.0f, 0.0f, emissive_acc));
 			out_pt_overlay.write(px, make_float4(pt_ov_rgb, pt_ov_trans));
+			out_surf_uv.write(px, make_float4(0.0f));
 		}
 		$elif (dyn_hit) {
 			Var<HFGpuDynamicInstance> inst = scene_insts.read(best_inst_idx);
@@ -1254,7 +1263,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 					(((dflags & kDeformFlagGrowthEnabled) != 0u) & (df.deform0.w < 0.998f));
 			Bool use_pt_brick_h = (p_pt_mode == 2) ? best_is_pt : ((p_pt_mode == 3) ? def(false) : (best_is_pt & (eff_backend == uint(HF_SDF_BACKEND_PHASETREE_BRICK)) & (pt_slot != 0xFFFFFFFFu) & !has_topo_def_h));
 
-			Float e_loc = max(0.0022f, t_best * pixel_cone * 0.72f * inv_scale);
+			Float e_loc = max(0.00035f, t_best * pixel_cone * 0.65f * inv_scale);
 			$if (use_pt_brick_h) {
 				Float3 ext_p = max(bp_max - bp_min, make_float3(0.05f));
 				e_loc = max(e_loc, max(ext_p.x, max(ext_p.y, ext_p.z)) * (0.28f / float(kPtSubGridDim * kPtSubBrickDim)));
@@ -1285,7 +1294,8 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 								Float grow_h = ite(((dflags & kDeformFlagGrowthEnabled) != 0u) & (df.deform0.w < 0.998f), df.deform0.w, 1.0f);
 								Float4 lo_h = def(make_float4(pt_dsl::kPtInf));
 								Float4 hi_h = def(make_float4(pt_dsl::kPtInf));
-								eval_pt_vis(q_d, scene_ops, op_off, op_cnt, grow_h, lo_h, hi_h);
+								Float4 uv_h = def(make_float4(0.0f));
+								eval_pt_uv_vis(q_d, scene_ops, op_off, op_cnt, grow_h, lo_h, hi_h, uv_h);
 								pt_dsl::HFPhase8 ph_h;
 								ph_h.lo = lo_h;
 								ph_h.hi = hi_h;
@@ -1335,6 +1345,17 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			Float d2 = eval_dyn_d(best_local_p + k2 * e_loc);
 			Float d3 = eval_dyn_d(best_local_p + k3 * e_loc);
 			Float dc = eval_dyn_d(best_local_p);
+
+			if (p_pt_mode == 1 || p_pt_mode == 3) {
+				$if (best_is_pt) {
+					Float sc_uv = def(1.0f);
+					Float3 q_uv = deform_dsl::warp_local_point_deform(best_local_p, df, sc_uv);
+					Float grow_uv = ite(((dflags & kDeformFlagGrowthEnabled) != 0u) & (df.deform0.w < 0.998f), df.deform0.w, 1.0f);
+					Float4 lo_uv = def(make_float4(pt_dsl::kPtInf));
+					Float4 hi_uv = def(make_float4(pt_dsl::kPtInf));
+					eval_pt_uv_vis(q_uv, scene_ops, op_off, op_cnt, grow_uv, lo_uv, hi_uv, best_pt_uv);
+				};
+			}
 
 			Float3 g_loc = k0 * d0 + k1 * d1 + k2 * d2 + k3 * d3;
 			Float gl = length(g_loc);
@@ -1430,6 +1451,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 			out_gbuf3a.write(px, env_out);
 			out_gbuf3b.write(px, make_float4(clamp(df.coat_state.x, 0.0f, 1.0f), clamp(df.deform1.z, 0.0f, 1.0f), clamp(df.coat_state.z, 0.0f, 1.0f), emissive_acc));
 			out_pt_overlay.write(px, ov_write);
+			out_surf_uv.write(px, best_pt_uv);
 		}
 		$elif (hit) {
 			Float3 pos = ro + rd * t_hit;
@@ -1478,6 +1500,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 					make_float4(make_float3(0.22f, 0.23f, 0.25f) * (0.45f + 0.55f * clamp(nc.y, 0.0f, 1.0f)), 0.0f),
 					make_float4(pt_ov_rgb, pt_ov_trans));
 			out_pt_overlay.write(px, ov_st);
+			out_surf_uv.write(px, make_float4(0.0f));
 		}
 		$else {
 			out_depth.write(px, make_float4(-1.0f, 0.0f, 0.0f, 0.0f));
@@ -1492,6 +1515,7 @@ bool HFGBufferPipeline::initialize(Device &p_device, double *r_compile_ms) {
 					make_float4(make_float3(0.14f, 0.16f, 0.20f), 0.0f),
 					make_float4(pt_ov_rgb, pt_ov_trans));
 			out_pt_overlay.write(px, ov_sk);
+			out_surf_uv.write(px, make_float4(0.0f));
 		};
 		});
 	};
@@ -1754,6 +1778,7 @@ bool HFGBufferPipeline::ensure_screen_targets(Device &p_device, uint32_t p_width
 	impl->gbuf3a_env_moist = p_device.create_image<float>(PixelStorage::BYTE4, p_width, p_height);
 	impl->gbuf3b_coat_shelter = p_device.create_image<float>(PixelStorage::BYTE4, p_width, p_height);
 	impl->gbuf_pt_overlay = p_device.create_image<float>(PixelStorage::HALF4, p_width, p_height);
+	impl->gbuf_surf_uv = p_device.create_image<float>(PixelStorage::HALF4, p_width, p_height);
 	impl->lit_hdr = p_device.create_image<float>(PixelStorage::HALF4, p_width, p_height);
 	impl->lit_hdr_atmo = p_device.create_image<float>(PixelStorage::HALF4, p_width, p_height);
 	impl->lighting_atmo.ensure_screen_targets(p_device, p_width, p_height);
@@ -1917,6 +1942,7 @@ void HFGBufferPipeline::dispatch_frame(
 			impl->gbuf3a_env_moist,
 			impl->gbuf3b_coat_shelter,
 			impl->gbuf_pt_overlay,
+			impl->gbuf_surf_uv,
 			u,
 			ptu)
 			.dispatch(p_width, p_height);
@@ -1930,6 +1956,7 @@ void HFGBufferPipeline::dispatch_frame(
 			cmd_list, gv, sv, dv,
 			impl->gbuf0_depth, impl->gbuf0_entity, impl->gbuf1_normal_curv,
 			impl->gbuf2_local_pos, impl->gbuf2_mat_id, impl->gbuf3a_env_moist, impl->gbuf3b_coat_shelter,
+			impl->gbuf_surf_uv,
 			impl->lit_hdr, u, p_width, p_height);
 	impl->lighting_atmo.record_pass2c_transparent_and_atmo(
 			cmd_list, gv, impl->gbuf0_depth, impl->gbuf1_normal_curv, impl->gbuf2_mat_id,
@@ -2068,6 +2095,24 @@ void HFGBufferPipeline::clear_post_override() {
 void HFGBufferPipeline::set_lookdev_overrides(const HFLookDevOverridePod &p_ld) {
 	if (impl) {
 		impl->lighting_atmo.set_lookdev_overrides(p_ld);
+	}
+}
+
+void HFGBufferPipeline::set_weather_rt_texture(
+		Device &p_device,
+		Stream &p_stream,
+		const std::vector<uint8_t> &p_rgba8,
+		uint32_t p_w,
+		uint32_t p_h,
+		const HFWeatherRtParamsPod &p_params) {
+	if (impl) {
+		impl->lighting_atmo.set_weather_rt_texture(p_device, p_stream, p_rgba8, p_w, p_h, p_params);
+	}
+}
+
+void HFGBufferPipeline::clear_weather_rt_texture() {
+	if (impl) {
+		impl->lighting_atmo.clear_weather_rt_texture();
 	}
 }
 
@@ -2413,6 +2458,7 @@ void HFGBufferPipeline::release() noexcept {
 	impl->gbuf3a_env_moist = {};
 	impl->gbuf3b_coat_shelter = {};
 	impl->gbuf_pt_overlay = {};
+	impl->gbuf_surf_uv = {};
 	impl->lit_hdr = {};
 	impl->lit_hdr_atmo = {};
 	impl->pick_out_buf = {};

@@ -65,6 +65,14 @@ public:
 	void set_atmosphere_preset(uint32_t p_preset_id, float p_blend_sec = 0.0f);
 	void set_atmosphere_params(const hf::HFAtmosphereParamsPod &p_atmo);
 	void set_lookdev_overrides(const hf::HFLookDevOverridePod &p_ld);
+	void set_weather_rt_texture(
+			luisa::compute::Device &p_device,
+			luisa::compute::Stream &p_stream,
+			const std::vector<uint8_t> &p_rgba8,
+			uint32_t p_w,
+			uint32_t p_h,
+			const hf::HFWeatherRtParamsPod &p_params);
+	void clear_weather_rt_texture();
 
 	// Query active post-process defaults blended alongside atmosphere presets
 	hf::HFAtmosphereParamsPod get_resolved_atmosphere(float p_time_sec, uint32_t p_scene_variant, float *r_night_exposure = nullptr, hf::HFPostParamsPod *r_preset_post = nullptr);
@@ -107,6 +115,7 @@ public:
 			luisa::compute::Image<uint32_t> &p_gbuf2_mat_id,
 			luisa::compute::Image<float> &p_gbuf3a,
 			luisa::compute::Image<float> &p_gbuf3b,
+			luisa::compute::Image<float> &p_gbuf_surf_uv,
 			luisa::compute::Image<float> &p_out_lit_hdr,
 			const HFSpike2Uniforms &p_u,
 			uint32_t p_width,

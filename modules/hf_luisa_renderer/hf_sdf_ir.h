@@ -82,6 +82,8 @@ enum HFSdfOpCode : uint32_t {
 	HF_OP_SYMMETRY_MIRROR = 20u,
 	HF_OP_POLAR_REPEAT = 21u,
 	HF_OP_LOCAL_XFORM = 22u,
+	HF_OP_SCULPT_PRESS = 23u,
+	HF_OP_SCULPT_REVOLVE_PROFILE = 28u,
 
 	// PhaseTree Multiphase Tree & Procedural Surface Operators (SIGGRAPH 2026 Galin et al.)
 	HF_OP_PT_LAYERED = 32u,        // Uniform coating layer L(A, t, m_new)
@@ -171,6 +173,7 @@ struct HFBlueprintPod {
 	bool allow_brick_cache = true;
 	bool is_phasetree = false;
 	bool has_transparent_phase = false;
+	float lip_bound = 1.0f;
 	uint32_t default_mat_id = HF_AMAT_LIVE_CLAY;
 	// Up to 8 logical phases -> packed (mat_id & 0xFF) | ((tint_id & 0xFF) << 8) | ((phase_flags & 0xFF) << 16)
 	std::array<uint32_t, kMaxPhaseSlots> phase_palette = {

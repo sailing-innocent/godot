@@ -92,6 +92,10 @@ class HFLuisaRenderer : public Object {
 	Array roi_diff_result_cache;
 	hf::HFWorldStampPod pending_stamp_pod;
 	double pt_bake_ms_cache = 0.0;
+	std::vector<uint8_t> pending_weather_rt_rgba8;
+	uint32_t pending_weather_rt_w = 0u;
+	uint32_t pending_weather_rt_h = 0u;
+	hf::HFWeatherRtParamsPod pending_weather_rt_params;
 
 	// DSL blueprint file registry, static stamp records & hot-reload state (pure engine capability)
 	struct StaticStampRecord {
@@ -164,6 +168,8 @@ private:
 	void _rt_measure_roi_frame_diff(const Array &p_roi_rects, const Array &p_entity_filters, bool p_reset_reference);
 	void _rt_flush_phasetree_bakes();
 	void _rt_refresh_pt_counters();
+	void _rt_apply_weather_rt_texture();
+	void _rt_clear_weather_rt_texture();
 	void _parse_cmdline_sdf_flags();
 
 public:
@@ -253,6 +259,8 @@ public:
 	void set_post_params(const Dictionary &p_post_dict);
 	void clear_post_override();
 	void set_lookdev_overrides(const Dictionary &p_ld_dict);
+	bool set_weather_rt_texture(const String &p_png_path, const Dictionary &p_params = Dictionary());
+	void clear_weather_rt_texture();
 	bool capture_screenshot_png(const String &p_path);
 	Dictionary analyze_image_histogram(const Rect2 &p_roi_uv = Rect2(0.0f, 0.0f, 1.0f, 1.0f), int p_target_entity_id = 0);
 	Dictionary sample_surface_state(const Vector2 &p_screen_uv);

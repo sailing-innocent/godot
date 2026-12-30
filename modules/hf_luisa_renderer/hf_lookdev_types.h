@@ -219,6 +219,23 @@ struct HFSurfaceSamplePod {
 	float out_rgb[3] = { 0.0f, 0.0f, 0.0f };
 };
 
+// Spike 4C: Real-Time Sculpt IR Ceramic Weathering Atlas & Clearcoat Shading Parameters
+struct HFWeatherRtParamsPod {
+	bool enabled = false;
+	uint32_t target_mat_id = 0xFFu; // 0xFF = apply to any dynamic parametric surface
+	float stain_color[3] = { 0.068f, 0.026f, 0.004f };
+	float rub_color[3] = { 0.125f, 0.118f, 0.098f };
+	float coat_tint[3] = { 0.80f, 0.96f, 0.91f };
+	float groove_tau_rgb[3] = { 2.40f, 0.55f, 0.65f };
+	float groove_ref_m = 0.014f;
+	float exposure_strength = 0.52f;
+	float grip_strength = 0.92f;
+	float stain_strength = 1.25f;
+	float rub_strength = 0.72f;
+	float mottle_strength = 0.52f;
+	float groove_strength = 1.0f;
+};
+
 // Wave 1 / Spike 9 · Zero-VRAM-overhead Per-Op Craft Tint Descriptor (indexed by gbuf2_mat_id[8..14], 0 = identity)
 struct HFCraftTintDescPod {
 	float albedo[3] = { 1.0f, 1.0f, 1.0f }; // linear RGB tint or replacement color

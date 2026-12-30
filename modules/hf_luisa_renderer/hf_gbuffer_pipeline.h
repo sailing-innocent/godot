@@ -82,6 +82,14 @@ public:
 	void set_post_params(const hf::HFPostParamsPod &p_params, bool p_override_preset = true);
 	void clear_post_override();
 	void set_lookdev_overrides(const hf::HFLookDevOverridePod &p_ld);
+	void set_weather_rt_texture(
+			luisa::compute::Device &p_device,
+			luisa::compute::Stream &p_stream,
+			const std::vector<uint8_t> &p_rgba8,
+			uint32_t p_w,
+			uint32_t p_h,
+			const hf::HFWeatherRtParamsPod &p_params);
+	void clear_weather_rt_texture();
 
 	// ---- Spike 5 Deformation, Dual-Track Animation, Debris Pool & Semantic Bus API ----
 	void set_entity_pose_params(uint32_t p_entity_id, const hf::HFEntityPoseParamsPod &p_params);

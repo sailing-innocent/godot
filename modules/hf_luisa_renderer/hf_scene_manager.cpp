@@ -112,7 +112,7 @@ static inline HFSpike2Uniforms build_cull_camera_uniforms(const HFSpike2Params &
 	HFSpike2Uniforms u = {};
 	const float pitch_deg = std::clamp(p_params.camera_pitch_deg, 6.0f, 84.0f);
 	const float pitch_rad = pitch_deg * (kPi / 180.0f);
-	const float dist = std::clamp(p_params.camera_dist, 2.0f, 135.0f);
+	const float dist = std::clamp(p_params.camera_dist, 0.25f, 135.0f);
 	const float cp = std::cos(pitch_rad);
 	const float sp = std::sin(pitch_rad);
 	const float sy = std::sin(p_params.camera_yaw);
@@ -140,7 +140,7 @@ static inline HFSpike2Uniforms build_cull_camera_uniforms(const HFSpike2Params &
 	const float aspect = float(std::max(p_w, 1u)) / float(std::max(p_h, 1u));
 	float focal = 1.85f;
 	if (p_params.camera_fov_deg > 1.0f) {
-		const float half_fov_rad = std::clamp(p_params.camera_fov_deg, 18.0f, 68.0f) * 0.5f * (kPi / 180.0f);
+		const float half_fov_rad = std::clamp(p_params.camera_fov_deg, 12.0f, 68.0f) * 0.5f * (kPi / 180.0f);
 		focal = 1.0f / std::max(std::tan(half_fov_rad), 0.1f);
 	}
 	u.cam_ro_focal = make_float4(rox, roy, roz, focal);
@@ -214,7 +214,7 @@ struct HFSceneManager::Impl {
 	std::optional<Shader1D<Buffer<uint>, uint>> sh_pt_reset_bp_counter;
 	std::optional<Shader1D<
 			Buffer<HFGpuSdfOp>, Buffer<uint>, Buffer<float>, Buffer<uint>, Buffer<uint>,
-			float3, float3, uint, uint, uint>>
+			float3, float3, uint, uint, uint, float>>
 			sh_pt_classify_bricks;
 	std::optional<Shader1D<Buffer<uint>, IndirectDispatchBuffer>> sh_pt_prep_bake_indirect;
 	std::optional<Shader1D<
@@ -329,9 +329,11 @@ struct HFSceneManager::Impl {
 				}
 			}
 
+			uint32_t lip_q = static_cast<uint32_t>(std::clamp(int(std::round(std::max(be.pod.lip_bound, 1.0f) * 32.0f)), 32, 255));
 			uint32_t bp_flags = (be.pod.rigid ? kBpFlagRigid : 0u) |
 					(be.pod.is_phasetree ? kBpFlagPhaseTree : 0u) |
-					(be.pod.has_transparent_phase ? kBpFlagHasTransparent : 0u);
+					(be.pod.has_transparent_phase ? kBpFlagHasTransparent : 0u) |
+					((lip_q & 0xFFu) << 16u);
 			HFGpuBlueprintDesc bd = {};
 			bd.bmin_op_off = make_float4(be.pod.bounds_min[0], be.pod.bounds_min[1], be.pod.bounds_min[2], uint_to_float_bits(be.op_offset));
 			bd.bmax_op_cnt = make_float4(be.pod.bounds_max[0], be.pod.bounds_max[1], be.pod.bounds_max[2], uint_to_float_bits(be.op_count));
@@ -586,7 +588,8 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 											Float3 bmax,
 											UInt op_offset,
 											UInt op_count,
-											UInt pt_slot) noexcept {
+											UInt pt_slot,
+											Float lip_bound) noexcept {
 		set_block_size(64u);
 		UInt sub_idx = dispatch_id().x;
 		$if (sub_idx >= kPtSubBricksPerBp) {
@@ -602,8 +605,8 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 		Float3 center = bmin + (make_float3(cast<float>(bx) + 0.5f, cast<float>(by) + 0.5f, cast<float>(bz) + 0.5f)) * brick_sz;
 		Float half_diag = 0.5f * length(brick_sz);
 		Float voxel_sz = max(brick_sz.x, max(brick_sz.y, brick_sz.z)) * (1.0f / float(kPtSubBrickDim));
-		// Tight 1-Lipschitz culling radius (+1.15 voxels for halo safety, maximizes sparse empty/solid compression!)
-		Float safe_r = half_diag + voxel_sz * 1.15f;
+		// Lipschitz-safe culling radius (+1.15 voxels for halo safety, never drops thin walls when lip_bound > 1!)
+		Float safe_r = (half_diag + voxel_sz * 1.15f) * max(lip_bound, 1.0f);
 
 		Float4 lo = def(make_float4(pt_dsl::kPtInf));
 		Float4 hi = def(make_float4(pt_dsl::kPtInf));
@@ -783,8 +786,9 @@ bool HFSceneManager::initialize(Device &p_device, double *r_compile_ms) {
 			$return();
 		};
 		Var<HFGpuDynamicInstance> ins = insts.read(idx);
-		Float3 bmin = ins.world_aabb_min.xyz();
-		Float3 bmax = ins.world_aabb_max.xyz();
+		// Pad tile-cull AABB slightly (+0.25m) so Pass 2A dynamic contact AO never clips at screen tile boundaries!
+		Float3 bmin = ins.world_aabb_min.xyz() - 0.25f;
+		Float3 bmax = ins.world_aabb_max.xyz() + 0.25f;
 
 		Float3 ro = u.cam_ro_focal.xyz();
 		Float focal = u.cam_ro_focal.w;
@@ -1296,6 +1300,7 @@ double HFSceneManager::flush_phasetree_bakes_sync(Stream &p_stream) {
 		uint32_t op_cnt;
 		uint32_t bp_idx;
 		uint32_t pt_slot;
+		float lip_bound = 1.0f;
 	};
 	std::vector<PendingPtBake> pt_bakes;
 	bool upload_ops = false;
@@ -1317,6 +1322,7 @@ double HFSceneManager::flush_phasetree_bakes_sync(Stream &p_stream) {
 				pb.op_cnt = be.op_count;
 				pb.bp_idx = be.gpu_index;
 				pb.pt_slot = be.pt_brick_slot;
+				pb.lip_bound = std::max(be.pod.lip_bound, 1.0f);
 				pt_bakes.push_back(pb);
 				be.needs_pt_bake = false;
 			}
@@ -1340,7 +1346,7 @@ double HFSceneManager::flush_phasetree_bakes_sync(Stream &p_stream) {
 					  impl->pt_coarse_sdf_buf,
 					  impl->pt_dirty_bricks_buf,
 					  impl->pt_bake_counters_buf,
-					  pb.bmin, pb.bmax, pb.op_off, pb.op_cnt, pb.pt_slot)
+					  pb.bmin, pb.bmax, pb.op_off, pb.op_cnt, pb.pt_slot, pb.lip_bound)
 					  .dispatch(kPtSubBricksPerBp)
 		   << (*impl->sh_pt_prep_bake_indirect)(impl->pt_bake_counters_buf, impl->pt_bake_indirect).dispatch(1u)
 		   << (*impl->sh_pt_bake_bricks)(
@@ -1405,6 +1411,7 @@ bool HFSceneManager::sync_and_record_tile_cull(
 		uint32_t op_cnt;
 		uint32_t bp_idx;
 		uint32_t pt_slot;
+		float lip_bound = 1.0f;
 	};
 	std::vector<PendingBake> bakes;
 	std::vector<PendingPtBake> pt_bakes;
@@ -1446,6 +1453,7 @@ bool HFSceneManager::sync_and_record_tile_cull(
 				ptb.op_cnt = be.op_count;
 				ptb.bp_idx = be.gpu_index;
 				ptb.pt_slot = be.pt_brick_slot;
+				ptb.lip_bound = std::max(be.pod.lip_bound, 1.0f);
 				pt_bakes.push_back(ptb);
 				be.needs_pt_bake = false;
 			}
@@ -1565,7 +1573,8 @@ bool HFSceneManager::sync_and_record_tile_cull(
 						   ptb.bmax,
 						   ptb.op_off,
 						   ptb.op_cnt,
-						   ptb.pt_slot)
+						   ptb.pt_slot,
+						   ptb.lip_bound)
 						   .dispatch(kPtSubBricksPerBp)
 				<< (*impl->sh_pt_prep_bake_indirect)(impl->pt_bake_counters_buf, impl->pt_bake_indirect).dispatch(1u)
 				<< (*impl->sh_pt_bake_bricks)(

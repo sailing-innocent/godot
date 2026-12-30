@@ -802,6 +802,127 @@ inline luisa::compute::Float eval_hf_primitive_dsl(
 }
 
 // ============================================================================
+// 4B. Spike 4C: Native Closed 2D RevolveProfile SDF (1-to-1 with Psycles!)
+// ============================================================================
+
+inline luisa::compute::Float4 pt_read_poly4d_v3(
+		const luisa::compute::BufferVar<HFGpuSdfOp> &ops,
+		luisa::compute::UInt base_op,
+		luisa::compute::UInt idx) noexcept {
+	using namespace luisa::compute;
+	UInt op_idx = base_op + (idx / 3u);
+	UInt lane = idx - (idx / 3u) * 3u;
+	Var<HFGpuSdfOp> op = ops.read(op_idx);
+	return ite(lane == 2u, op.p2, ite(lane == 1u, op.p1, op.p0));
+}
+
+// Evaluates SCULPT_REVOLVE_PROFILE in true physical meters with axis_fade & surf_fade parity.
+// Returns Float4(d_raw_m, u_theta, s_arc_norm, pool_depth_m).
+inline luisa::compute::Float4 pt_eval_revolve_profile_dsl(
+		luisa::compute::Float3 pw,
+		const luisa::compute::BufferVar<HFGpuSdfOp> &ops,
+		luisa::compute::UInt h_idx) noexcept {
+	using namespace luisa::compute;
+	constexpr float kTwoPi = 6.28318530718f;
+	Var<HFGpuSdfOp> hdr0 = ops.read(h_idx);
+	Var<HFGpuSdfOp> hdr1 = ops.read(h_idx + 1u);
+	Var<HFGpuSdfOp> hdr2 = ops.read(h_idx + 2u);
+	UInt n_verts = (hdr0.meta.z >> 8u) & 0xFFu;
+	Float3 lp = pw - hdr1.p0.xyz();
+	Float r = length(lp.xz());
+	Float theta = ite(r > 1.0e-7f, atan2(lp.x, lp.z), 0.0f);
+	Float u_theta = clamp(theta * (1.0f / kTwoPi) + 0.5f, 0.0f, 1.0f);
+
+	Float r_env = max(hdr0.p2.x, 1.0e-4f);
+	Float env_r = smoothstep(0.0f, r_env, r);
+	Float dr = (hdr0.p0.x * cos(2.0f * theta - hdr0.p0.y) +
+					   hdr0.p0.z * cos(3.0f * theta - hdr0.p0.w)) *
+			env_r;
+	Float r_eff = max(r - dr, 0.0f);
+
+	Float y_lo = hdr0.p2.y;
+	Float y_hi = max(hdr0.p2.z, y_lo + 1.0e-4f);
+	Float env_y = smoothstep(y_lo, y_hi, lp.y);
+	Float axis_fade_r = max(ite(hdr2.p1.y > 1.0e-5f, hdr2.p1.y, r_env), 1.0e-4f);
+	Float axis_fade = smoothstep(0.0f, axis_fade_r, r);
+	Float dy = (hdr0.p1.x * cos(2.0f * theta - hdr0.p1.y) +
+					   hdr0.p1.z * cos(3.0f * theta - hdr0.p1.w)) *
+			env_y * axis_fade;
+	Float y_eff = lp.y - dy;
+
+	UInt poly_base = h_idx + 3u;
+	Float2 q = make_float2(r_eff, y_eff);
+	Float r_wind = max(r_eff, 1.0e-6f);
+	Float d2_min = def(1.0e12f);
+	Float best_s = def(0.0f);
+	Float best_pool = def(0.0f);
+	Float sgn = def(1.0f);
+	Float4 v_prev = pt_read_poly4d_v3(ops, poly_base, n_verts - 1u);
+	$for (vi, n_verts) {
+		Float4 v_cur = pt_read_poly4d_v3(ops, poly_base, vi);
+		Float2 e = v_cur.xy() - v_prev.xy();
+		Float2 a = q - v_prev.xy();
+		Bool is_axis_edge = (v_prev.x <= 1.0e-5f) & (v_cur.x <= 1.0e-5f);
+		$if (!is_axis_edge) {
+			Float t = clamp(dot(a, e) / max(dot(e, e), 1.0e-12f), 0.0f, 1.0f);
+			Float2 b = a - e * t;
+			Float d2 = dot(b, b);
+			Float s_cur = ite(vi == 0u, 1.0f, v_cur.z);
+			$if (d2 < d2_min) {
+				d2_min = d2;
+				best_s = lerp(v_prev.z, s_cur, t);
+				best_pool = lerp(v_prev.w, v_cur.w, t);
+			};
+		};
+		Float ax_w = r_wind - v_prev.x;
+		Bool c1 = q.y >= v_prev.y;
+		Bool c2 = q.y < v_cur.y;
+		Bool c3 = (e.x * a.y) > (e.y * ax_w);
+		$if ((c1 & c2 & c3) | ((!c1) & (!c2) & (!c3))) {
+			sgn = -sgn;
+		};
+		v_prev = v_cur;
+	};
+	Float d_poly = sgn * sqrt(d2_min);
+	Float d = def(d_poly);
+	Float total_arc = max(hdr1.p0.w, 1.0e-4f);
+	Float s_m = best_s * total_arc;
+	Float relief_shell = max(ite(hdr2.p1.z > 1.0e-5f, hdr2.p1.z, 0.0025f), 5.0e-4f);
+	Float surf_fade = 1.0f - smoothstep(0.0f, relief_shell, abs(d_poly));
+	Float relief_env = axis_fade * surf_fade;
+
+	Float th_amp = hdr1.p1.y;
+	$if ((th_amp > 1.0e-7f) & (hdr1.p1.w > hdr1.p1.z) & (relief_env > 1.0e-6f)) {
+		Float m_th = smoothstep(hdr1.p1.z, hdr1.p1.z + 0.025f, best_s) *
+				(1.0f - smoothstep(hdr1.p1.w - 0.025f, hdr1.p1.w, best_s)) *
+				relief_env;
+		$if (m_th > 1.0e-6f) {
+			Float th_sp = max(hdr1.p1.x, 1.0e-4f);
+			Float ph = (kTwoPi / th_sp) * s_m + theta + 0.28f * sin(s_m * 36.0f + theta * 2.0f);
+			d -= th_amp * m_th * (0.72f * sin(ph) + 0.28f * sin(2.0f * ph + 0.9f));
+		};
+	};
+
+	Float tr_amp = hdr1.p2.y;
+	$if ((tr_amp > 1.0e-7f) & (hdr1.p2.w > hdr1.p2.z) & (relief_env > 1.0e-6f)) {
+		Float m_tr = smoothstep(hdr1.p2.z, hdr1.p2.z + 0.018f, best_s) *
+				(1.0f - smoothstep(hdr1.p2.w - 0.018f, hdr1.p2.w, best_s)) *
+				relief_env;
+		$if (m_tr > 1.0e-6f) {
+			Float tr_sp = max(hdr1.p2.x, 1.0e-4f);
+			Float ring_w = sin((kTwoPi / tr_sp) * s_m);
+			Float chat_f = hdr2.p0.x;
+			Float chat_a = hdr2.p0.y;
+			Float chatter = ite((chat_f > 0.5f) & (chat_a > 1.0e-6f),
+					chat_a * sin(chat_f * theta + s_m * 160.0f), 0.0f);
+			d -= tr_amp * m_tr * (0.65f * ring_w + chatter);
+		};
+	};
+
+	return make_float4(d, u_theta, clamp(best_s, 0.0f, 1.0f), max(best_pool, 0.0f));
+}
+
+// ============================================================================
 // 5. PhaseTree Full 8-Phase IR Evaluator (Strict-XIR Register-Only Stack!)
 // ============================================================================
 
@@ -815,14 +936,15 @@ inline luisa::compute::Float3 pt_rot_inv_euler(luisa::compute::Float3 v, luisa::
 	return make_float3(r2.x, r2.y * cx - r2.z * sx, r2.y * sx + r2.z * cx);
 }
 
-// Evaluates a PhaseTree HF-DSL blueprint at local_p and returns exact 1-Lipschitz HFPhase8 (lo=ph0..3, hi=ph4..7).
-// Note: Returns Float4 pair via out params to stay 100% friendly to Luisa Callable ABI.
-inline auto make_eval_phasetree_ir_callable() {
+// Evaluates a PhaseTree HF-DSL blueprint at local_p and returns exact 1-Lipschitz HFPhase8 (lo=ph0..3, hi=ph4..7)
+// plus optional parametric surface UV & concavity pool depth (u_theta, s_arc_norm, pool_depth_m, has_uv).
+inline auto make_eval_phasetree_ir_uv_callable() {
 	using namespace luisa;
 	using namespace luisa::compute;
 
-	return Callable([](Float3 local_p, BufferVar<HFGpuSdfOp> ops, UInt op_offset, UInt op_count, Float growth_t, Float4 &r_lo, Float4 &r_hi) noexcept {
+	return Callable([](Float3 local_p, BufferVar<HFGpuSdfOp> ops, UInt op_offset, UInt op_count, Float growth_t, Float4 &r_lo, Float4 &r_hi, Float4 &r_uv_pool) noexcept {
 		HFPhase8 cur = pt8_inf();
+		Float4 uv_pool = def(make_float4(0.0f, 0.0f, 0.0f, 0.0f));
 		// 3-deep register-only Phase8 subtree stack (ZERO local memory spills!)
 		HFPhase8 st0 = pt8_inf();
 		HFPhase8 st1 = pt8_inf();
@@ -897,13 +1019,40 @@ inline auto make_eval_phasetree_ir_callable() {
 				cur.lo -= op.p0.w;
 				cur.hi -= op.p0.w;
 			}
+			$elif (code == uint(HF_OP_SCULPT_REVOLVE_PROFILE)) {
+				$if ((op.meta.w & (1u << 31u)) != 0u) {
+					UInt rev_ph = op.meta.z & 7u;
+					Float4 rv = pt_eval_revolve_profile_dsl(q_xf, ops, op_offset + i);
+					cur = pt8_over_single(cur, rv.x * xf_sc, rev_ph);
+					uv_pool = make_float4(rv.y, rv.z, rv.w, 1.0f);
+					i += op.meta.y + 1u;
+					$continue;
+				};
+			}
+			$elif (code == uint(HF_OP_SCULPT_PRESS)) {
+				Float3 r_pr = local_p - op.p0.xyz();
+				Float3 n_pr = op.p1.xyz();
+				Float w_pr = dot(r_pr, n_pr);
+				Float rho = length(r_pr - n_pr * w_pr);
+				Float rad = max(op.p0.w, 1.0e-4f);
+				Float q_pr = min(rho / rad, 1.0f);
+				Float s_pr = 1.0f - q_pr * q_pr;
+				Float k_rad = s_pr * s_pr * s_pr;
+				Float h_flat = max(op.p2.x, 0.001f);
+				Float h_fall = max(op.p2.y, 0.001f);
+				Float wn_t = clamp((abs(w_pr) - h_flat) / h_fall, 0.0f, 1.0f);
+				Float w_n = 1.0f - wn_t * wn_t * (3.0f - 2.0f * wn_t);
+				Float press_d = max(op.p1.w, 0.0f) * k_rad * w_n;
+				cur.lo += press_d;
+				cur.hi += press_d;
+			}
 			$elif (code == uint(HF_OP_PT_LAYERED)) {
 				UInt ph = op.meta.w & 7u;
-				cur = pt8_layered(cur, max(op.p0.w, 0.003f), ph);
+				cur = pt8_layered(cur, max(op.p0.w, 0.0003f), ph);
 			}
 			$elif (code == uint(HF_OP_PT_SMOOTH_LAYERED)) {
 				UInt ph = op.meta.w & 7u;
-				cur = pt8_smooth_layered(cur, max(op.p0.w, 0.003f), max(op.p2.w, 0.005f), ph);
+				cur = pt8_smooth_layered(cur, max(op.p0.w, 0.0003f), max(op.p2.w, 0.005f), ph);
 			}
 			$elif (code == uint(HF_OP_PT_SHRINK)) {
 				cur = pt8_shrink(cur, op.p0.w);
@@ -1136,6 +1285,18 @@ inline auto make_eval_phasetree_ir_callable() {
 
 		r_lo = cur.lo;
 		r_hi = cur.hi;
+		r_uv_pool = uv_pool;
+	});
+}
+
+// Backward-compatible wrapper omitting UV/pool out parameter.
+inline auto make_eval_phasetree_ir_callable() {
+	using namespace luisa;
+	using namespace luisa::compute;
+	auto eval_uv = make_eval_phasetree_ir_uv_callable();
+	return Callable([eval_uv](Float3 local_p, BufferVar<HFGpuSdfOp> ops, UInt op_offset, UInt op_count, Float growth_t, Float4 &r_lo, Float4 &r_hi) noexcept {
+		Float4 dummy_uv = def(make_float4(0.0f));
+		eval_uv(local_p, ops, op_offset, op_count, growth_t, r_lo, r_hi, dummy_uv);
 	});
 }
 

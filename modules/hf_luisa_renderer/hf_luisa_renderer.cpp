@@ -255,6 +255,11 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 	if (p_dict.has("allow_brick_cache")) {
 		r_bp.allow_brick_cache = bool(p_dict["allow_brick_cache"]);
 	}
+	if (p_dict.has("lipschitz_upper")) {
+		r_bp.lip_bound = MAX(r_bp.lip_bound, float(p_dict["lipschitz_upper"]));
+	} else if (p_dict.has("lip_bound")) {
+		r_bp.lip_bound = MAX(r_bp.lip_bound, float(p_dict["lip_bound"]));
+	}
 	if (p_dict.has("default_mat")) {
 		r_bp.default_mat_id = parse_variant_mat_id(p_dict["default_mat"], hf::HF_AMAT_LIVE_CLAY);
 	} else if (p_dict.has("default_mat_id")) {
@@ -732,6 +737,111 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 					op.p2[2] = 1.0f;
 				}
 			} break;
+			case hf::HF_OP_SCULPT_PRESS: {
+				if (od.has("pos")) extract_vec3(od["pos"], op.p0);
+				op.p0[3] = od.has("r") ? float(od["r"]) : (od.has("radius") ? float(od["radius"]) : 0.012f);
+				float n[3] = { 0.0f, 1.0f, 0.0f };
+				if (od.has("normal")) extract_vec3(od["normal"], n, 0.0f, 1.0f, 0.0f);
+				float nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+				if (nl > 1.0e-6f) {
+					op.p1[0] = n[0] / nl;
+					op.p1[1] = n[1] / nl;
+					op.p1[2] = n[2] / nl;
+				} else {
+					op.p1[0] = 0.0f;
+					op.p1[1] = 1.0f;
+					op.p1[2] = 0.0f;
+				}
+				op.p1[3] = MAX(od.has("depth") ? float(od["depth"]) : 0.001f, 0.0f);
+				op.p2[0] = od.has("h_flat") ? float(od["h_flat"]) : 0.018f;
+				op.p2[1] = od.has("h_fall") ? float(od["h_fall"]) : 0.012f;
+				op.p2[2] = od.has("rim_bulge") ? float(od["rim_bulge"]) : 0.0f;
+				op.p2[3] = od.has("aspect") ? float(od["aspect"]) : 1.0f;
+			} break;
+			case hf::HF_OP_SCULPT_REVOLVE_PROFILE: {
+				if (!od.has("vertices") || od["vertices"].get_type() != Variant::ARRAY) {
+					r_err = "SCULPT_REVOLVE_PROFILE missing vertices array";
+					return false;
+				}
+				Array verts_arr = od["vertices"];
+				int n_verts = verts_arr.size();
+				if (n_verts < 3 || n_verts > 128) {
+					r_err = "SCULPT_REVOLVE_PROFILE vertex count must be in [3, 128]";
+					return false;
+				}
+				uint32_t rev_ph = od.has("phase") ? static_cast<uint32_t>(CLAMP(int(od["phase"]), 0, 7)) : 0u;
+				uint32_t n_poly_ops = static_cast<uint32_t>((n_verts + 2) / 3);
+				uint32_t total_data_ops = 2u + n_poly_ops;
+				float lip_b = MAX(od.has("lip_bound") ? float(od["lip_bound"]) : 1.0f, 1.0f);
+				r_bp.lip_bound = MAX(r_bp.lip_bound, lip_b);
+
+				hf::HFSdfOpPod hdr0;
+				hdr0.op_code = hf::HF_OP_SCULPT_REVOLVE_PROFILE;
+				hdr0.combine_op = total_data_ops;
+				hdr0.mat_id = (rev_ph & 7u) | ((static_cast<uint32_t>(n_verts) & 0xFFu) << 8u);
+				hdr0.aux = (1u << 31u);
+				hdr0.p0[0] = od.has("r_a2_m") ? float(od["r_a2_m"]) : 0.0f;
+				hdr0.p0[1] = od.has("r_phi2_rad") ? float(od["r_phi2_rad"]) : 0.0f;
+				hdr0.p0[2] = od.has("r_a3_m") ? float(od["r_a3_m"]) : 0.0f;
+				hdr0.p0[3] = od.has("r_phi3_rad") ? float(od["r_phi3_rad"]) : 0.0f;
+				hdr0.p1[0] = od.has("y_b2_m") ? float(od["y_b2_m"]) : 0.0f;
+				hdr0.p1[1] = od.has("y_psi2_rad") ? float(od["y_psi2_rad"]) : 0.0f;
+				hdr0.p1[2] = od.has("y_b3_m") ? float(od["y_b3_m"]) : 0.0f;
+				hdr0.p1[3] = od.has("y_psi3_rad") ? float(od["y_psi3_rad"]) : 0.0f;
+				hdr0.p2[0] = od.has("r_env_m") ? float(od["r_env_m"]) : 0.025f;
+				hdr0.p2[1] = od.has("y_env_lo_m") ? float(od["y_env_lo_m"]) : 0.02f;
+				hdr0.p2[2] = od.has("y_env_hi_m") ? float(od["y_env_hi_m"]) : 0.06f;
+				hdr0.p2[3] = 1.0f / lip_b;
+				r_bp.ops.push_back(hdr0);
+
+				hf::HFSdfOpPod hdr1;
+				hdr1.op_code = hf::HF_OP_SCULPT_REVOLVE_PROFILE;
+				if (od.has("pos")) extract_vec3(od["pos"], hdr1.p0);
+				hdr1.p0[3] = od.has("total_arc_length_m") ? float(od["total_arc_length_m"]) : 0.30f;
+				hdr1.p1[0] = od.has("throw_spacing_m") ? float(od["throw_spacing_m"]) : 0.004f;
+				hdr1.p1[1] = od.has("throw_amp_m") ? float(od["throw_amp_m"]) : 0.0f;
+				hdr1.p1[2] = od.has("throw_s_lo") ? float(od["throw_s_lo"]) : 0.0f;
+				hdr1.p1[3] = od.has("throw_s_hi") ? float(od["throw_s_hi"]) : 0.0f;
+				hdr1.p2[0] = od.has("trim_spacing_m") ? float(od["trim_spacing_m"]) : 0.003f;
+				hdr1.p2[1] = od.has("trim_amp_m") ? float(od["trim_amp_m"]) : 0.0f;
+				hdr1.p2[2] = od.has("trim_s_lo") ? float(od["trim_s_lo"]) : 0.0f;
+				hdr1.p2[3] = od.has("trim_s_hi") ? float(od["trim_s_hi"]) : 0.0f;
+				r_bp.ops.push_back(hdr1);
+
+				hf::HFSdfOpPod hdr2;
+				hdr2.op_code = hf::HF_OP_SCULPT_REVOLVE_PROFILE;
+				hdr2.p0[0] = od.has("trim_chatter_freq") ? float(od["trim_chatter_freq"]) : 0.0f;
+				hdr2.p0[1] = od.has("trim_chatter_amp") ? float(od["trim_chatter_amp"]) : 0.0f;
+				hdr2.p0[2] = od.has("r_max_bb") ? float(od["r_max_bb"]) : 0.25f;
+				hdr2.p0[3] = od.has("y_min_bb") ? float(od["y_min_bb"]) : -0.05f;
+				hdr2.p1[0] = od.has("y_max_bb") ? float(od["y_max_bb"]) : 0.25f;
+				hdr2.p1[1] = od.has("axis_fade_radius_m") ? float(od["axis_fade_radius_m"]) : hdr0.p2[0];
+				hdr2.p1[2] = od.has("relief_shell_m") ? float(od["relief_shell_m"]) : 0.0025f;
+				hdr2.p1[3] = 0.0f;
+				r_bp.ops.push_back(hdr2);
+
+				for (uint32_t c = 0u; c < n_poly_ops; ++c) {
+					hf::HFSdfOpPod dop;
+					dop.op_code = hf::HF_OP_SCULPT_REVOLVE_PROFILE;
+					for (uint32_t l = 0u; l < 3u; ++l) {
+						int vi = static_cast<int>(c * 3u + l);
+						if (vi >= n_verts) {
+							break;
+						}
+						if (verts_arr[vi].get_type() != Variant::ARRAY) {
+							continue;
+						}
+						Array ptv = verts_arr[vi];
+						float *dst = (l == 0u) ? dop.p0 : ((l == 1u) ? dop.p1 : dop.p2);
+						if (ptv.size() >= 1) dst[0] = float(ptv[0]);
+						if (ptv.size() >= 2) dst[1] = float(ptv[1]);
+						if (ptv.size() >= 3) dst[2] = float(ptv[2]);
+						if (ptv.size() >= 4) dst[3] = float(ptv[3]);
+					}
+					r_bp.ops.push_back(dop);
+				}
+				continue;
+			}
 			default:
 				break;
 		}
@@ -2097,7 +2207,7 @@ void HFLuisaRenderer::set_camera(float p_yaw, float p_pitch_deg, float p_dist) {
 
 	spike2_params.camera_yaw = p_yaw;
 	spike2_params.camera_pitch_deg = CLAMP(p_pitch_deg, 6.0f, 84.0f);
-	spike2_params.camera_dist = CLAMP(p_dist, 2.0f, 135.0f);
+	spike2_params.camera_dist = CLAMP(p_dist, 0.25f, 135.0f);
 }
 
 void HFLuisaRenderer::set_camera_target(float p_x, float p_y, float p_z) {
@@ -2113,7 +2223,7 @@ void HFLuisaRenderer::set_camera_target(float p_x, float p_y, float p_z) {
 
 void HFLuisaRenderer::set_camera_fov(float p_fov_deg) {
 	MutexLock lock(params_mtx);
-	spike2_params.camera_fov_deg = (p_fov_deg <= 0.0f) ? 0.0f : CLAMP(p_fov_deg, 18.0f, 85.0f);
+	spike2_params.camera_fov_deg = (p_fov_deg <= 0.0f) ? 0.0f : CLAMP(p_fov_deg, 12.0f, 85.0f);
 }
 
 void HFLuisaRenderer::set_whitebox_params(float p_wetness, float p_hat_tilt_deg, bool p_stop_motion_12fps, bool p_show_normals) {
@@ -3325,6 +3435,114 @@ void HFLuisaRenderer::set_lookdev_overrides(const Dictionary &p_ld_dict) {
 	gbuffer_pipeline.set_lookdev_overrides(ld);
 }
 
+void HFLuisaRenderer::_rt_apply_weather_rt_texture() {
+	if (!initialized || !luisa_device || !luisa_stream || !gbuffer_pipeline.is_ready()) {
+		last_op_ok.store(false, std::memory_order_release);
+		return;
+	}
+	std::vector<uint8_t> rgba8;
+	uint32_t w = 0u, h = 0u;
+	hf::HFWeatherRtParamsPod params;
+	{
+		MutexLock lock(params_mtx);
+		rgba8 = pending_weather_rt_rgba8;
+		w = pending_weather_rt_w;
+		h = pending_weather_rt_h;
+		params = pending_weather_rt_params;
+	}
+	if (w == 0u || h == 0u || rgba8.size() < size_t(w) * size_t(h) * 4u) {
+		last_op_ok.store(false, std::memory_order_release);
+		return;
+	}
+	gbuffer_pipeline.set_weather_rt_texture(*luisa_device, *luisa_stream, rgba8, w, h, params);
+	last_op_ok.store(true, std::memory_order_release);
+}
+
+void HFLuisaRenderer::_rt_clear_weather_rt_texture() {
+	if (gbuffer_pipeline.is_ready()) {
+		gbuffer_pipeline.clear_weather_rt_texture();
+	}
+}
+
+bool HFLuisaRenderer::set_weather_rt_texture(const String &p_png_path, const Dictionary &p_params) {
+	if (!initialized || p_png_path.is_empty()) {
+		return false;
+	}
+	Ref<FileAccess> fa = FileAccess::open(p_png_path, FileAccess::READ);
+	if (fa.is_null()) {
+		ERR_PRINT(vformat("HFLuisaRenderer::set_weather_rt_texture: failed to open '%s'", p_png_path));
+		return false;
+	}
+	PackedByteArray png_bytes = fa->get_buffer(fa->get_length());
+	Ref<::Image> img;
+	img.instantiate();
+	Error err = img->load_png_from_buffer(png_bytes);
+	if (err != OK || img->is_empty()) {
+		ERR_PRINT(vformat("HFLuisaRenderer::set_weather_rt_texture: failed to decode PNG '%s' (err=%d)", p_png_path, int(err)));
+		return false;
+	}
+	if (img->get_format() != ::Image::FORMAT_RGBA8) {
+		img->convert(::Image::FORMAT_RGBA8);
+	}
+	PackedByteArray raw = img->get_data();
+	uint32_t w = static_cast<uint32_t>(img->get_width());
+	uint32_t h = static_cast<uint32_t>(img->get_height());
+	if (w == 0u || h == 0u || size_t(raw.size()) < size_t(w) * size_t(h) * 4u) {
+		return false;
+	}
+
+	hf::HFWeatherRtParamsPod wp;
+	wp.enabled = p_params.has("enabled") ? bool(p_params["enabled"]) : true;
+	if (p_params.has("target_mat")) {
+		wp.target_mat_id = parse_variant_mat_id(p_params["target_mat"], 0xFFu);
+	} else if (p_params.has("target_mat_id")) {
+		int tid = int(p_params["target_mat_id"]);
+		wp.target_mat_id = (tid < 0) ? 0xFFu : static_cast<uint32_t>(CLAMP(tid, 0, 255));
+	}
+	if (p_params.has("stain_color")) extract_color_linear(p_params["stain_color"], wp.stain_color);
+	if (p_params.has("rub_color")) extract_color_linear(p_params["rub_color"], wp.rub_color);
+	if (p_params.has("coat_tint")) extract_color_linear(p_params["coat_tint"], wp.coat_tint);
+	if (p_params.has("groove_tau_rgb")) extract_vec3(p_params["groove_tau_rgb"], wp.groove_tau_rgb, wp.groove_tau_rgb[0], wp.groove_tau_rgb[1], wp.groove_tau_rgb[2]);
+	if (p_params.has("groove_ref_m")) wp.groove_ref_m = MAX(float(p_params["groove_ref_m"]), 1.0e-4f);
+	if (p_params.has("exposure_strength")) wp.exposure_strength = float(p_params["exposure_strength"]);
+	if (p_params.has("grip_strength")) wp.grip_strength = float(p_params["grip_strength"]);
+	if (p_params.has("stain_strength")) wp.stain_strength = float(p_params["stain_strength"]);
+	if (p_params.has("rub_strength")) wp.rub_strength = float(p_params["rub_strength"]);
+	if (p_params.has("mottle_strength")) wp.mottle_strength = float(p_params["mottle_strength"]);
+	if (p_params.has("groove_strength")) wp.groove_strength = float(p_params["groove_strength"]);
+
+	{
+		MutexLock lock(params_mtx);
+		pending_weather_rt_rgba8.assign(raw.ptr(), raw.ptr() + size_t(w) * size_t(h) * 4u);
+		pending_weather_rt_w = w;
+		pending_weather_rt_h = h;
+		pending_weather_rt_params = wp;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	ERR_FAIL_NULL_V(rs, false);
+	last_op_ok.store(false, std::memory_order_release);
+	if (rs->is_on_render_thread()) {
+		_rt_apply_weather_rt_texture();
+	} else {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_apply_weather_rt_texture));
+		rs->sync();
+	}
+	return last_op_ok.load(std::memory_order_acquire);
+}
+
+void HFLuisaRenderer::clear_weather_rt_texture() {
+	if (!initialized) {
+		return;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_clear_weather_rt_texture));
+		rs->sync();
+	} else {
+		_rt_clear_weather_rt_texture();
+	}
+}
+
 bool HFLuisaRenderer::capture_screenshot_png(const String &p_path) {
 	return save_screenshot_png(p_path);
 }
@@ -4362,6 +4580,8 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_post_params", "post_dict"), &HFLuisaRenderer::set_post_params);
 	ClassDB::bind_method(D_METHOD("clear_post_override"), &HFLuisaRenderer::clear_post_override);
 	ClassDB::bind_method(D_METHOD("set_lookdev_overrides", "ld_dict"), &HFLuisaRenderer::set_lookdev_overrides);
+	ClassDB::bind_method(D_METHOD("set_weather_rt_texture", "png_path", "params"), &HFLuisaRenderer::set_weather_rt_texture, DEFVAL(Dictionary()));
+	ClassDB::bind_method(D_METHOD("clear_weather_rt_texture"), &HFLuisaRenderer::clear_weather_rt_texture);
 	ClassDB::bind_method(D_METHOD("capture_screenshot_png", "path"), &HFLuisaRenderer::capture_screenshot_png);
 	ClassDB::bind_method(D_METHOD("analyze_image_histogram", "roi_uv", "target_entity_id"), &HFLuisaRenderer::analyze_image_histogram, DEFVAL(Rect2(0.0f, 0.0f, 1.0f, 1.0f)), DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("sample_surface_state", "screen_uv"), &HFLuisaRenderer::sample_surface_state);

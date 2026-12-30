@@ -40,6 +40,8 @@ uint32_t parse_sdf_op_code(const std::string &p_name) {
 	if (s == "SYMMETRY_MIRROR" || s == "MIRROR") return HF_OP_SYMMETRY_MIRROR;
 	if (s == "POLAR_REPEAT" || s == "POLAR") return HF_OP_POLAR_REPEAT;
 	if (s == "LOCAL_XFORM" || s == "XFORM" || s == "TRANSFORM") return HF_OP_LOCAL_XFORM;
+	if (s == "SCULPT_PRESS" || s == "PRESS") return HF_OP_SCULPT_PRESS;
+	if (s == "SCULPT_REVOLVE_PROFILE" || s == "REVOLVE_PROFILE") return HF_OP_SCULPT_REVOLVE_PROFILE;
 	if (s == "PT_LAYERED" || s == "LAYERED") return HF_OP_PT_LAYERED;
 	if (s == "PT_SMOOTH_LAYERED" || s == "SMOOTH_LAYERED") return HF_OP_PT_SMOOTH_LAYERED;
 	if (s == "PT_SHRINK" || s == "SHRINK") return HF_OP_PT_SHRINK;
