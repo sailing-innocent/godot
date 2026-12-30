@@ -109,12 +109,12 @@ env_hf.Prepend(
 )
 
 # Public preprocessor defines mirroring the compiled LuisaCompute binaries.
-_public_defines = list(_consumer.get("public_defines") or [])
-if _consumer.get("stl", "eastl") == "eastl":
-    # Match EASTL export/project macros expected by Luisa's EASTL headers.
-    for _extra_def in ("LC_EASTL_EXPORT=1", "EASTL_PROJECT=1"):
-        if _extra_def not in _public_defines:
-            _public_defines.append(_extra_def)
+# Note: EASTL_PROJECT / LC_EASTL_EXPORT are private to luisa-core's own build;
+# consumers must leave them undefined so EASTL_API resolves to dllimport.
+_public_defines = [
+    d for d in (_consumer.get("public_defines") or [])
+    if d not in ("LC_EASTL_EXPORT=1", "EASTL_PROJECT=1", "LC_EASTL_EXPORT", "EASTL_PROJECT")
+]
 env_hf.AppendUnique(CPPDEFINES=_public_defines)
 
 # Link against LuisaCompute SDK libraries (raw LINKFLAGS avoids SCons LIBSUFFIX mangling).

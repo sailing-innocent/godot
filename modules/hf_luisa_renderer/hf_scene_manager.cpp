@@ -138,7 +138,12 @@ static inline HFSpike2Uniforms build_cull_camera_uniforms(const HFSpike2Params &
 	const float vvz = uux * wwy - uuy * wwx;
 
 	const float aspect = float(std::max(p_w, 1u)) / float(std::max(p_h, 1u));
-	u.cam_ro_focal = make_float4(rox, roy, roz, 1.85f);
+	float focal = 1.85f;
+	if (p_params.camera_fov_deg > 1.0f) {
+		const float half_fov_rad = std::clamp(p_params.camera_fov_deg, 18.0f, 68.0f) * 0.5f * (kPi / 180.0f);
+		focal = 1.0f / std::max(std::tan(half_fov_rad), 0.1f);
+	}
+	u.cam_ro_focal = make_float4(rox, roy, roz, focal);
 	u.cam_right_aspect = make_float4(uux, uuy, uuz, aspect);
 	u.cam_up_tmax = make_float4(vvx, vvy, vvz, 260.0f);
 	u.cam_fwd_time = make_float4(wwx, wwy, wwz, p_params.time_sec);
