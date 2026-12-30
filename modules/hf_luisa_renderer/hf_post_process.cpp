@@ -218,9 +218,12 @@ bool HFPostProcess::initialize(Device &p_device, double *r_compile_ms) {
 				-0.05289685f * v.x + 1.15190313f * v.y - 0.09896118f * v.z,
 				-0.05297163f * v.x - 0.09804345f * v.y + 1.15107367f * v.z);
 		out = clamp(out, 0.0f, 1.0f);
-		// Gentle soft top-end rolloff keeping pure specular highlights silky instead of harsh 255 clip!
-		out = out / (1.0f + max(out - 0.92f, make_float3(0.0f)) * (0.45f * sh));
-		return clamp(out, 0.0f, 0.996f);
+		// Gentle soft top-end rolloff for gameplay presets (sh > 0.55); exact Psycles neutral AgX when sh <= 0.55!
+		$if (sh > 0.55f) {
+			out = out / (1.0f + max(out - 0.92f, make_float3(0.0f)) * (0.45f * sh));
+			out = clamp(out, 0.0f, 0.996f);
+		};
+		return out;
 	};
 
 	Callable cascade_origin_vs_p = [](UInt c, Var<HFSpike2Uniforms> u) noexcept {

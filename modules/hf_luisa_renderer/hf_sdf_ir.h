@@ -52,6 +52,9 @@ static constexpr uint32_t kPtPhaseFlagKintsugi = 1u << 4u; // Molten gold kintsu
 // Runtime feature flags in HFSpike2Params::pt_flags
 static constexpr uint32_t kPtOptRefract = 1u << 0u;
 static constexpr uint32_t kPtOptCrossPhaseShade = 1u << 1u;
+static constexpr uint32_t kPtOptSkipNormal = 1u << 2u;   // Spike 5A: skip 4-tap gradient & hit UV to isolate normal cost
+static constexpr uint32_t kPtOptTightEnv = 1u << 3u;     // Spike 5A: O(1) tight cylinder + cavity early-out & adaptive Lip step
+static constexpr uint32_t kPtOptVisCounters = 1u << 4u;  // Spike 5A: accumulate per-pixel GPU step/eval anatomy counters
 
 static constexpr uint32_t kTileSize = 16u;
 static constexpr uint32_t kMaxTileX = 256u; // supports up to 4096px wide

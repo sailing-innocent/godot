@@ -49,6 +49,24 @@ LUISA_STRUCT(HFGpuWeatherRtUniforms,
 		exp_grip_grv_en,
 		target_mat_pad) {};
 
+// Spike 5B: Unified Ceramic Lookdev Prefiltered IBL + BRDF LUT + Offline-Baked Bent-Normal/AO Uniforms
+struct HFGpuCeramicIblUniforms {
+	luisa::uint4 flags_dims;    // x = enabled (0/1), y = stage_mask (S1..S5), z = env_w | (env_h << 16), w = mip_cnt | (has_aob << 8)
+	luisa::uint4 lut_aob_dims;  // x = brdf_w, y = brdf_h, z = aob_w, w = aob_h
+	luisa::float4 scales_maxrad;// x = env_max_radiance, y = diff_scale, z = spec_scale, w = coat_scale
+	luisa::float4 ao_bounce_var;// x = bent_normal_str, y = baked_ao_str, z = interior_bounce_str, w = micro_rough_var
+	luisa::float4 floor_albedo; // xyz = studio_floor_albedo, w = 0
+	luisa::float4 dome_bg;      // xyz = studio dome bg linear RGB, w = 0
+};
+
+LUISA_STRUCT(HFGpuCeramicIblUniforms,
+		flags_dims,
+		lut_aob_dims,
+		scales_maxrad,
+		ao_bounce_var,
+		floor_albedo,
+		dome_bg) {};
+
 namespace {
 
 static constexpr float kPi = 3.14159265359f;
@@ -1001,7 +1019,11 @@ struct HFLightingAtmosphere::Impl {
 	Image<float> half_shadow_ao;     // W/2 x H/2 HALF4: (sun_sha, contact_ao, macro_ao, linear_depth)
 	Image<float> volumetric_quarter; // W/4 x H/4 HALF4: (godray_steam_rgb, steam_alpha)
 	Image<float> weather_rt_tex;     // Spike 4C: RGBA8 Sculpt IR weathering atlas (4x4 neutral dummy when off)
+	Image<float> env_ibl_tex;        // Spike 5B: RGBM-encoded stacked equirectangular prefiltered studio IBL atlas
+	Image<float> brdf_lut_tex;       // Spike 5B: RGBA8 split-sum GGX BRDF integration LUT
+	Image<float> baked_ao_bent_tex;  // Spike 5B: RGBA8 offline-baked Bent Normal (RGB) + Multi-Scale AO (A)
 	HFGpuWeatherRtUniforms cached_gpu_wu = {};
+	HFGpuCeramicIblUniforms cached_gpu_cibl = {};
 
 	uint32_t screen_w = 0u;
 	uint32_t screen_h = 0u;
@@ -1078,8 +1100,8 @@ struct HFLightingAtmosphere::Impl {
 			Buffer<HFGpuLightDesc>, Buffer<uint>, Buffer<uint>,
 			Buffer<HFGpuEnvVolume>,
 			Image<float>, Image<uint>, Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>,
-			Image<float>, Image<float>, Image<float>, Image<float>,
-			HFSpike2Uniforms, HFGpuEnvLightingUniforms, HFGpuWeatherRtUniforms>>
+			Image<float>, Image<float>, Image<float>, Image<float>, Image<float>, Image<float>, Image<float>,
+			HFSpike2Uniforms, HFGpuEnvLightingUniforms, HFGpuWeatherRtUniforms, HFGpuCeramicIblUniforms>>
 			sh_deferred_pbr;
 
 	std::optional<Shader2D<
@@ -1092,7 +1114,7 @@ struct HFLightingAtmosphere::Impl {
 			Buffer<HFGpuLightDesc>, Buffer<HFGpuEnvVolume>, Buffer<HFGpuVfxArc>,
 			Image<float>, Image<float>, Image<uint>, Image<float>, Image<float>, Image<float>,
 			Image<float>, Image<float>, Image<float>,
-			HFSpike2Uniforms, HFGpuEnvLightingUniforms, HFGpuPhaseTreeUniforms>>
+			HFSpike2Uniforms, HFGpuEnvLightingUniforms, HFGpuPhaseTreeUniforms, HFGpuCeramicIblUniforms>>
 			sh_transparent_atmo;
 
 	std::optional<Shader1D<
@@ -1139,8 +1161,11 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 	impl->tile_light_counts = p_device.create_buffer<uint>(max_tiles);
 	impl->tile_light_lists = p_device.create_buffer<uint>(max_tiles * kMaxLightsPerTile);
 	impl->sample_out_buf = p_device.create_buffer<uint>(24u);
-	// Allocate a 4x4 neutral dummy weather_rt texture so Pass 2B always has a valid descriptor bound.
+	// Allocate 4x4 neutral dummy textures so Pass 2B always has valid descriptors bound.
 	impl->weather_rt_tex = p_device.create_image<float>(PixelStorage::BYTE4, 4u, 4u);
+	impl->env_ibl_tex = p_device.create_image<float>(PixelStorage::BYTE4, 4u, 4u);
+	impl->brdf_lut_tex = p_device.create_image<float>(PixelStorage::BYTE4, 4u, 4u);
+	impl->baked_ao_bent_tex = p_device.create_image<float>(PixelStorage::BYTE4, 4u, 4u);
 	impl->cached_gpu_wu = {};
 	impl->cached_gpu_wu.stain_col_str = make_float4(0.068f, 0.026f, 0.004f, 0.0f);
 	impl->cached_gpu_wu.rub_col_str = make_float4(0.125f, 0.118f, 0.098f, 0.0f);
@@ -1148,6 +1173,13 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 	impl->cached_gpu_wu.groove_tau_ref = make_float4(2.40f, 0.55f, 0.65f, 0.014f);
 	impl->cached_gpu_wu.exp_grip_grv_en = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 	impl->cached_gpu_wu.target_mat_pad = make_uint4(0xFFu, 4u, 4u, 0u);
+	impl->cached_gpu_cibl = {};
+	impl->cached_gpu_cibl.flags_dims = make_uint4(0u, 0u, 4u | (4u << 16u), 1u);
+	impl->cached_gpu_cibl.lut_aob_dims = make_uint4(4u, 4u, 4u, 4u);
+	impl->cached_gpu_cibl.scales_maxrad = make_float4(16.0f, 1.0f, 1.0f, 1.0f);
+	impl->cached_gpu_cibl.ao_bounce_var = make_float4(1.0f, 1.0f, 0.45f, 0.04f);
+	impl->cached_gpu_cibl.floor_albedo = make_float4(0.85f, 0.80f, 0.74f, 0.0f);
+	impl->cached_gpu_cibl.dome_bg = make_float4(0.1912f, 0.1793f, 0.1646f, 0.0f);
 
 	// ========================================================================
 	// Shared 3-Cascade Sampling Callables (strictly consistent with Pass 1)
@@ -1664,11 +1696,15 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 									  ImageFloat in_gbuf3b,
 									  ImageFloat in_surf_uv,
 									  ImageFloat in_weather_rt,
+									  ImageFloat in_env_ibl,
+									  ImageFloat in_brdf_lut,
+									  ImageFloat in_baked_ao_bent,
 									  ImageFloat in_half_shadow_ao,
 									  ImageFloat out_lit_hdr,
 									  Var<HFSpike2Uniforms> u,
 									  Var<HFGpuEnvLightingUniforms> eu,
-									  Var<HFGpuWeatherRtUniforms> wu) noexcept {
+									  Var<HFGpuWeatherRtUniforms> wu,
+									  Var<HFGpuCeramicIblUniforms> cibl) noexcept {
 		set_block_size(16u, 16u, 1u);
 		UInt2 px = dispatch_id().xy();
 		UInt2 res = dispatch_size().xy();
@@ -1787,12 +1823,15 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 		// Wave 1: Zero-VRAM-overhead Per-Op Craft Tint (8-bit 256-slot palette preserving stoneware/glaze/bronze micro-detail!)
 		mat_lib::apply_craft_tint(tint_id, mat_id, mat_buf, craft_tint_buf_in, surf);
 
-		// Spike 4C: Real-Time Sculpt IR Parametric Ceramic Weathering, Groove Pooling & Macro Roughness Zoning!
+		// Spike 4C & 5B: Real-Time Sculpt IR Parametric Ceramic Weathering, Groove Pooling & Macro Roughness Zoning!
 		Float3 ceramic_coat_tint = def(make_float3(1.0f));
 		Bool ceramic_rt_active = def(false);
+		Bool cibl_on = (cibl.flags_dims.x != 0u);
+		UInt cibl_mask = cibl.flags_dims.y;
+		Bool allow_weather_rt = (!cibl_on) | ((cibl_mask & 8u) != 0u);
 		Float4 suv = in_surf_uv.read(px);
 		Bool wu_mat_ok = (wu.target_mat_pad.x == 0xFFu) | (mat_id == wu.target_mat_pad.x);
-		$if (is_dyn & (wu.exp_grip_grv_en.w > 0.5f) & (suv.w > 0.5f) & wu_mat_ok) {
+		$if (is_dyn & allow_weather_rt & (wu.exp_grip_grv_en.w > 0.5f) & (suv.w > 0.5f) & wu_mat_ok) {
 			ceramic_rt_active = true;
 			// Bilinear sample weather_rt atlas (REPEAT in u_theta, clamped in s_arc_norm)
 			Float u_w = fract(suv.x);
@@ -1830,25 +1869,26 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 			Float g_fac = clamp(g_depth / g_ref, 0.0f, 1.6f) * wu.exp_grip_grv_en.z;
 			surf.albedo *= exp(-wu.groove_tau_ref.xyz() * g_fac);
 
-			// 2. Kiln glaze mottle & localized rim/belly rub-through
+			// 2. Kiln glaze mottle & localized rim/belly rub-through (restrained ceramic wear, no grey washout!)
 			Float rub_pos = clamp((rub_m - 0.5f) * 2.0f, 0.0f, 1.0f) * wu.rub_col_str.w;
 			Float mottle_neg = clamp((0.5f - rub_m) * 2.0f, 0.0f, 1.0f) * wu.coat_tint_mottle.w;
-			surf.albedo *= (1.0f - mottle_neg * 0.28f);
-			surf.albedo = lerp(surf.albedo, wu.rub_col_str.xyz(), clamp(rub_pos * 0.58f, 0.0f, 0.72f));
+			surf.albedo *= (1.0f - mottle_neg * 0.22f);
+			surf.albedo = lerp(surf.albedo, wu.rub_col_str.xyz(), clamp(rub_pos * 0.16f, 0.0f, 0.28f));
 
 			// 3. Macro Roughness Zoning (exposure roughens belly/rim, grip polishes handling band)
 			Float exp_str = wu.exp_grip_grv_en.x;
 			Float grip_str = wu.exp_grip_grv_en.y;
-			surf.roughness = clamp(surf.roughness + exp_v * 0.14f * exp_str - grip_v * 0.09f * grip_str + rub_pos * 0.18f, 0.05f, 0.94f);
-			surf.clearcoat_rough = clamp(surf.clearcoat_rough + exp_v * 0.08f * exp_str - grip_v * 0.045f * grip_str, 0.03f, 0.42f);
-			surf.clearcoat = clamp(surf.clearcoat * (1.0f - rub_pos * 0.45f), 0.0f, 1.0f);
+			surf.roughness = clamp(surf.roughness + exp_v * 0.12f * exp_str - grip_v * 0.08f * grip_str + rub_pos * 0.14f, 0.05f, 0.94f);
+			surf.clearcoat_rough = clamp(surf.clearcoat_rough + exp_v * 0.07f * exp_str - grip_v * 0.04f * grip_str, 0.03f, 0.42f);
+			surf.clearcoat = clamp(surf.clearcoat * (1.0f - rub_pos * 0.32f), 0.0f, 1.0f);
 
-			// 4. Residual Tea Stain / Deposit (interior well & pooled rings: dark warm tea-brown + duller coat)
+			// 4. Residual Tea Stain / Iron Runoff Deposit (interior well & upper rim streaks)
 			Float stain_mix = clamp(stain_v * wu.stain_col_str.w, 0.0f, 0.92f);
-			surf.albedo = lerp(surf.albedo, wu.stain_col_str.xyz(), stain_mix);
-			surf.roughness = clamp(lerp(surf.roughness, 0.62f, stain_mix * 0.75f), 0.05f, 0.95f);
-			surf.clearcoat *= (1.0f - stain_mix * 0.68f);
-			surf.clearcoat_rough = clamp(lerp(surf.clearcoat_rough, 0.36f, stain_mix * 0.65f), 0.03f, 0.50f);
+			Float runoff_mix = clamp(exp_v * exp_str * 0.35f * (1.0f - grip_v * 0.65f), 0.0f, 0.36f);
+			surf.albedo = lerp(surf.albedo, wu.stain_col_str.xyz(), max(stain_mix, runoff_mix * 0.55f));
+			surf.roughness = clamp(lerp(surf.roughness, 0.58f, stain_mix * 0.72f), 0.05f, 0.95f);
+			surf.clearcoat *= (1.0f - stain_mix * 0.58f);
+			surf.clearcoat_rough = clamp(lerp(surf.clearcoat_rough, 0.32f, stain_mix * 0.60f), 0.03f, 0.50f);
 
 			// 5. Layered Ceramic Clearcoat Tint
 			ceramic_coat_tint = lerp(make_float3(1.0f), wu.coat_tint_mottle.xyz(), clamp(surf.clearcoat, 0.0f, 1.0f));
@@ -1890,6 +1930,177 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 			// Green subtle tint for sheltered zones
 			vis = lerp(vis, make_float3(0.20f, 0.78f, 0.35f), surf.eff_shelter * 0.45f);
 			out_lit_hdr.write(px, make_float4(vis, ao));
+			$return();
+		};
+
+		// Spike 5B: Dual-End Unified Ceramic Lookdev IBL + Offline-Baked Bent Normal/AO + Dual-Layer Glaze Ablation (S1..S5)!
+		$if (cibl_on) {
+			UInt env_w = max(cibl.flags_dims.z & 0xFFFFu, 1u);
+			UInt env_h = max((cibl.flags_dims.z >> 16u) & 0xFFFFu, 1u);
+			UInt mip_cnt = max(cibl.flags_dims.w & 0xFFu, 2u);
+			Bool has_aob = ((cibl.flags_dims.w >> 8u) & 1u) != 0u;
+			UInt band_h = max(env_h / mip_cnt, 1u);
+			Float max_rad = max(cibl.scales_maxrad.x, 1.0f);
+
+			auto decode_rgbm = [&](Float4 t) {
+				return t.xyz() * (t.w * max_rad);
+			};
+			auto sample_env_band = [&](Float3 dir_in, UInt band_idx) {
+				Float3 d = normalize(dir_in);
+				Float ue = fract(atan2(d.x, d.z) * (1.0f / (2.0f * kPi)) + 0.5f);
+				Float ve = clamp(acos(clamp(d.y, -1.0f, 1.0f)) * (1.0f / kPi), 0.002f, 0.998f);
+				Float fx = ue * cast<float>(env_w) - 0.5f;
+				Float fy = ve * cast<float>(band_h) - 0.5f;
+				Int x0 = cast<int>(floor(fx));
+				Int y0 = cast<int>(floor(fy));
+				Float wx = fx - cast<float>(x0);
+				Float wy = fy - cast<float>(y0);
+				Int iw = cast<int>(env_w);
+				Int ibh = cast<int>(band_h);
+				UInt ux0 = cast<uint>((x0 % iw + iw) % iw);
+				UInt ux1 = cast<uint>(((x0 + 1) % iw + iw) % iw);
+				UInt y_base = min(band_idx, mip_cnt - 1u) * band_h;
+				UInt uy0 = y_base + cast<uint>(clamp(y0, 0, ibh - 1));
+				UInt uy1 = y_base + cast<uint>(clamp(y0 + 1, 0, ibh - 1));
+				Float3 c00 = decode_rgbm(in_env_ibl.read(make_uint2(ux0, uy0)));
+				Float3 c10 = decode_rgbm(in_env_ibl.read(make_uint2(ux1, uy0)));
+				Float3 c01 = decode_rgbm(in_env_ibl.read(make_uint2(ux0, uy1)));
+				Float3 c11 = decode_rgbm(in_env_ibl.read(make_uint2(ux1, uy1)));
+				return lerp(lerp(c00, c10, wx), lerp(c01, c11, wx), wy);
+			};
+			auto sample_env_spec = [&](Float3 dir_in, Float r_in) {
+				Float max_smip = max(cast<float>(mip_cnt) - 2.0f, 1.0f);
+				Float mf = clamp(r_in * max_smip, 0.0f, max_smip);
+				UInt m0 = min(cast<uint>(floor(mf)), mip_cnt - 2u);
+				UInt m1 = min(m0 + 1u, mip_cnt - 2u);
+				Float fr = mf - cast<float>(m0);
+				return lerp(sample_env_band(dir_in, m0), sample_env_band(dir_in, m1), fr);
+			};
+			auto sample_lut = [&](Float ndv, Float r_in) {
+				UInt lw = max(cibl.lut_aob_dims.x, 1u);
+				UInt lh = max(cibl.lut_aob_dims.y, 1u);
+				Float fx = clamp(ndv, 0.005f, 0.995f) * cast<float>(lw) - 0.5f;
+				Float fy = clamp(r_in, 0.005f, 0.995f) * cast<float>(lh) - 0.5f;
+				Int x0 = cast<int>(floor(fx));
+				Int y0 = cast<int>(floor(fy));
+				Float wx = fx - cast<float>(x0);
+				Float wy = fy - cast<float>(y0);
+				Int ilw = cast<int>(lw);
+				Int ilh = cast<int>(lh);
+				UInt ux0 = cast<uint>(clamp(x0, 0, ilw - 1));
+				UInt ux1 = cast<uint>(clamp(x0 + 1, 0, ilw - 1));
+				UInt uy0 = cast<uint>(clamp(y0, 0, ilh - 1));
+				UInt uy1 = cast<uint>(clamp(y0 + 1, 0, ilh - 1));
+				Float2 t00 = in_brdf_lut.read(make_uint2(ux0, uy0)).xy();
+				Float2 t10 = in_brdf_lut.read(make_uint2(ux1, uy0)).xy();
+				Float2 t01 = in_brdf_lut.read(make_uint2(ux0, uy1)).xy();
+				Float2 t11 = in_brdf_lut.read(make_uint2(ux1, uy1)).xy();
+				return lerp(lerp(t00, t10, wx), lerp(t01, t11, wx), wy);
+			};
+
+			Float3 N_c = surf.normal;
+			Float NdotV_c = clamp(dot(N_c, view_dir), 0.005f, 1.0f);
+			UInt diff_band = mip_cnt - 1u;
+
+			$if (!is_dyn) {
+				// Unified matte studio backdrop floor matching Psycles floor albedo + soft studio shadow/contact AO!
+				Float3 fl_alb = cibl.floor_albedo.xyz();
+				Float3 fl_irrad = sample_env_band(geom_nor, diff_band) * cibl.scales_maxrad.y;
+				Float fl_sha = lerp(0.72f, 1.0f, sha);
+				Float fl_ao = lerp(0.62f, 1.0f, sao.y);
+				Float3 fl_col = fl_alb * fl_irrad * fl_sha * fl_ao;
+				out_lit_hdr.write(px, make_float4(max(fl_col, make_float3(0.0f)), fl_ao));
+				$return();
+			};
+
+			// Offline-baked Bent Normal + Multi-Scale AO (S3+)
+			Float3 bent_N = def(N_c);
+			Float baked_ao = def(ao);
+			$if (((cibl_mask & 4u) != 0u) & has_aob & (suv.w > 0.5f)) {
+				UInt aw = max(cibl.lut_aob_dims.z, 1u);
+				UInt ah = max(cibl.lut_aob_dims.w, 1u);
+				Float fx = fract(suv.x) * cast<float>(aw) - 0.5f;
+				Float fy = clamp(suv.y, 0.002f, 0.998f) * cast<float>(ah) - 0.5f;
+				Int x0 = cast<int>(floor(fx));
+				Int y0 = cast<int>(floor(fy));
+				Float wx = fx - cast<float>(x0);
+				Float wy = fy - cast<float>(y0);
+				Int iaw = cast<int>(aw);
+				Int iah = cast<int>(ah);
+				UInt ux0 = cast<uint>((x0 % iaw + iaw) % iaw);
+				UInt ux1 = cast<uint>(((x0 + 1) % iaw + iaw) % iaw);
+				UInt uy0 = cast<uint>(clamp(y0, 0, iah - 1));
+				UInt uy1 = cast<uint>(clamp(y0 + 1, 0, iah - 1));
+				Float4 a00 = in_baked_ao_bent.read(make_uint2(ux0, uy0));
+				Float4 a10 = in_baked_ao_bent.read(make_uint2(ux1, uy0));
+				Float4 a01 = in_baked_ao_bent.read(make_uint2(ux0, uy1));
+				Float4 a11 = in_baked_ao_bent.read(make_uint2(ux1, uy1));
+				Float4 aob = lerp(lerp(a00, a10, wx), lerp(a01, a11, wx), wy);
+				Float3 bn_raw = aob.xyz() * 2.0f - 1.0f;
+				Float bn_l = length(bn_raw);
+				Float3 bn_loc = ite(bn_l > 1e-4f, bn_raw / bn_l, make_float3(0.0f, 1.0f, 0.0f));
+				Float3 bn_w = normalize(make_float3(
+						dot(fwd_r0, bn_loc),
+						dot(fwd_r1, bn_loc),
+						dot(fwd_r2, bn_loc)));
+				bent_N = normalize(lerp(N_c, bn_w, clamp(cibl.ao_bounce_var.x, 0.0f, 1.0f)));
+				baked_ao = clamp(lerp(1.0f, aob.w, clamp(cibl.ao_bounce_var.y, 0.0f, 1.0f)), 0.08f, 1.0f);
+			};
+
+			Float eff_ao = ite((cibl_mask & 4u) != 0u, baked_ao, 1.0f);
+			Float3 diff_N = ite((cibl_mask & 4u) != 0u, bent_N, N_c);
+			Float3 env_irrad = sample_env_band(diff_N, diff_band) * cibl.scales_maxrad.y;
+
+			// S1: Diffuse Irradiance
+			Float3 diff_c = surf.albedo * (1.0f - surf.metallic) * env_irrad * eff_ao;
+			// S3: Interior Ceramic Multi-Bounce Interreflection
+			$if ((cibl_mask & 4u) != 0u) {
+				Float bounce_w = (1.0f - eff_ao) * eff_ao * cibl.ao_bounce_var.z * 2.4f;
+				diff_c += surf.albedo * surf.albedo * (1.0f - surf.metallic) * env_irrad * bounce_w;
+			};
+
+			// S2: Prefiltered Specular Environment Reflection + Split-Sum GGX BRDF LUT
+			Float3 spec_c = def(make_float3(0.0f));
+			$if ((cibl_mask & 2u) != 0u) {
+				Float base_r = clamp(surf.roughness, 0.03f, 0.98f);
+				$if (((cibl_mask & 16u) != 0u) & (suv.w > 0.5f)) {
+					Float mv = cibl.ao_bounce_var.w;
+					base_r = clamp(sqrt(base_r * base_r + mv * mv), 0.03f, 0.98f);
+				};
+				Float3 R_s = reflect(-view_dir, N_c);
+				Float3 env_s = sample_env_spec(R_s, base_r) * cibl.scales_maxrad.z;
+				Float2 lut_b = sample_lut(NdotV_c, base_r);
+				Float3 F0_b = lerp(make_float3(0.04f), surf.albedo, surf.metallic);
+				Float3 brdf_b = F0_b * lut_b.x + lut_b.y;
+				Float spec_occ = ite((cibl_mask & 4u) != 0u,
+						clamp(pow(clamp(dot(R_s, bent_N) * 0.5f + 0.5f, 0.0f, 1.0f), 1.35f) * lerp(0.30f, 1.0f, eff_ao), 0.06f, 1.0f),
+						1.0f);
+				spec_c = env_s * brdf_b * spec_occ;
+				diff_c *= clamp(make_float3(1.0f) - brdf_b, make_float3(0.0f), make_float3(1.0f));
+			};
+
+			// S5: Dual-Layer Dielectric Ceramic Clearcoat Glaze + Fresnel Transmission Attenuation
+			Float3 coat_c = def(make_float3(0.0f));
+			$if (((cibl_mask & 16u) != 0u) & (surf.clearcoat > 0.01f)) {
+				Float mv = cibl.ao_bounce_var.w;
+				Float cc_r = clamp(sqrt(surf.clearcoat_rough * surf.clearcoat_rough + mv * mv * 0.25f), 0.03f, 0.65f);
+				Float3 R_cc = reflect(-view_dir, N_c);
+				Float3 env_cc = sample_env_spec(R_cc, cc_r) * cibl.scales_maxrad.w;
+				Float2 lut_c = sample_lut(NdotV_c, cc_r);
+				Float F0_cc = 0.0453f;
+				Float Fc_cc = F0_cc + (1.0f - F0_cc) * pow(1.0f - NdotV_c, 5.0f);
+				Float cc_occ = ite((cibl_mask & 4u) != 0u,
+						clamp(pow(clamp(dot(R_cc, bent_N) * 0.5f + 0.5f, 0.0f, 1.0f), 1.25f) * lerp(0.38f, 1.0f, eff_ao), 0.08f, 1.0f),
+						1.0f);
+				Float trans = clamp(1.0f - Fc_cc * surf.clearcoat, 0.15f, 1.0f);
+				diff_c *= trans;
+				spec_c *= trans;
+				Float3 cc_tint_eff = ite(ceramic_rt_active, ceramic_coat_tint, wu.coat_tint_mottle.xyz());
+				coat_c = env_cc * cc_tint_eff * ((F0_cc * lut_c.x + lut_c.y) * surf.clearcoat * cc_occ);
+			};
+
+			Float3 cibl_total = diff_c + spec_c + coat_c + surf.emissive;
+			out_lit_hdr.write(px, make_float4(max(cibl_total, make_float3(0.0f)), eff_ao));
 			$return();
 		};
 
@@ -2273,7 +2484,8 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 										  ImageFloat out_lit_atmo,
 										  Var<HFSpike2Uniforms> u,
 										  Var<HFGpuEnvLightingUniforms> eu,
-										  Var<HFGpuPhaseTreeUniforms> ptu) noexcept {
+										  Var<HFGpuPhaseTreeUniforms> ptu,
+										  Var<HFGpuCeramicIblUniforms> cibl) noexcept {
 		set_block_size(16u, 16u, 1u);
 		UInt2 px = dispatch_id().xy();
 		UInt2 res = dispatch_size().xy();
@@ -2307,8 +2519,12 @@ bool HFLightingAtmosphere::initialize(Device &p_device, double *r_compile_ms) {
 			$return();
 		};
 
-		Float3 sky_bg = eval_sky_and_starsea(rd, t_sec, eu);
+		Float3 sky_bg = ite(cibl.flags_dims.x != 0u, cibl.dome_bg.xyz(), eval_sky_and_starsea(rd, t_sec, eu));
 		Float3 col = def(ite(t_hit > 0.0f, lit_ao.xyz(), sky_bg));
+		$if (cibl.flags_dims.x != 0u) {
+			out_lit_atmo.write(px, make_float4(max(col, make_float3(0.0f)), lit_ao.w));
+			$return();
+		};
 		// Composite PhaseTree transparent glass/water Snell Fresnel & specular overlay over refracted interior / background!
 		col = col * clamp(pt_ov.w, 0.0f, 1.0f) + pt_ov.xyz();
 		Float t_scene = def(ite(t_hit > 0.0f, t_hit, u.cam_up_tmax.w));
@@ -3136,6 +3352,73 @@ void HFLightingAtmosphere::clear_weather_rt_texture() {
 	impl->cached_gpu_wu.exp_grip_grv_en.w = 0.0f;
 }
 
+void HFLightingAtmosphere::set_ceramic_ibl_textures(
+		Device &p_device,
+		Stream &p_stream,
+		const std::vector<uint8_t> &p_env_rgba8, uint32_t p_env_w, uint32_t p_env_h,
+		const std::vector<uint8_t> &p_brdf_rgba8, uint32_t p_brdf_w, uint32_t p_brdf_h,
+		const std::vector<uint8_t> &p_aob_rgba8, uint32_t p_aob_w, uint32_t p_aob_h,
+		const HFCeramicIblParamsPod &p_params) {
+	if (!impl || !impl->ready) {
+		return;
+	}
+	uint32_t ew = 4u, eh = 4u, bw = 4u, bh = 4u, aw = 4u, ah = 4u;
+	bool has_aob = false;
+	if (p_env_w > 0u && p_env_h > 0u && p_env_rgba8.size() >= size_t(p_env_w) * size_t(p_env_h) * 4u) {
+		impl->env_ibl_tex = p_device.create_image<float>(PixelStorage::BYTE4, p_env_w, p_env_h);
+		p_stream << impl->env_ibl_tex.copy_from(p_env_rgba8.data());
+		ew = p_env_w;
+		eh = p_env_h;
+	} else {
+		ew = impl->env_ibl_tex.size().x;
+		eh = impl->env_ibl_tex.size().y;
+	}
+	if (p_brdf_w > 0u && p_brdf_h > 0u && p_brdf_rgba8.size() >= size_t(p_brdf_w) * size_t(p_brdf_h) * 4u) {
+		impl->brdf_lut_tex = p_device.create_image<float>(PixelStorage::BYTE4, p_brdf_w, p_brdf_h);
+		p_stream << impl->brdf_lut_tex.copy_from(p_brdf_rgba8.data());
+		bw = p_brdf_w;
+		bh = p_brdf_h;
+	} else {
+		bw = impl->brdf_lut_tex.size().x;
+		bh = impl->brdf_lut_tex.size().y;
+	}
+	if (p_aob_w > 0u && p_aob_h > 0u && p_aob_rgba8.size() >= size_t(p_aob_w) * size_t(p_aob_h) * 4u) {
+		impl->baked_ao_bent_tex = p_device.create_image<float>(PixelStorage::BYTE4, p_aob_w, p_aob_h);
+		p_stream << impl->baked_ao_bent_tex.copy_from(p_aob_rgba8.data());
+		aw = p_aob_w;
+		ah = p_aob_h;
+		has_aob = p_params.has_baked_ao_bent;
+	} else {
+		aw = impl->baked_ao_bent_tex.size().x;
+		ah = impl->baked_ao_bent_tex.size().y;
+		has_aob = p_params.has_baked_ao_bent && aw > 4u;
+	}
+	p_stream << synchronize();
+
+	HFGpuCeramicIblUniforms cu = {};
+	uint32_t mips = std::clamp(p_params.env_mip_count, 2u, 16u);
+	cu.flags_dims = make_uint4(
+			p_params.enabled ? 1u : 0u,
+			p_params.stage_mask,
+			(ew & 0xFFFFu) | ((eh & 0xFFFFu) << 16u),
+			(mips & 0xFFu) | ((has_aob ? 1u : 0u) << 8u));
+	cu.lut_aob_dims = make_uint4(bw, bh, aw, ah);
+	cu.scales_maxrad = make_float4(p_params.env_max_radiance, p_params.ibl_diffuse_scale, p_params.ibl_spec_scale, p_params.coat_ibl_scale);
+	cu.ao_bounce_var = make_float4(p_params.bent_normal_strength, p_params.baked_ao_strength, p_params.interior_bounce_strength, p_params.micro_rough_var);
+	cu.floor_albedo = make_float4(p_params.studio_floor_albedo[0], p_params.studio_floor_albedo[1], p_params.studio_floor_albedo[2], 0.0f);
+	cu.dome_bg = make_float4(p_params.dome_bg_rgb[0], p_params.dome_bg_rgb[1], p_params.dome_bg_rgb[2], 0.0f);
+	std::lock_guard<std::mutex> lock(impl->state_mtx);
+	impl->cached_gpu_cibl = cu;
+}
+
+void HFLightingAtmosphere::clear_ceramic_ibl_textures() {
+	if (!impl) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(impl->state_mtx);
+	impl->cached_gpu_cibl.flags_dims.x = 0u;
+}
+
 HFGlobalEnvStatePod HFLightingAtmosphere::get_global_env_state() const {
 	if (!impl) {
 		return {};
@@ -3378,9 +3661,11 @@ void HFLightingAtmosphere::record_pass2b_deferred_pbr(
 		return;
 	}
 	HFGpuWeatherRtUniforms wu_copy;
+	HFGpuCeramicIblUniforms cibl_copy;
 	{
 		std::lock_guard<std::mutex> lock(impl->state_mtx);
 		wu_copy = impl->cached_gpu_wu;
+		cibl_copy = impl->cached_gpu_cibl;
 	}
 	p_cmd_list << (*impl->sh_deferred_pbr)(
 			*p_wv.sdf_atlas,
@@ -3404,11 +3689,15 @@ void HFLightingAtmosphere::record_pass2b_deferred_pbr(
 			p_gbuf3b,
 			p_gbuf_surf_uv,
 			impl->weather_rt_tex,
+			impl->env_ibl_tex,
+			impl->brdf_lut_tex,
+			impl->baked_ao_bent_tex,
 			impl->half_shadow_ao,
 			p_out_lit_hdr,
 			p_u,
 			impl->cached_gpu_eu,
-			wu_copy)
+			wu_copy,
+			cibl_copy)
 			.dispatch(p_width, p_height);
 }
 
@@ -3443,6 +3732,11 @@ void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(
 			impl->cached_gpu_eu)
 			.dispatch(impl->qtr_w, impl->qtr_h);
 
+	HFGpuCeramicIblUniforms cibl_atmo_copy;
+	{
+		std::lock_guard<std::mutex> lock(impl->state_mtx);
+		cibl_atmo_copy = impl->cached_gpu_cibl;
+	}
 	p_cmd_list << (*impl->sh_transparent_atmo)(
 			impl->light_buf,
 			impl->env_vol_buf,
@@ -3458,7 +3752,8 @@ void HFLightingAtmosphere::record_pass2c_transparent_and_atmo(
 			p_out_lit_atmo,
 			p_u,
 			impl->cached_gpu_eu,
-			p_ptu)
+			p_ptu,
+			cibl_atmo_copy)
 			.dispatch(p_width, p_height);
 }
 
@@ -3587,6 +3882,9 @@ void HFLightingAtmosphere::release() noexcept {
 	impl->half_shadow_ao = {};
 	impl->volumetric_quarter = {};
 	impl->weather_rt_tex = {};
+	impl->env_ibl_tex = {};
+	impl->brdf_lut_tex = {};
+	impl->baked_ao_bent_tex = {};
 	impl->screen_w = 0u;
 	impl->screen_h = 0u;
 	impl->ready = false;
@@ -3617,6 +3915,8 @@ void HFLightingAtmosphere::set_atmosphere_params(const hf::HFAtmosphereParamsPod
 void HFLightingAtmosphere::set_lookdev_overrides(const hf::HFLookDevOverridePod &) {}
 void HFLightingAtmosphere::set_weather_rt_texture(luisa::compute::Device &, luisa::compute::Stream &, const std::vector<uint8_t> &, uint32_t, uint32_t, const hf::HFWeatherRtParamsPod &) {}
 void HFLightingAtmosphere::clear_weather_rt_texture() {}
+void HFLightingAtmosphere::set_ceramic_ibl_textures(luisa::compute::Device &, luisa::compute::Stream &, const std::vector<uint8_t> &, uint32_t, uint32_t, const std::vector<uint8_t> &, uint32_t, uint32_t, const std::vector<uint8_t> &, uint32_t, uint32_t, const hf::HFCeramicIblParamsPod &) {}
+void HFLightingAtmosphere::clear_ceramic_ibl_textures() {}
 hf::HFAtmosphereParamsPod HFLightingAtmosphere::get_resolved_atmosphere(float, uint32_t, float *, hf::HFPostParamsPod *) { return {}; }
 hf::HFGlobalEnvStatePod HFLightingAtmosphere::get_global_env_state() const { return {}; }
 void HFLightingAtmosphere::sync_and_record_light_cull(luisa::compute::CommandList &, const HFSpike2Uniforms &, uint32_t, uint32_t, float, uint32_t) {}

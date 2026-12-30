@@ -96,6 +96,17 @@ class HFLuisaRenderer : public Object {
 	uint32_t pending_weather_rt_w = 0u;
 	uint32_t pending_weather_rt_h = 0u;
 	hf::HFWeatherRtParamsPod pending_weather_rt_params;
+	std::vector<uint8_t> pending_cibl_env_rgba8;
+	uint32_t pending_cibl_env_w = 0u;
+	uint32_t pending_cibl_env_h = 0u;
+	std::vector<uint8_t> pending_cibl_brdf_rgba8;
+	uint32_t pending_cibl_brdf_w = 0u;
+	uint32_t pending_cibl_brdf_h = 0u;
+	std::vector<uint8_t> pending_cibl_aob_rgba8;
+	uint32_t pending_cibl_aob_w = 0u;
+	uint32_t pending_cibl_aob_h = 0u;
+	hf::HFCeramicIblParamsPod pending_cibl_params;
+	Dictionary vis_anatomy_cache;
 
 	// DSL blueprint file registry, static stamp records & hot-reload state (pure engine capability)
 	struct StaticStampRecord {
@@ -170,6 +181,9 @@ private:
 	void _rt_refresh_pt_counters();
 	void _rt_apply_weather_rt_texture();
 	void _rt_clear_weather_rt_texture();
+	void _rt_apply_ceramic_ibl_textures();
+	void _rt_clear_ceramic_ibl_textures();
+	void _rt_read_vis_anatomy_stats();
 	void _parse_cmdline_sdf_flags();
 
 public:
@@ -261,6 +275,9 @@ public:
 	void set_lookdev_overrides(const Dictionary &p_ld_dict);
 	bool set_weather_rt_texture(const String &p_png_path, const Dictionary &p_params = Dictionary());
 	void clear_weather_rt_texture();
+	bool set_ceramic_ibl_textures(const String &p_env_png, const String &p_brdf_png, const String &p_aob_png, const Dictionary &p_params = Dictionary());
+	void clear_ceramic_ibl_textures();
+	Dictionary get_vis_anatomy_stats();
 	bool capture_screenshot_png(const String &p_path);
 	Dictionary analyze_image_histogram(const Rect2 &p_roi_uv = Rect2(0.0f, 0.0f, 1.0f, 1.0f), int p_target_entity_id = 0);
 	Dictionary sample_surface_state(const Vector2 &p_screen_uv);

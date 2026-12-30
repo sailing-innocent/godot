@@ -808,16 +808,72 @@ static bool parse_blueprint_dict(const String &p_id, const Dictionary &p_dict, h
 				hdr1.p2[3] = od.has("trim_s_hi") ? float(od["trim_s_hi"]) : 0.0f;
 				r_bp.ops.push_back(hdr1);
 
+				// Auto-compute tight outer bounding cylinder & inscribed open-top cavity cylinder for Spike 5A tight-envelope skip!
+				float max_r_v = 0.0f;
+				float min_y_v = 1e6f;
+				float max_y_v = -1e6f;
+				std::vector<std::pair<float, float>> poly_ry;
+				poly_ry.reserve(n_verts);
+				for (int vi = 0; vi < n_verts; ++vi) {
+					if (verts_arr[vi].get_type() == Variant::ARRAY) {
+						Array ptv = verts_arr[vi];
+						if (ptv.size() >= 2) {
+							float rv = float(ptv[0]);
+							float yv = float(ptv[1]);
+							poly_ry.push_back({ rv, yv });
+							max_r_v = MAX(max_r_v, rv);
+							min_y_v = MIN(min_y_v, yv);
+							max_y_v = MAX(max_y_v, yv);
+						}
+					}
+				}
+				float dr_pad = std::fabs(hdr0.p0[0]) + std::fabs(hdr0.p0[2]) + 0.004f;
+				float dy_pad = std::fabs(hdr0.p1[0]) + std::fabs(hdr0.p1[2]) + 0.004f;
+				float r_bb = od.has("r_max_bb") ? float(od["r_max_bb"]) : (max_r_v + dr_pad);
+				float y_lo_bb = od.has("y_min_bb") ? float(od["y_min_bb"]) : (min_y_v - dy_pad);
+				float y_hi_bb = od.has("y_max_bb") ? float(od["y_max_bb"]) : (max_y_v + dy_pad);
+				float rel_shell = od.has("relief_shell_m") ? float(od["relief_shell_m"]) : 0.0025f;
+
+				// Compute largest safe inscribed open-top cavity cylinder: r < r_air_safe && y > y_air_safe
+				// Only valid for open hollow vessels (no solid vertex at r <= 1e-4 near top y_max_v).
+				float r_air_safe = 0.0f;
+				float y_air_safe = y_hi_bb;
+				if (poly_ry.size() >= 6 && max_y_v > min_y_v + 0.02f) {
+					float best_vol = 0.0f;
+					for (int ti = 1; ti <= 8; ++ti) {
+						float y_cand = min_y_v + (max_y_v - min_y_v) * (0.20f + 0.08f * float(ti));
+						float min_r_above = 1e6f;
+						for (const auto &pv : poly_ry) {
+							if (pv.second >= y_cand - dy_pad) {
+								min_r_above = MIN(min_r_above, pv.first);
+							}
+						}
+						float safe_r = min_r_above - dr_pad - rel_shell - 0.003f;
+						if (safe_r > 0.012f) {
+							float vol = safe_r * safe_r * MAX(max_y_v - y_cand, 0.0f);
+							if (vol > best_vol) {
+								best_vol = vol;
+								r_air_safe = safe_r;
+								y_air_safe = y_cand + dy_pad + rel_shell + 0.003f;
+							}
+						}
+					}
+				}
+
 				hf::HFSdfOpPod hdr2;
 				hdr2.op_code = hf::HF_OP_SCULPT_REVOLVE_PROFILE;
 				hdr2.p0[0] = od.has("trim_chatter_freq") ? float(od["trim_chatter_freq"]) : 0.0f;
 				hdr2.p0[1] = od.has("trim_chatter_amp") ? float(od["trim_chatter_amp"]) : 0.0f;
-				hdr2.p0[2] = od.has("r_max_bb") ? float(od["r_max_bb"]) : 0.25f;
-				hdr2.p0[3] = od.has("y_min_bb") ? float(od["y_min_bb"]) : -0.05f;
-				hdr2.p1[0] = od.has("y_max_bb") ? float(od["y_max_bb"]) : 0.25f;
+				hdr2.p0[2] = r_bb;
+				hdr2.p0[3] = y_lo_bb;
+				hdr2.p1[0] = y_hi_bb;
 				hdr2.p1[1] = od.has("axis_fade_radius_m") ? float(od["axis_fade_radius_m"]) : hdr0.p2[0];
-				hdr2.p1[2] = od.has("relief_shell_m") ? float(od["relief_shell_m"]) : 0.0025f;
+				hdr2.p1[2] = rel_shell;
 				hdr2.p1[3] = 0.0f;
+				hdr2.p2[0] = r_air_safe;
+				hdr2.p2[1] = y_air_safe;
+				hdr2.p2[2] = rel_shell + 0.0035f;
+				hdr2.p2[3] = 0.0f;
 				r_bp.ops.push_back(hdr2);
 
 				for (uint32_t c = 0u; c < n_poly_ops; ++c) {
@@ -2302,6 +2358,18 @@ void HFLuisaRenderer::set_phasetree_options(const Dictionary &p_opts) {
 		if (bool(p_opts["cross_phase_shading"])) spike2_params.pt_flags |= hf::kPtOptCrossPhaseShade;
 		else spike2_params.pt_flags &= ~hf::kPtOptCrossPhaseShade;
 	}
+	if (p_opts.has("skip_normal")) {
+		if (bool(p_opts["skip_normal"])) spike2_params.pt_flags |= hf::kPtOptSkipNormal;
+		else spike2_params.pt_flags &= ~hf::kPtOptSkipNormal;
+	}
+	if (p_opts.has("tight_envelope")) {
+		if (bool(p_opts["tight_envelope"])) spike2_params.pt_flags |= hf::kPtOptTightEnv;
+		else spike2_params.pt_flags &= ~hf::kPtOptTightEnv;
+	}
+	if (p_opts.has("vis_counters")) {
+		if (bool(p_opts["vis_counters"])) spike2_params.pt_flags |= hf::kPtOptVisCounters;
+		else spike2_params.pt_flags &= ~hf::kPtOptVisCounters;
+	}
 	if (p_opts.has("compare_split_x")) {
 		spike2_params.compare_split_x = CLAMP(float(p_opts["compare_split_x"]), 0.0f, 1.0f);
 	}
@@ -2314,6 +2382,9 @@ Dictionary HFLuisaRenderer::get_phasetree_options() const {
 	d["sdf_backend_id"] = static_cast<int>(spike2_params.sdf_backend);
 	d["refract_enabled"] = (spike2_params.pt_flags & hf::kPtOptRefract) != 0u;
 	d["cross_phase_shading"] = (spike2_params.pt_flags & hf::kPtOptCrossPhaseShade) != 0u;
+	d["skip_normal"] = (spike2_params.pt_flags & hf::kPtOptSkipNormal) != 0u;
+	d["tight_envelope"] = (spike2_params.pt_flags & hf::kPtOptTightEnv) != 0u;
+	d["vis_counters"] = (spike2_params.pt_flags & hf::kPtOptVisCounters) != 0u;
 	d["compare_split_x"] = spike2_params.compare_split_x;
 	return d;
 }
@@ -3543,6 +3614,166 @@ void HFLuisaRenderer::clear_weather_rt_texture() {
 	}
 }
 
+static bool hf_load_rgba8_png_file(const String &p_path, std::vector<uint8_t> &r_out, uint32_t &r_w, uint32_t &r_h) {
+	r_out.clear();
+	r_w = 0u;
+	r_h = 0u;
+	if (p_path.is_empty()) {
+		return false;
+	}
+	Ref<FileAccess> fa = FileAccess::open(p_path, FileAccess::READ);
+	if (fa.is_null()) {
+		return false;
+	}
+	PackedByteArray png_bytes = fa->get_buffer(fa->get_length());
+	Ref<::Image> img;
+	img.instantiate();
+	if (img->load_png_from_buffer(png_bytes) != OK || img->is_empty()) {
+		return false;
+	}
+	if (img->get_format() != ::Image::FORMAT_RGBA8) {
+		img->convert(::Image::FORMAT_RGBA8);
+	}
+	PackedByteArray raw = img->get_data();
+	uint32_t w = static_cast<uint32_t>(img->get_width());
+	uint32_t h = static_cast<uint32_t>(img->get_height());
+	if (w == 0u || h == 0u || size_t(raw.size()) < size_t(w) * size_t(h) * 4u) {
+		return false;
+	}
+	r_out.assign(raw.ptr(), raw.ptr() + size_t(w) * size_t(h) * 4u);
+	r_w = w;
+	r_h = h;
+	return true;
+}
+
+void HFLuisaRenderer::_rt_apply_ceramic_ibl_textures() {
+	if (!initialized || !luisa_device || !luisa_stream || !gbuffer_pipeline.is_ready()) {
+		last_op_ok.store(false, std::memory_order_release);
+		return;
+	}
+	std::vector<uint8_t> env_b, brdf_b, aob_b;
+	uint32_t ew = 0u, eh = 0u, bw = 0u, bh = 0u, aw = 0u, ah = 0u;
+	hf::HFCeramicIblParamsPod params;
+	{
+		MutexLock lock(params_mtx);
+		env_b = pending_cibl_env_rgba8; ew = pending_cibl_env_w; eh = pending_cibl_env_h;
+		brdf_b = pending_cibl_brdf_rgba8; bw = pending_cibl_brdf_w; bh = pending_cibl_brdf_h;
+		aob_b = pending_cibl_aob_rgba8; aw = pending_cibl_aob_w; ah = pending_cibl_aob_h;
+		params = pending_cibl_params;
+	}
+	gbuffer_pipeline.set_ceramic_ibl_textures(
+			*luisa_device, *luisa_stream,
+			env_b, ew, eh,
+			brdf_b, bw, bh,
+			aob_b, aw, ah,
+			params);
+	last_op_ok.store(true, std::memory_order_release);
+}
+
+void HFLuisaRenderer::_rt_clear_ceramic_ibl_textures() {
+	if (gbuffer_pipeline.is_ready()) {
+		gbuffer_pipeline.clear_ceramic_ibl_textures();
+	}
+}
+
+void HFLuisaRenderer::_rt_read_vis_anatomy_stats() {
+	Dictionary d;
+	if (initialized && luisa_stream && gbuffer_pipeline.is_ready()) {
+		hf::HFVisAnatomyStatsPod s = gbuffer_pipeline.get_vis_anatomy_stats(*luisa_stream);
+		d["fg_hit_px"] = static_cast<int64_t>(s.fg_hit_px);
+		d["fg_ray_steps"] = static_cast<int64_t>(s.fg_ray_steps);
+		d["fg_analytic_evals"] = static_cast<int64_t>(s.fg_analytic_evals);
+		d["fg_brick_evals"] = static_cast<int64_t>(s.fg_brick_evals);
+		d["aabb_miss_px"] = static_cast<int64_t>(s.aabb_miss_px);
+		d["aabb_miss_steps"] = static_cast<int64_t>(s.aabb_miss_steps);
+		d["aabb_miss_evals"] = static_cast<int64_t>(s.aabb_miss_evals);
+		d["max_ray_steps"] = static_cast<int64_t>(s.max_ray_steps);
+		d["normal_evals"] = static_cast<int64_t>(s.normal_evals);
+		d["tight_env_skips"] = static_cast<int64_t>(s.tight_env_skips);
+		double inv_fg = (s.fg_hit_px > 0u) ? (1.0 / double(s.fg_hit_px)) : 0.0;
+		double inv_miss = (s.aabb_miss_px > 0u) ? (1.0 / double(s.aabb_miss_px)) : 0.0;
+		d["avg_fg_steps"] = double(s.fg_ray_steps) * inv_fg;
+		d["avg_fg_analytic_evals"] = double(s.fg_analytic_evals) * inv_fg;
+		d["avg_fg_brick_evals"] = double(s.fg_brick_evals) * inv_fg;
+		d["avg_miss_steps"] = double(s.aabb_miss_steps) * inv_miss;
+	}
+	MutexLock lock(params_mtx);
+	vis_anatomy_cache = d;
+}
+
+bool HFLuisaRenderer::set_ceramic_ibl_textures(const String &p_env_png, const String &p_brdf_png, const String &p_aob_png, const Dictionary &p_params) {
+	if (!initialized) {
+		return false;
+	}
+	std::vector<uint8_t> env_b, brdf_b, aob_b;
+	uint32_t ew = 0u, eh = 0u, bw = 0u, bh = 0u, aw = 0u, ah = 0u;
+	if (!p_env_png.is_empty()) hf_load_rgba8_png_file(p_env_png, env_b, ew, eh);
+	if (!p_brdf_png.is_empty()) hf_load_rgba8_png_file(p_brdf_png, brdf_b, bw, bh);
+	if (!p_aob_png.is_empty()) hf_load_rgba8_png_file(p_aob_png, aob_b, aw, ah);
+
+	hf::HFCeramicIblParamsPod cp;
+	cp.enabled = p_params.has("enabled") ? bool(p_params["enabled"]) : true;
+	cp.stage_mask = p_params.has("stage_mask") ? static_cast<uint32_t>(int(p_params["stage_mask"])) : 0x1Fu;
+	if (p_params.has("env_max_radiance")) cp.env_max_radiance = MAX(float(p_params["env_max_radiance"]), 1.0f);
+	if (p_params.has("ibl_diffuse_scale")) cp.ibl_diffuse_scale = float(p_params["ibl_diffuse_scale"]);
+	if (p_params.has("ibl_spec_scale")) cp.ibl_spec_scale = float(p_params["ibl_spec_scale"]);
+	if (p_params.has("coat_ibl_scale")) cp.coat_ibl_scale = float(p_params["coat_ibl_scale"]);
+	if (p_params.has("bent_normal_strength")) cp.bent_normal_strength = float(p_params["bent_normal_strength"]);
+	if (p_params.has("baked_ao_strength")) cp.baked_ao_strength = float(p_params["baked_ao_strength"]);
+	if (p_params.has("interior_bounce_strength")) cp.interior_bounce_strength = float(p_params["interior_bounce_strength"]);
+	if (p_params.has("micro_rough_var")) cp.micro_rough_var = float(p_params["micro_rough_var"]);
+	if (p_params.has("studio_floor_albedo")) extract_color_linear(p_params["studio_floor_albedo"], cp.studio_floor_albedo);
+	if (p_params.has("dome_bg_rgb")) extract_color_linear(p_params["dome_bg_rgb"], cp.dome_bg_rgb);
+	cp.has_baked_ao_bent = p_params.has("has_baked_ao_bent") ? bool(p_params["has_baked_ao_bent"]) : (aw > 0u);
+	if (p_params.has("env_mip_count")) cp.env_mip_count = static_cast<uint32_t>(CLAMP(int(p_params["env_mip_count"]), 2, 16));
+
+	{
+		MutexLock lock(params_mtx);
+		pending_cibl_env_rgba8 = std::move(env_b); pending_cibl_env_w = ew; pending_cibl_env_h = eh;
+		pending_cibl_brdf_rgba8 = std::move(brdf_b); pending_cibl_brdf_w = bw; pending_cibl_brdf_h = bh;
+		pending_cibl_aob_rgba8 = std::move(aob_b); pending_cibl_aob_w = aw; pending_cibl_aob_h = ah;
+		pending_cibl_params = cp;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	ERR_FAIL_NULL_V(rs, false);
+	last_op_ok.store(false, std::memory_order_release);
+	if (rs->is_on_render_thread()) {
+		_rt_apply_ceramic_ibl_textures();
+	} else {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_apply_ceramic_ibl_textures));
+		rs->sync();
+	}
+	return last_op_ok.load(std::memory_order_acquire);
+}
+
+void HFLuisaRenderer::clear_ceramic_ibl_textures() {
+	if (!initialized) {
+		return;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_clear_ceramic_ibl_textures));
+		rs->sync();
+	} else {
+		_rt_clear_ceramic_ibl_textures();
+	}
+}
+
+Dictionary HFLuisaRenderer::get_vis_anatomy_stats() {
+	if (!initialized) {
+		return Dictionary();
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs && !rs->is_on_render_thread()) {
+		rs->call_on_render_thread(callable_mp(this, &HFLuisaRenderer::_rt_read_vis_anatomy_stats));
+		rs->sync();
+	} else {
+		_rt_read_vis_anatomy_stats();
+	}
+	MutexLock lock(params_mtx);
+	return vis_anatomy_cache.duplicate(true);
+}
+
 bool HFLuisaRenderer::capture_screenshot_png(const String &p_path) {
 	return save_screenshot_png(p_path);
 }
@@ -4582,6 +4813,9 @@ void HFLuisaRenderer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_lookdev_overrides", "ld_dict"), &HFLuisaRenderer::set_lookdev_overrides);
 	ClassDB::bind_method(D_METHOD("set_weather_rt_texture", "png_path", "params"), &HFLuisaRenderer::set_weather_rt_texture, DEFVAL(Dictionary()));
 	ClassDB::bind_method(D_METHOD("clear_weather_rt_texture"), &HFLuisaRenderer::clear_weather_rt_texture);
+	ClassDB::bind_method(D_METHOD("set_ceramic_ibl_textures", "env_png", "brdf_png", "aob_png", "params"), &HFLuisaRenderer::set_ceramic_ibl_textures, DEFVAL(Dictionary()));
+	ClassDB::bind_method(D_METHOD("clear_ceramic_ibl_textures"), &HFLuisaRenderer::clear_ceramic_ibl_textures);
+	ClassDB::bind_method(D_METHOD("get_vis_anatomy_stats"), &HFLuisaRenderer::get_vis_anatomy_stats);
 	ClassDB::bind_method(D_METHOD("capture_screenshot_png", "path"), &HFLuisaRenderer::capture_screenshot_png);
 	ClassDB::bind_method(D_METHOD("analyze_image_histogram", "roi_uv", "target_entity_id"), &HFLuisaRenderer::analyze_image_histogram, DEFVAL(Rect2(0.0f, 0.0f, 1.0f, 1.0f)), DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("sample_surface_state", "screen_uv"), &HFLuisaRenderer::sample_surface_state);

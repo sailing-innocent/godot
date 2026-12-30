@@ -817,19 +817,56 @@ inline luisa::compute::Float4 pt_read_poly4d_v3(
 }
 
 // Evaluates SCULPT_REVOLVE_PROFILE in true physical meters with axis_fade & surf_fade parity.
-// Returns Float4(d_raw_m, u_theta, s_arc_norm, pool_depth_m).
+// Spike 5A: When use_tight_env is true, uses O(1) outer bounding cylinder & inscribed cavity air skip!
+// Returns Float4(d_raw_m, u_theta, s_arc_norm, pool_depth_m); r_did_skip = 1u if polyline loop was skipped.
 inline luisa::compute::Float4 pt_eval_revolve_profile_dsl(
 		luisa::compute::Float3 pw,
 		const luisa::compute::BufferVar<HFGpuSdfOp> &ops,
-		luisa::compute::UInt h_idx) noexcept {
+		luisa::compute::UInt h_idx,
+		luisa::compute::Bool use_tight_env,
+		luisa::compute::UInt &r_did_skip) noexcept {
 	using namespace luisa::compute;
 	constexpr float kTwoPi = 6.28318530718f;
+	r_did_skip = 0u;
 	Var<HFGpuSdfOp> hdr0 = ops.read(h_idx);
 	Var<HFGpuSdfOp> hdr1 = ops.read(h_idx + 1u);
 	Var<HFGpuSdfOp> hdr2 = ops.read(h_idx + 2u);
 	UInt n_verts = (hdr0.meta.z >> 8u) & 0xFFu;
 	Float3 lp = pw - hdr1.p0.xyz();
 	Float r = length(lp.xz());
+
+	// O(1) Tight Bounding Cylinder & Inscribed Hollow-Cavity Early-Out (100% 1-Lipschitz safe!)
+	Float4 early_out = def(make_float4(0.0f));
+	Bool took_skip = def(false);
+	$if (use_tight_env) {
+		Float r_bb = max(hdr2.p0.z, 0.005f);
+		Float y_lo_bb = hdr2.p0.w;
+		Float y_hi_bb = hdr2.p1.x;
+		Float env_pad = max(hdr2.p2.z, 0.005f);
+		Float dr_out = max(r - r_bb, 0.0f);
+		Float dy_out = max(max(y_lo_bb - lp.y, lp.y - y_hi_bb), 0.0f);
+		Float d_cyl_out = sqrt(dr_out * dr_out + dy_out * dy_out);
+		$if (d_cyl_out > env_pad) {
+			early_out = make_float4(d_cyl_out, 0.0f, 0.0f, 0.0f);
+			took_skip = true;
+			r_did_skip = 1u;
+		}
+		$else {
+			Float r_air = hdr2.p2.x;
+			Float y_air = hdr2.p2.y;
+			$if (r_air > 0.008f) {
+				Float d_air = min(r_air - r, lp.y - y_air);
+				$if (d_air > env_pad) {
+					early_out = make_float4(d_air, 0.0f, 0.5f, 0.0f);
+					took_skip = true;
+					r_did_skip = 1u;
+				};
+			};
+		};
+	};
+
+	Float4 out_res = def(early_out);
+	$if (!took_skip) {
 	Float theta = ite(r > 1.0e-7f, atan2(lp.x, lp.z), 0.0f);
 	Float u_theta = clamp(theta * (1.0f / kTwoPi) + 0.5f, 0.0f, 1.0f);
 
@@ -919,7 +956,9 @@ inline luisa::compute::Float4 pt_eval_revolve_profile_dsl(
 		};
 	};
 
-	return make_float4(d, u_theta, clamp(best_s, 0.0f, 1.0f), max(best_pool, 0.0f));
+	out_res = make_float4(d, u_theta, clamp(best_s, 0.0f, 1.0f), max(best_pool, 0.0f));
+	};
+	return out_res;
 }
 
 // ============================================================================
@@ -937,14 +976,15 @@ inline luisa::compute::Float3 pt_rot_inv_euler(luisa::compute::Float3 v, luisa::
 }
 
 // Evaluates a PhaseTree HF-DSL blueprint at local_p and returns exact 1-Lipschitz HFPhase8 (lo=ph0..3, hi=ph4..7)
-// plus optional parametric surface UV & concavity pool depth (u_theta, s_arc_norm, pool_depth_m, has_uv).
-inline auto make_eval_phasetree_ir_uv_callable() {
+// plus optional parametric surface UV & concavity pool depth (u_theta, s_arc_norm, pool_depth_m, has_uv) and skip count.
+inline auto make_eval_phasetree_ir_uv_ext_callable() {
 	using namespace luisa;
 	using namespace luisa::compute;
 
-	return Callable([](Float3 local_p, BufferVar<HFGpuSdfOp> ops, UInt op_offset, UInt op_count, Float growth_t, Float4 &r_lo, Float4 &r_hi, Float4 &r_uv_pool) noexcept {
+	return Callable([](Float3 local_p, BufferVar<HFGpuSdfOp> ops, UInt op_offset, UInt op_count, Float growth_t, Bool use_tight_env, Float4 &r_lo, Float4 &r_hi, Float4 &r_uv_pool, UInt &r_skips) noexcept {
 		HFPhase8 cur = pt8_inf();
 		Float4 uv_pool = def(make_float4(0.0f, 0.0f, 0.0f, 0.0f));
+		UInt local_skips = def(0u);
 		// 3-deep register-only Phase8 subtree stack (ZERO local memory spills!)
 		HFPhase8 st0 = pt8_inf();
 		HFPhase8 st1 = pt8_inf();
@@ -1022,9 +1062,11 @@ inline auto make_eval_phasetree_ir_uv_callable() {
 			$elif (code == uint(HF_OP_SCULPT_REVOLVE_PROFILE)) {
 				$if ((op.meta.w & (1u << 31u)) != 0u) {
 					UInt rev_ph = op.meta.z & 7u;
-					Float4 rv = pt_eval_revolve_profile_dsl(q_xf, ops, op_offset + i);
+					UInt did_sk = def(0u);
+					Float4 rv = pt_eval_revolve_profile_dsl(q_xf, ops, op_offset + i, use_tight_env, did_sk);
+					local_skips += did_sk;
 					cur = pt8_over_single(cur, rv.x * xf_sc, rev_ph);
-					uv_pool = make_float4(rv.y, rv.z, rv.w, 1.0f);
+					uv_pool = make_float4(rv.y, rv.z, rv.w, ite(did_sk == 0u, 1.0f, 0.0f));
 					i += op.meta.y + 1u;
 					$continue;
 				};
@@ -1286,6 +1328,18 @@ inline auto make_eval_phasetree_ir_uv_callable() {
 		r_lo = cur.lo;
 		r_hi = cur.hi;
 		r_uv_pool = uv_pool;
+		r_skips = local_skips;
+	});
+}
+
+// Backward-compatible wrapper omitting tight_env/skip params.
+inline auto make_eval_phasetree_ir_uv_callable() {
+	using namespace luisa;
+	using namespace luisa::compute;
+	auto eval_ext = make_eval_phasetree_ir_uv_ext_callable();
+	return Callable([eval_ext](Float3 local_p, BufferVar<HFGpuSdfOp> ops, UInt op_offset, UInt op_count, Float growth_t, Float4 &r_lo, Float4 &r_hi, Float4 &r_uv_pool) noexcept {
+		UInt dummy_sk = def(0u);
+		eval_ext(local_p, ops, op_offset, op_count, growth_t, def(false), r_lo, r_hi, r_uv_pool, dummy_sk);
 	});
 }
 

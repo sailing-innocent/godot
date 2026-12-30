@@ -73,6 +73,14 @@ public:
 			uint32_t p_h,
 			const hf::HFWeatherRtParamsPod &p_params);
 	void clear_weather_rt_texture();
+	void set_ceramic_ibl_textures(
+			luisa::compute::Device &p_device,
+			luisa::compute::Stream &p_stream,
+			const std::vector<uint8_t> &p_env_rgba8, uint32_t p_env_w, uint32_t p_env_h,
+			const std::vector<uint8_t> &p_brdf_rgba8, uint32_t p_brdf_w, uint32_t p_brdf_h,
+			const std::vector<uint8_t> &p_aob_rgba8, uint32_t p_aob_w, uint32_t p_aob_h,
+			const hf::HFCeramicIblParamsPod &p_params);
+	void clear_ceramic_ibl_textures();
 
 	// Query active post-process defaults blended alongside atmosphere presets
 	hf::HFAtmosphereParamsPod get_resolved_atmosphere(float p_time_sec, uint32_t p_scene_variant, float *r_night_exposure = nullptr, hf::HFPostParamsPod *r_preset_post = nullptr);

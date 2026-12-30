@@ -13,7 +13,7 @@
 
 namespace hf {
 
-static constexpr uint32_t kMaxMaterials = 24u;
+static constexpr uint32_t kMaxMaterials = 32u;
 static constexpr uint32_t kMaxCraftTints = 256u;
 static constexpr uint32_t kMaxVfxArcs = 16u;
 static constexpr uint32_t kMaxLocalLights = 64u;
@@ -234,6 +234,38 @@ struct HFWeatherRtParamsPod {
 	float rub_strength = 0.72f;
 	float mottle_strength = 0.52f;
 	float groove_strength = 1.0f;
+};
+
+// Spike 5A: Per-Pixel Primary Visibility GPU Anatomy Counters
+struct HFVisAnatomyStatsPod {
+	uint32_t fg_hit_px = 0u;
+	uint32_t fg_ray_steps = 0u;
+	uint32_t fg_analytic_evals = 0u;
+	uint32_t fg_brick_evals = 0u;
+	uint32_t aabb_miss_px = 0u;
+	uint32_t aabb_miss_steps = 0u;
+	uint32_t aabb_miss_evals = 0u;
+	uint32_t max_ray_steps = 0u;
+	uint32_t normal_evals = 0u;
+	uint32_t tight_env_skips = 0u;
+};
+
+// Spike 5B: Dual-End Unified Ceramic Lookdev IBL, BRDF LUT & Offline-Baked Bent-Normal/AO Parameters
+struct HFCeramicIblParamsPod {
+	bool enabled = false;
+	uint32_t stage_mask = 0u; // b0=EnvDiffuse(S1), b1=PrefilteredSpec+LUT(S2), b2=BentNormal+AO+Bounce(S3), b3=WeatherHistory(S4), b4=DualLayerGlaze+MicroComp(S5)
+	float env_max_radiance = 16.0f;
+	float ibl_diffuse_scale = 1.0f;
+	float ibl_spec_scale = 1.0f;
+	float coat_ibl_scale = 1.0f;
+	float bent_normal_strength = 1.0f;
+	float baked_ao_strength = 1.0f;
+	float interior_bounce_strength = 0.45f;
+	float micro_rough_var = 0.04f;
+	float studio_floor_albedo[3] = { 0.85f, 0.80f, 0.74f };
+	float dome_bg_rgb[3] = { 0.1912f, 0.1793f, 0.1646f }; // Matches Psycles studio dome * strength!
+	bool has_baked_ao_bent = false;
+	uint32_t env_mip_count = 6u;
 };
 
 // Wave 1 / Spike 9 · Zero-VRAM-overhead Per-Op Craft Tint Descriptor (indexed by gbuf2_mat_id[8..14], 0 = identity)

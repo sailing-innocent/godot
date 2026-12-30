@@ -90,6 +90,15 @@ public:
 			uint32_t p_h,
 			const hf::HFWeatherRtParamsPod &p_params);
 	void clear_weather_rt_texture();
+	void set_ceramic_ibl_textures(
+			luisa::compute::Device &p_device,
+			luisa::compute::Stream &p_stream,
+			const std::vector<uint8_t> &p_env_rgba8, uint32_t p_env_w, uint32_t p_env_h,
+			const std::vector<uint8_t> &p_brdf_rgba8, uint32_t p_brdf_w, uint32_t p_brdf_h,
+			const std::vector<uint8_t> &p_aob_rgba8, uint32_t p_aob_w, uint32_t p_aob_h,
+			const hf::HFCeramicIblParamsPod &p_params);
+	void clear_ceramic_ibl_textures();
+	hf::HFVisAnatomyStatsPod get_vis_anatomy_stats(luisa::compute::Stream &p_stream);
 
 	// ---- Spike 5 Deformation, Dual-Track Animation, Debris Pool & Semantic Bus API ----
 	void set_entity_pose_params(uint32_t p_entity_id, const hf::HFEntityPoseParamsPod &p_params);
